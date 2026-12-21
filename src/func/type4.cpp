@@ -67,16 +67,22 @@ struct Item {  // parsed program element
     bool is_int = false;
     std::string_view word;
     u32 p1 = 0, p2 = 0;  // procedure indices
+    u32 end = 0;         // source offset just after the item
 };
 
 struct Parsed {
     std::vector<std::vector<Item>> procs;  // procs[0] is the top level
 };
 
-Result<u32> parse_proc(Bytes b, size_t &i, Parsed &out, int depth) {
+// unit: append to the top level (procs[0], which must exist) and return after its next if/ifelse, or at its
+// closing brace (then *closed is set): the top level parsed one unit at a time, as one call would.
+Result<u32> parse_proc(Bytes b, size_t &i, Parsed &out, int depth, bool unit = false, bool *closed = nullptr) {
     if (depth > 100) return fail(Err::Budget, "type 4 nesting too deep");
-    u32 me = u32(out.procs.size());
-    out.procs.emplace_back();
+    u32 me = 0;
+    if (!unit) {
+        me = u32(out.procs.size());
+        out.procs.emplace_back();
+    }
     std::vector<u32> pending;  // procedures seen and not yet consumed by if/ifelse
     for (;;) {
         while (i < b.n && is_white(b.p[i])) i++;
@@ -85,6 +91,7 @@ Result<u32> parse_proc(Bytes b, size_t &i, Parsed &out, int depth) {
         if (c == '}') {
             i++;
             if (!pending.empty()) return fail(Err::Syntax, "type 4: procedure without if");
+            if (closed) *closed = true;
             return me;
         }
         if (c == '{') {
@@ -102,6 +109,7 @@ Result<u32> parse_proc(Bytes b, size_t &i, Parsed &out, int depth) {
         std::string_view w(reinterpret_cast<const char *>(b.p + s), i - s);
         if (w.empty()) return fail(Err::Syntax, "type 4: bad token");
         Item it{};
+        it.end = u32(i);
         if (w == "if") {
             if (pending.size() != 1) return fail(Err::Syntax, "type 4: if needs one procedure");
             it.kind = Item::If;
@@ -168,6 +176,7 @@ Result<u32> parse_proc(Bytes b, size_t &i, Parsed &out, int depth) {
         }
         // Items are appended after nested parses, so re-index (the vector may have grown).
         out.procs[me].push_back(it);
+        if (unit && (it.kind == Item::If || it.kind == Item::IfElse)) return me;
     }
 }
 
@@ -711,8 +720,8 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
     while (i < code.n && is_white(code.p[i])) i++;
     if (i >= code.n || code.p[i] != '{') return fail(Err::Syntax, "type 4: missing {");
     i++;
-    TRY(top, parse_proc(code, i, P, 0));
-    (void)top;
+    if (code.n > 0xFFFFFFF0u) return fail(Err::Budget, "type 4: program too large");
+    P.procs.emplace_back();  // the top level, parsed unit by unit below
     auto fn = std::make_unique<Type4>();
     fn->impl = std::make_unique<Type4::Impl>();
     fn->nin = nin;
@@ -723,18 +732,70 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
     Graph g;
     Compiler C{g, P};
     // Cut the top level into units ending at each if/ifelse.
-    const auto &items = P.procs[0];
     size_t depth = size_t(nin);
     std::unordered_map<std::string, u32> prog_of;  // signature → program
     std::unordered_map<u64, u16> pool;
     std::vector<double> pool_vals;
-    size_t from = 0;
-    while (from <= items.size()) {
-        size_t to = from;
-        while (to < items.size() && items[to].kind != Item::If && items[to].kind != Item::IfElse) to++;
-        bool has_if = to < items.size();
-        size_t end = has_if ? to + 1 : to;
+    // A unit's program and output depth depend only on its source text and the depth it starts at (node ids
+    // are canonical): a unit whose text repeats one seen at the same depth (a loop unrolled into thousands of
+    // copies) takes that unit's program without parsing it or the symbolic run. The next bytes are compared
+    // with the recent distinct unit texts; a unit ends with its if/ifelse token, so a match must be followed
+    // by a delimiter, as the tokenizer would end the token there.
+    struct Seen { size_t depth, out_depth; u32 pid; };
+    std::unordered_map<std::string_view, std::vector<Seen>> by_text;
+    std::vector<std::string_view> recent;  // distinct unit texts ending in if/ifelse, most recent first (<= 8)
+    auto delim = [&](size_t k) {
+        if (k >= code.n) return true;
+        const u8 c = code.p[k];
+        return is_white(c) || c == '{' || c == '}' || c == '%';
+    };
+    auto apply = [&](const Seen &sn) {
+        const Program &pr = I.programs[sn.pid];
+        I.seq.push_back(sn.pid);
+        I.max_regs = std::max(I.max_regs, pr.nregs);
+        I.max_depth = std::max<u16>(I.max_depth, std::max<u16>(pr.din, u16(sn.out_depth)));
+        depth = sn.out_depth;
+    };
+    bool closed = false;
+    while (!closed) {
+        bool hit = false;
+        for (size_t r = 0; r < recent.size() && !hit; r++) {
+            const std::string_view t = recent[r];
+            if (code.n - i < t.size() || std::memcmp(code.p + i, t.data(), t.size()) != 0 || !delim(i + t.size())) continue;
+            for (const Seen &x : by_text[t])
+                if (x.depth == depth) {
+                    apply(x);
+                    i += t.size();
+                    if (r) std::rotate(recent.begin(), recent.begin() + i64(r), recent.begin() + i64(r) + 1);
+                    hit = true;
+                    break;
+                }
+        }
+        if (hit) continue;
+        const size_t i0 = i, from = P.procs[0].size();
+        TRYV(parse_proc(code, i, P, 0, true, &closed));
+        const auto &items = P.procs[0];
+        const size_t end = items.size();
         if (end == from) break;
+        const bool has_if = items[end - 1].kind == Item::If || items[end - 1].kind == Item::IfElse;
+        const size_t to = has_if ? end - 1 : end;
+        const std::string_view text(reinterpret_cast<const char *>(code.p + i0), (has_if ? items[end - 1].end : i) - i0);
+        if (has_if) {
+            if (auto it = by_text.find(text); it != by_text.end()) {
+                const Seen *sn = nullptr;
+                for (const Seen &x : it->second)
+                    if (x.depth == depth) sn = &x;
+                if (sn) {
+                    apply(*sn);
+                    if (std::find(recent.begin(), recent.end(), text) == recent.end()) {
+                        recent.insert(recent.begin(), text);
+                        if (recent.size() > 8) recent.pop_back();
+                    }
+                    continue;
+                }
+            }
+        }
+        const size_t depth_in = depth;
         // Symbolic run on slots.
         std::vector<u32> st;
         for (size_t s = 0; s < depth; s++) st.push_back(g.slot(int(s)));
@@ -823,9 +884,15 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
         I.max_depth = std::max<u16>(I.max_depth, std::max<u16>(pr.din, u16(t.size())));
         depth = t.size();
         if (depth > 1000) return fail(Err::Budget, "type 4: stack too deep");
+        if (has_if) {
+            by_text[text].push_back({depth_in, depth, pid});
+            if (std::find(recent.begin(), recent.end(), text) == recent.end()) {
+                recent.insert(recent.begin(), text);
+                if (recent.size() > 8) recent.pop_back();
+            }
+        }
         // Keep the graph from growing without bound across distinct units.
         if (g.nodes.size() > (1u << 24)) return fail(Err::Budget, "type 4: program too large");
-        from = end;
         if (!has_if) break;
     }
     if (depth != size_t(nout)) return fail(Err::Syntax, "type 4: wrong number of outputs");
