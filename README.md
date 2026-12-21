@@ -92,9 +92,12 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
 - **Functions and shadings**: PostScript (type 4) functions are compiled to a register program, with range
   analysis that moves integer-valued code to 32-bit integer lanes and SIMD kernels for the hot operators;
   long chains of `(c + a·b + k) mod p` with a small odd p run exactly in 16-bit Montgomery form;
-  on ARM64 the body of an iterated function (each unit's test and update) is compiled to a fused NEON loop that
-  keeps its registers in vector registers: same operations, same order, no FMA, checked bit for bit against
-  the interpreter before use and never writable and executable at once (`PARROCHA_NOJIT=1` turns it off);
+  the body of an iterated function (each unit's test and update) is compiled to a fused loop that keeps its
+  registers in vector registers (NEON on ARM64, AVX2 on x86-64 Linux): same operations, same order, no FMA,
+  checked bit for bit against the interpreter before use and never writable and executable at once
+  (`PARROCHA_NOJIT=1` turns it off); on x86-64, a test built from +, −, ·, sin and cos is not re-evaluated on a
+  lane whose inputs have moved less than a proven bound on what could change its outcome since the last exact
+  evaluation (the same result; `PARROCHA_NOSKIP=1` evaluates every time);
   shadings of types 1–7.
 - **Patterns**: coloured tiling patterns are sampled point by point through any depth of nesting, down to the
   level where a cell is smaller than a pixel, below which a cell contributes its exact average colour.
