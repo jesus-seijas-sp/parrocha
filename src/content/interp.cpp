@@ -1,3 +1,6 @@
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 #include "interp.hpp"
 
 #include <algorithm>
@@ -1105,12 +1108,23 @@ struct PatternCtx {
         bool rectset = false;      // the op's area is exactly the union of `rects` (half-open)
         std::vector<Rect> rects;
     };
+    // What the sampler reads of a SampOp, packed (the ops of a node are contiguous, in the same order).
+    struct SampHot {
+        Rect b;                // o.p.bbox
+        const Rect *rects;     // rectset: its rectangles
+        const SampOp *op;      // the rest, for the polygons
+        float col[4];          // the constant colour, alpha 1
+        int child;
+        u32 nrects;
+        enum : u32 { RectOp, RectSet, Poly } kind;
+    };
     struct SampNode {
         double bx0 = 0, by0 = 0, xs = 1, ys = 1;
         double ixs = 1, iys = 1;  // 1/xs, 1/ys (see cell_floor)
         Mat inv;              // parent pattern space → this pattern's space (inverse of its /Matrix)
         double inv_ex = 1;    // a length in the parent's units, in this pattern's units
         std::vector<SampOp> ops;
+        std::vector<SampHot> hot;  // points into `ops`, which does not change once the node is compiled
         std::array<float, 4> avg{0, 0, 0, 0};  // premultiplied mean of one cell
         int state = 0;        // 0 mean not computed, 1 computing, 2 done
     };
@@ -2076,6 +2090,10 @@ private:
             }
             n.ops.push_back(std::move(so));
         }
+        n.hot.reserve(n.ops.size());
+        for (const auto &so : n.ops)
+            n.hot.push_back({so.p.bbox, so.rects.data(), &so, {so.col[0], so.col[1], so.col[2], 1.f}, so.child, u32(so.rects.size()),
+                             so.rect ? PatternCtx::SampHot::RectOp : so.rectset ? PatternCtx::SampHot::RectSet : PatternCtx::SampHot::Poly});
         int idx = int(pc_->samp.size());
         pc_->samp.push_back(std::move(n));
         pc_->samp_idx[key] = idx;
@@ -2207,6 +2225,126 @@ private:
         out[0] = out[1] = out[2] = out[3] = 0;  // no op here: transparent
         return true;
     }
+
+#ifdef __AVX2__
+    // samp_at and samp_uniform over four points at once: the same operations in the same order on every lane (the
+    // build has no FMA contraction), so the same bits. The scalar versions above are the reference.
+    static __m256d affine4(double a, double c, double e, __m256d x, __m256d y) {
+        return _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(_mm256_set1_pd(a), x), _mm256_mul_pd(_mm256_set1_pd(c), y)), _mm256_set1_pd(e));
+    }
+    static __m256d cell_floor4(__m256d a, double s, double is) {
+        const __m256d q = _mm256_mul_pd(a, _mm256_set1_pd(is)), f = _mm256_floor_pd(q), eps = _mm256_set1_pd(1e-9);
+        const __m256d sure = _mm256_and_pd(_mm256_cmp_pd(_mm256_sub_pd(q, f), eps, _CMP_GT_OQ),
+                                           _mm256_cmp_pd(_mm256_sub_pd(_mm256_add_pd(f, _mm256_set1_pd(1)), q), eps, _CMP_GT_OQ));
+        if (_mm256_movemask_pd(sure) == 15) return f;
+        return _mm256_blendv_pd(_mm256_floor_pd(_mm256_div_pd(a, _mm256_set1_pd(s))), f, sure);
+    }
+    // Lanes with (u, v) in r, half-open.
+    static int in_rect4(const Rect &r, __m256d u, __m256d v) {
+        const __m256d x = _mm256_and_pd(_mm256_cmp_pd(u, _mm256_set1_pd(r.x0), _CMP_GE_OQ), _mm256_cmp_pd(u, _mm256_set1_pd(r.x1), _CMP_LT_OQ));
+        const __m256d y = _mm256_and_pd(_mm256_cmp_pd(v, _mm256_set1_pd(r.y0), _CMP_GE_OQ), _mm256_cmp_pd(v, _mm256_set1_pd(r.y1), _CMP_LT_OQ));
+        return _mm256_movemask_pd(_mm256_and_pd(x, y));
+    }
+    // samp_at for the lanes of `live`; the other lanes of `out` are not written.
+    void samp_at4(int n, __m256d x, __m256d y, double pix, int depth, int live, __m128 out[4]) const {
+        const auto &N = pc_->samp[size_t(n)];
+        const __m256d bx = _mm256_set1_pd(N.bx0), by = _mm256_set1_pd(N.by0);
+        __m256d u = _mm256_sub_pd(x, bx), v = _mm256_sub_pd(y, by);
+        u = _mm256_add_pd(_mm256_sub_pd(u, _mm256_mul_pd(cell_floor4(u, N.xs, N.ixs), _mm256_set1_pd(N.xs))), bx);
+        v = _mm256_add_pd(_mm256_sub_pd(v, _mm256_mul_pd(cell_floor4(v, N.ys, N.iys), _mm256_set1_pd(N.ys))), by);
+        __m128 acc[4] = {_mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps()};
+        const int all = live;
+        alignas(32) double us[4], vs[4];
+        bool stored = false;
+        for (size_t k = N.hot.size(); k-- > 0 && live;) {
+            const auto &o = N.hot[k];
+            int in = 0;
+            if (o.kind == PatternCtx::SampHot::RectOp) {
+                in = in_rect4(o.b, u, v) & live;
+            } else if (o.kind == PatternCtx::SampHot::RectSet) {
+                for (u32 r = 0; r < o.nrects && (in & live) != live; r++) in |= in_rect4(o.rects[r], u, v);
+                in &= live;
+            } else {
+                if (!stored) { _mm256_store_pd(us, u); _mm256_store_pd(vs, v); stored = true; }
+                for (int i = 0; i < 4; i++)
+                    if ((live >> i & 1) && !(us[i] < o.b.x0 || us[i] > o.b.x1 || vs[i] < o.b.y0 || vs[i] > o.b.y1) &&
+                        poly_inside(o.op->p, us[i], vs[i], o.op->eo, &o.op->sub_bb)) in |= 1 << i;
+            }
+            if (!in) continue;
+            __m128 l[4];
+            if (o.child < 0) {
+                l[0] = l[1] = l[2] = l[3] = _mm_loadu_ps(o.col);
+            } else {
+                const auto &C = pc_->samp[size_t(o.child)];
+                const double cpix = pix * C.inv_ex;
+                if (depth > 96 || !(std::max(C.xs, C.ys) >= samp_lod() * cpix)) l[0] = l[1] = l[2] = l[3] = _mm_loadu_ps(C.avg.data());
+                else samp_at4(o.child, affine4(C.inv.a, C.inv.c, C.inv.e, u, v), affine4(C.inv.b, C.inv.d, C.inv.f, u, v), cpix, depth + 1, in, l);
+            }
+            for (; in; in &= in - 1) {
+                const int i = std::countr_zero(unsigned(in));
+                const __m128 r = _mm_sub_ps(_mm_set1_ps(1.f), _mm_shuffle_ps(acc[i], acc[i], 0xFF));
+                acc[i] = _mm_add_ps(acc[i], _mm_mul_ps(r, l[i]));
+                if (_mm_cvtss_f32(_mm_shuffle_ps(acc[i], acc[i], 0xFF)) >= 0.99999f) live &= ~(1 << i);
+            }
+        }
+        for (int i = 0; i < 4; i++)
+            if (all >> i & 1) out[i] = acc[i];
+    }
+    // samp_uniform with the quad's corners in the lanes of qx, qy.
+    bool samp_uniform4(int n, __m256d qx, __m256d qy, double pix, int depth, float out[4], SampPath *st) const {
+        const auto &N = pc_->samp[size_t(n)];
+        const double sx = cell_floor(_mm256_cvtsd_f64(qx) - N.bx0, N.xs, N.ixs) * N.xs, sy = cell_floor(_mm256_cvtsd_f64(qy) - N.by0, N.ys, N.iys) * N.ys;
+        qx = _mm256_sub_pd(qx, _mm256_set1_pd(sx));
+        qy = _mm256_sub_pd(qy, _mm256_set1_pd(sy));
+        // {x0, y0}, {x1, y1}: the quad's box.
+        const __m256d a = _mm256_unpacklo_pd(qx, qy), b = _mm256_unpackhi_pd(qx, qy);
+        const __m256d mn = _mm256_min_pd(a, b), mx = _mm256_max_pd(a, b);
+        const __m128d lo = _mm_min_pd(_mm256_castpd256_pd128(mn), _mm256_extractf128_pd(mn, 1));
+        const __m128d hi = _mm_max_pd(_mm256_castpd256_pd128(mx), _mm256_extractf128_pd(mx, 1));
+        const __m256d lohi = _mm256_set_m128d(hi, lo), hilo = _mm256_set_m128d(lo, hi);
+        auto lt = [](__m256d p, const double *r) { return _mm256_movemask_pd(_mm256_cmp_pd(p, _mm256_loadu_pd(r), _CMP_LT_OQ)); };
+        // Against a box {x0, y0, x1, y1}: low corner >= its low and high corner < its high: inside; the high corner
+        // >= its low and the low corner < its high: they touch.
+        const Rect cell{N.bx0, N.by0, N.bx0 + N.xs, N.by0 + N.ys};
+        if (lt(lohi, &cell.x0) != 0xC) return false;
+        for (size_t k = N.hot.size(); k-- > 0;) {
+            const auto &o = N.hot[k];
+            if (lt(hilo, &o.b.x0) != 0xC) continue;  // misses this op entirely
+            if (o.kind == PatternCtx::SampHot::RectSet) {
+                // The rectangles are disjoint (runs of a grid): a quad touching one it is not inside is inside none.
+                u32 r = 0;
+                while (r < o.nrects && lt(hilo, &o.rects[r].x0) != 0xC) r++;
+                if (r == o.nrects) continue;
+                if (lt(lohi, &o.rects[r].x0) != 0xC) return false;
+                if (o.child >= 0) return false;  // a pattern-filled rectangle set: leave it to the samples
+                _mm_storeu_ps(out, _mm_loadu_ps(o.col));
+                return true;
+            }
+            if (o.kind == PatternCtx::SampHot::Poly) {
+                const double x0 = _mm_cvtsd_f64(lo), y0 = _mm_cvtsd_f64(_mm_unpackhi_pd(lo, lo)), x1 = _mm_cvtsd_f64(hi), y1 = _mm_cvtsd_f64(_mm_unpackhi_pd(hi, hi));
+                for (const Rect &r : o.op->sub_bb)
+                    if (!(x1 < r.x0 || x0 > r.x1 || y1 < r.y0 || y0 > r.y1)) return false;
+                continue;
+            }
+            if (lt(lohi, &o.b.x0) != 0xC) return false;  // partly covered
+            if (o.child < 0) {
+                _mm_storeu_ps(out, _mm_loadu_ps(o.col));
+                return true;
+            }
+            const auto &C = pc_->samp[size_t(o.child)];
+            const double cpix = pix * C.inv_ex;
+            if (depth > 96 || !(std::max(C.xs, C.ys) >= samp_lod() * cpix)) {
+                _mm_storeu_ps(out, _mm_loadu_ps(C.avg.data()));
+                return !(out[3] < 0.99999f);  // else a see-through child: the ops below show
+            }
+            if (st && st->n < 100) st->lv[st->n++] = {sx, sy, o.child, cpix};
+            return samp_uniform4(o.child, affine4(C.inv.a, C.inv.c, C.inv.e, qx, qy), affine4(C.inv.b, C.inv.d, C.inv.f, qx, qy), cpix, depth + 1, out, st) &&
+                   !(out[3] < 0.99999f);
+        }
+        _mm_storeu_ps(out, _mm_setzero_ps());  // no op here: transparent
+        return true;
+    }
+#endif
 
     // Mean colour of every node reachable from n, children first (a 128×128 grid over the cell, with the
     // children as their means: exact up to the grid's edge quantisation).
@@ -2523,6 +2661,41 @@ private:
             static const bool tr_samp = getenv("PARROCHA_TRAZA") != nullptr;
             std::atomic<u64> uni_hits{0}, uni_miss{0};
             auto shader = [&, sn, pix](int y, int x0, int x1, float *out) {
+#ifdef __AVX2__
+                static const bool scalar = getenv("PARROCHA_NOSAMPSIMD") != nullptr;
+                if (!no_uniform && !scalar) {
+                    auto quad = [](const Mat &t, double xa, double xb, double ya, double yb, __m256d *qx, __m256d *qy) {
+                        const __m256d X = _mm256_setr_pd(xa, xb, xb, xa), Y = _mm256_setr_pd(ya, ya, yb, yb);
+                        *qx = affine4(t.a, t.c, t.e, X, Y);
+                        *qy = affine4(t.b, t.d, t.f, X, Y);
+                    };
+                    for (int x = x0; x < x1; x++, out += 4) {
+                        __m256d qx, qy;
+                        quad(inv, x + 0.125, x + 0.875, y + 0.125, y + 0.875, &qx, &qy);
+                        SampPath path;
+                        if (samp_uniform4(sn, qx, qy, pix, 0, out, &path)) { if (tr_samp) uni_hits++; continue; }
+                        if (tr_samp) uni_miss++;
+                        const SampStart st = path.start(sn, inv, pix, *pc_);
+                        __m128 acc = _mm_setzero_ps();
+                        for (int qj = 0; qj < 2; qj++)
+                            for (int qi = 0; qi < 2; qi++) {
+                                // The quarter's samples are its four corners.
+                                const double a0 = qi * 0.5 + 0.125, b0 = qj * 0.5 + 0.125;
+                                quad(st.m, x + a0, x + (a0 + 0.25), y + b0, y + (b0 + 0.25), &qx, &qy);
+                                float c[4];
+                                if (samp_uniform4(st.node, qx, qy, st.pix, 0, c, nullptr)) {
+                                    acc = _mm_add_ps(acc, _mm_mul_ps(_mm_set1_ps(4.f), _mm_loadu_ps(c)));
+                                    continue;
+                                }
+                                __m128 l[4];
+                                samp_at4(st.node, qx, qy, st.pix, 0, 15, l);
+                                for (int k : {0, 1, 3, 2}) acc = _mm_add_ps(acc, l[k]);  // in rows, as the scalar loop
+                            }
+                        _mm_storeu_ps(out, _mm_div_ps(acc, _mm_set1_ps(16.f)));
+                    }
+                    return;
+                }
+#endif
                 for (int x = x0; x < x1; x++, out += 4) {
                     SampStart st{sn, inv, pix};
                     if (!no_uniform) {
