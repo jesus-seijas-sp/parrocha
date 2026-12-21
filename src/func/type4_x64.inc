@@ -1,12 +1,12 @@
 // x86-64 (AVX2) kernels for the streaming executor: the counterpart of the AArch64 compiler in type4.cpp.
 // Included inside type4.cpp's anonymous namespace, after Instr and Program.
 //
-// A program's `pre` and `then` sections become one loop over groups of 4 lanes (JIT_W / 4 iterations) that keeps
+// A program's `pre` and `then` sections become one loop over groups of 4 lanes (as many as asked, up to JIT_W / 4) that keeps
 // the registers in ymm registers: the same IEEE double operations in the same order, no FMA (a product and a sum
 // stay two roundings), so the results are bit-identical to exec_blk. Immediates and the masks for 1.0, sign and
 // abs live in a constant pool after the code (RIP-relative, 4 copies each), so they cost no register. Only the
 // plain double operations are compiled; anything else keeps the interpreter. jit_programs checks every kernel
-// against exec_blk on awkward values before using it. Linux only (SysV: the register file pointer in rdi; every
+// against exec_blk on awkward values before using it. Linux only (SysV: the register file pointer in rdi, the groups in esi; every
 // ymm register is caller-saved). PARROCHA_NOJIT=1 turns it off.
 #if defined(__x86_64__) && defined(__linux__) && defined(__AVX2__) && !defined(PARROCHA_NO_X64_JIT)
 #define PARROCHA_X64_JIT 1
@@ -202,8 +202,8 @@ std::vector<u8> x64_emit(const std::vector<Instr> &code, size_t NR, u16 cbase, c
             }
         }
     }
-    // Prologue (constant rows, already in `as`), then the loop over JIT_W / 4 groups of lanes.
-    as.byte(0xB9); as.d32(JW / 4);  // mov ecx, JW / 4
+    // Prologue (constant rows, already in `as`), then the loop over the groups of lanes asked for (<= JIT_W / 4).
+    as.byte(0x89); as.byte(0xF1);  // mov ecx, esi (the groups to run: the second argument)
     const size_t loop = as.b.size(), base = loop;
     for (const auto &f : bd.fix) as.fix.push_back({f.at + base, f.end + base, f.pool});
     as.b.insert(as.b.end(), bd.b.begin(), bd.b.end());

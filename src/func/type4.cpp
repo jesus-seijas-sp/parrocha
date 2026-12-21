@@ -519,11 +519,12 @@ struct Program {
     // Fused AArch64 kernels over the streaming executor's register file (run_stream<32>), or null: `jpre` runs
     // `pre` and stores every register it writes; `jthen` runs `then_` and sets slot o to cond != 0 ? out_then[o]
     // : slot o. Each is checked bit for bit against exec_blk when compiled.
-    void (*jpre)(double *) = nullptr;
-    void (*jthen)(double *) = nullptr;
+    // Each takes the number of groups of 4 lanes to run from the first (the x86-64 kernels; AArch64's run all).
+    void (*jpre)(double *, int) = nullptr;
+    void (*jthen)(double *, int) = nullptr;
     // `then_` storing slot o = out_then[o] in every lane, with no blend: for the one-program streaming path, where
     // every slot whose condition is false was emptied before `then` (its registers are never read again).
-    void (*jthen_all)(double *) = nullptr;
+    void (*jthen_all)(double *, int) = nullptr;
     // Settling `pre` without its exact sines (plan_skip, skip_approx_all). `pre` is +, -, ·, sin and cos ending
     // in the comparison that is the condition, its only result read afterwards; a cheap evaluation with a bound on
     // its error shows on most lanes which way the comparison goes, and only the others are evaluated exactly.
@@ -2181,14 +2182,14 @@ void jit_programs(Type4::Impl &I) {
             auto mem = std::make_unique<X64Mem>(w);
 #endif
             if (!mem->ok()) continue;
-            auto fn = reinterpret_cast<void (*)(double *)>(const_cast<void *>(mem->entry()));
+            auto fn = reinterpret_cast<void (*)(double *, int)>(const_cast<void *>(mem->entry()));
             bool ok = true;
             for (u32 seed = 1; seed <= 4 && ok; seed++) {
                 jit_fill(R1, NR, I.max_regs, I.consts, seed);
                 R2 = R1;
                 if (sec == 0) {
                     exec_blk<JIT_W>(code, R1.data(), 0, JIT_W, nullptr);
-                    fn(R2.data());
+                    fn(R2.data(), JIT_W / 4);
                     ok = same_bits(R1.data(), R2.data(), NR * JIT_W);
                 } else {
                     std::vector<double> c(R1.begin() + size_t(pr.cond) * JIT_W, R1.begin() + size_t(pr.cond + 1) * JIT_W);
@@ -2197,7 +2198,7 @@ void jit_programs(Type4::Impl &I) {
                     for (size_t o = 0; o < pr.din; o++)
                         for (int j = 0; j < JIT_W; j++)
                             st[o * JIT_W + j] = c[j] != 0 || sec == 2 ? R1[size_t(pr.out_then[o]) * JIT_W + j] : R1[o * JIT_W + j];
-                    fn(R2.data());
+                    fn(R2.data(), JIT_W / 4);
                     ok = same_bits(st.data(), R2.data(), pr.din * JIT_W);
                 }
             }
@@ -2264,10 +2265,9 @@ inline __m256d sincos_deg4_approx(__m256d x) {
 // from it, plus pi/180 per degree of input error; no bound for |x| >= 2^40 or NaN). Bit j set where the
 // comparison is certain (its operands further apart than both errors); the conditions go to R's cond row,
 // where uncertain lanes are for skip_exact to overwrite; truth: bit j set where lane j's comparison came out
-// true here. Op by op over the W / 4 groups.
+// true here. Op by op over the first NG groups of 4 lanes.
 template <int W>
-u64 skip_approx_all(const Program &pr, double *R, u64 &truth) {
-    constexpr int NG = W / 4;
+u64 skip_approx_all(const Program &pr, double *R, u64 &truth, int NG = W / 4) {
     const size_t n = pr.skip.size();
     alignas(32) double v[64][W], e[64][W];
     const __m256d zero = _mm256_setzero_pd(), sgn = _mm256_set1_pd(-0.0), one = _mm256_set1_pd(1.0), U = _mm256_set1_pd(0x1p-51),
@@ -2486,6 +2486,7 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
     size_t kf = k0;
     StreamOut so;
     int next = 0, live = 0;
+    int ng = W / 4;  // groups of 4 slots run: every lane sits in the first 4·ng slots
     auto set_evt = [&](int j) { evt[j] = det[j] ? 0 : std::min(s0[j] + count, b0[j] + pw[j]); };
     auto load = [&](int j) {  // next < n
         const int li = next++;
@@ -2521,7 +2522,7 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
 #if PARROCHA_AVX2
         if (!pr->skip.empty()) {
             u64 truth;
-            u64 todo = ~skip_approx_all<W>(*pr, R, truth) & ~empty & FULL;
+            u64 todo = ~skip_approx_all<W>(*pr, R, truth, ng) & ~empty & FULL;
             if (todo) {  // uncertain lanes packed 4 at a time (the last chunk repeats a lane: the same values twice)
                 int ix[W], nl = 0;
                 for (u64 t = todo; t; t &= t - 1) ix[nl++] = std::countr_zero(t);
@@ -2536,13 +2537,38 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
             return truth;
         }
 #endif
-        if (W == JIT_W && pr->jpre) pr->jpre(R);
-        else exec_blk<W>(pr->pre, R, 0, W, nullptr);
+        if (W == JIT_W && pr->jpre) pr->jpre(R, ng);
+        else exec_blk<W>(pr->pre, R, 0, 4 * ng, nullptr);
         return ~mask_zero<W>(c) & FULL;
+    };
+    // Once no lane is left to load, the lanes still running move to the lowest slots as others retire, and
+    // the kernels run only the groups that hold them (a few long lanes would otherwise drag every group along).
+    auto move = [&](int h, int j) {  // slot h (occupied) to slot j (empty)
+        for (size_t k = 0; k < D; k++) {
+            R[k * W + size_t(j)] = R[k * W + size_t(h)];
+            tort[k * W + size_t(j)] = tort[k * W + size_t(h)];
+            delta[k * W + size_t(j)] = delta[k * W + size_t(h)];
+        }
+        s0[j] = s0[h], b0[j] = b0[h], pw[j] = pw[h], rem[j] = rem[h], evt[j] = evt[h], mult[j] = mult[h], det[j] = det[h];
+        lane[j] = lane[h], lane[h] = -1;
+        evt[h] = ~u64(0);
+        if (known >> h & 1) known = (known & ~(u64(1) << h)) | u64(1) << j;
+        empty = (empty | u64(1) << h) & ~(u64(1) << j);
     };
     for (;;) {
         while (empty && next < n) load(std::countr_zero(empty));
         if (live == 0) break;
+        if (next >= n && (live + 3) / 4 < ng) {
+            const int keep = 4 * ((live + 3) / 4);
+            int h = 4 * ng - 1;
+            for (int j = 0; j < keep; j++) {
+                if (!(empty >> j & 1)) continue;
+                while (h >= keep && (empty >> h & 1)) h--;
+                if (h < keep) break;  // every lane already below keep
+                move(h--, j);
+            }
+            ng = keep / 4;
+        }
         u64 took = FULL;  // bit j: some unit of the period took its then branch in slot j (else its state is unchanged)
         bool all_took = true;
         if (prs.size() == 1) {
@@ -2553,11 +2579,11 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
             for (u64 m = zm & ~empty; m; m &= m - 1) retire(std::countr_zero(m));
             if (live == 0) continue;
             if (W == JIT_W && pr->jthen_all) {
-                pr->jthen_all(R);  // slots of retired lanes (cond 0) are overwritten: they are never read again
+                pr->jthen_all(R, ng);  // slots of retired lanes (cond 0) are overwritten: they are never read again
             } else if (W == JIT_W && pr->jthen) {
-                pr->jthen(R);  // slots of retired lanes (cond 0) keep their state: they are never read again
+                pr->jthen(R, ng);  // slots of retired lanes (cond 0) keep their state: they are never read again
             } else {
-                exec_blk<W>(pr->then_, R, 0, W, nullptr);
+                exec_blk<W>(pr->then_, R, 0, 4 * ng, nullptr);
                 for (size_t o = 0; o < D; o++) std::memcpy(st.data() + o * W, R + size_t(pr->out_then[o]) * W, sizeof(double) * W);
                 std::memcpy(R, st.data(), sizeof(double) * D * W);
             }
@@ -2570,8 +2596,8 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
                 took |= tm;
                 const int nt = std::popcount(tm);
                 if (!nt) continue;  // identity in every slot
-                if (W == JIT_W && pr->jthen) { pr->jthen(R); continue; }
-                exec_blk<W>(pr->then_, R, 0, W, nullptr);
+                if (W == JIT_W && pr->jthen) { pr->jthen(R, ng); continue; }
+                exec_blk<W>(pr->then_, R, 0, 4 * ng, nullptr);
                 for (size_t o = 0; o < D; o++) {
                     const double *t = R + size_t(pr->out_then[o]) * W, *e = R + o * W;
                     double *d = st.data() + o * W;
