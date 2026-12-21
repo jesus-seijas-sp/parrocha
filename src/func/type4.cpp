@@ -204,8 +204,10 @@ struct NodeKeyHash {
 struct Graph {
     std::vector<Node> nodes;
     std::vector<u64> deps;  // stack slots (bit i = slot i, slots ≥ 63 share bit 63) each node depends on
-    // Hash-consing table: open addressing, linear probing, node ids (UINT32_MAX = empty), at most half full.
-    std::vector<u32> memo;
+    // Hash-consing table: open addressing, linear probing, at most half full. An entry is the node id in the low
+    // 32 bits and the key's hash in the high 32 (~0 = empty): a probe reads a node only when the hashes agree,
+    // so inserting a new node into a table far larger than the caches touches no node at all.
+    std::vector<u64> memo;
     size_t memo_n = 0;
 
     u32 add(Op op, Ty ty, u32 a = 0, u32 b = 0, u32 c = 0, double k = 0) {
@@ -214,24 +216,25 @@ struct Graph {
         std::memcpy(&kb, &k, 8);
         NodeKey key{op, a, b, c, kb};
         if (2 * (memo_n + 1) > memo.size()) {
-            std::vector<u32> old(std::max<size_t>(1024, memo.size() * 2), UINT32_MAX);
+            std::vector<u64> old(std::max<size_t>(1024, memo.size() * 2), ~u64(0));
             old.swap(memo);
-            for (u32 id : old)
-                if (id != UINT32_MAX) {
-                    const Node &q = nodes[id];
-                    u64 qb;
-                    std::memcpy(&qb, &q.k, 8);
-                    size_t h = slot_of(NodeKey{q.op, q.a, q.b, q.c, qb});
-                    while (memo[h] != UINT32_MAX) h = (h + 1) & (memo.size() - 1);
-                    memo[h] = id;
+            for (u64 e : old)
+                if (e != ~u64(0)) {
+                    size_t h = size_t(e >> 32) & (memo.size() - 1);
+                    while (memo[h] != ~u64(0)) h = (h + 1) & (memo.size() - 1);
+                    memo[h] = e;
                 }
         }
-        size_t h = slot_of(key);
-        for (; memo[h] != UINT32_MAX; h = (h + 1) & (memo.size() - 1)) {
-            const Node &q = nodes[memo[h]];
+        const u32 hk = hash_of(key);
+        const u64 tag = u64(hk) << 32;
+        size_t h = size_t(hk) & (memo.size() - 1);
+        for (; memo[h] != ~u64(0); h = (h + 1) & (memo.size() - 1)) {
+            if ((memo[h] & 0xFFFFFFFF00000000ull) != tag) continue;
+            const u32 id = u32(memo[h]);
+            const Node &q = nodes[id];
             u64 qb;
             std::memcpy(&qb, &q.k, 8);
-            if (q.op == op && q.a == a && q.b == b && q.c == c && qb == kb) return memo[h];
+            if (q.op == op && q.a == a && q.b == b && q.c == c && qb == kb) return id;
         }
         u32 id = u32(nodes.size());
         nodes.push_back({op, ty, a, b, c, k});
@@ -244,16 +247,17 @@ struct Graph {
             if (ar >= 3) dp |= deps[c];
         }
         deps.push_back(dp);
-        memo[h] = id;
+        memo[h] = tag | id;
         memo_n++;
         return id;
     }
-    size_t slot_of(const NodeKey &key) const {
+    // 32 bits of hash; the table index is its low bits (the table never exceeds 2^32 entries: ids are u32).
+    static u32 hash_of(const NodeKey &key) {
         u64 x = NodeKeyHash{}(key);
         x ^= x >> 31;
         x *= 0xBF58476D1CE4E5B9ull;
         x ^= x >> 29;
-        return size_t(x) & (memo.size() - 1);
+        return u32(x);
     }
     u32 cnst(double v, Ty ty) { return add(Op::Const, ty, 0, 0, 0, v); }
     u32 slot(int i) { return add(Op::Slot, Ty::Real, 0, 0, 0, double(i)); }
@@ -520,10 +524,10 @@ struct Program {
     // `then_` storing slot o = out_then[o] in every lane, with no blend: for the one-program streaming path, where
     // every slot whose condition is false was emptied before `then` (its registers are never read again).
     void (*jthen_all)(double *) = nullptr;
-    // Skipping `pre` on lanes whose inputs barely moved (plan_skip). `pre` is +, -, ·, sin and cos ending in the
-    // comparison that is the condition, its only result read afterwards; a bound on how far every value can have
-    // moved since the lane's last exact evaluation shows when the comparison cannot have changed, and the lane
-    // keeps its last condition. skip[i] is pre[i] with its operands as earlier ops (>= 0) or registers (-1 - r).
+    // Settling `pre` without its exact sines (plan_skip, skip_approx_all). `pre` is +, -, ·, sin and cos ending
+    // in the comparison that is the condition, its only result read afterwards; a cheap evaluation with a bound on
+    // its error shows on most lanes which way the comparison goes, and only the others are evaluated exactly.
+    // skip[i] is pre[i] with its operands as earlier ops (>= 0) or registers (-1 - r).
     struct SkipOp { Op op; bool bimm; i32 a, b; double kb; };
     std::vector<SkipOp> skip;                  // empty: not planned
     i32 skip_cond = -1;                        // the op computing cond
@@ -2222,87 +2226,119 @@ void jit_programs(Type4::Impl &I) {
 // Lanes [0, n) of `cur` (stride Type4::LANES) are read and overwritten with the state after the run.
 struct StreamOut { u64 lane_units = 0, cycles = 0; };
 
-// Lanes j0..j0+3 of a program planned for skipping (Program::skip): bit l set where the condition is certain to
-// come out as at the lane's last exact evaluation, whose values are sV (one row per op) and slots sIn, with the
-// slots now in R. Per op, d bounds |value now - value then| as exec_blk would compute both: the real change of
-// the operation from its operands' bounds, plus its roundings (2^-52 of the value, generously), with sin/cos
-// of degrees moving at most pi/180 per degree plus twice a bound on their error against the true function.
-// The bounds are computed in doubles with slack (1e-9 relative) far above their own rounding.
 #if PARROCHA_AVX2
-// For a program planned for skipping (Program::skip), with the lanes' last exact evaluation in sV (one row per
-// op) and sIn (the slots), and the slots now in R: bit j set where lane j's condition is certain to come out as
-// then. Per op, a bound on |value now - value then| as exec_blk would compute both: the real change of the
-// operation from its operands' bounds (values then from sV), plus its roundings (2^-51 of the value, a
-// generous two), with sin/cos of degrees moving at most pi/180 per degree plus twice a bound on their error
-// against the true function (1e-14; deg_lane reduces exactly below 2^44, and no bound is claimed beyond 2^40).
-// The comparison is certain where its operands were further apart (shrunk by the rounding of that distance)
-// than both can have moved; the bounds are computed in doubles with slack (1e-9 relative) far above their own
-// rounding. Op by op over the W / 4 groups, which are independent chains.
+// sin (or cos) of x degrees on 4 lanes within 7e-8 of the true function for |x| < 2^40 (the caller bounds no
+// other lane). r = x - 360·round(x/360) is exact there (a multiple of 360 below 2^41 taken from a double within
+// 181 of it, so a multiple of x's ulp no larger than x), and so is the fold into [-91, 90] (Sterbenz; 90 - |r|
+// for |r| < 45 rounds by 7e-15 degrees); the Taylor polynomial to t^11 is within |t|^13/13! < 6.7e-8 of
+// sin t for |t| <= 91 degrees, its own roundings near 1e-15.
+template <bool want_cos>
+inline __m256d sincos_deg4_approx(__m256d x) {
+    const __m256d sgn = _mm256_set1_pd(-0.0);
+    const __m256d q = _mm256_round_pd(_mm256_mul_pd(x, _mm256_set1_pd(1.0 / 360.0)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m256d r = _mm256_sub_pd(x, _mm256_mul_pd(q, _mm256_set1_pd(360.0)));
+    const __m256d a = _mm256_andnot_pd(sgn, r);
+    __m256d th;
+    if constexpr (want_cos) {
+        th = _mm256_sub_pd(_mm256_set1_pd(90.0), a);  // cos r = sin(90 - |r|)
+    } else {  // sin r = sin(sign(r)·(180 - |r|)) for |r| > 90
+        const __m256d f = _mm256_or_pd(_mm256_sub_pd(_mm256_set1_pd(180.0), a), _mm256_and_pd(sgn, r));
+        th = _mm256_blendv_pd(r, f, _mm256_cmp_pd(a, _mm256_set1_pd(90.0), _CMP_GT_OQ));
+    }
+    const __m256d t = _mm256_mul_pd(th, _mm256_set1_pd(0.017453292519943295)), z = _mm256_mul_pd(t, t);
+    __m256d p = _mm256_add_pd(_mm256_set1_pd(1.0 / 362880.0), _mm256_mul_pd(z, _mm256_set1_pd(-1.0 / 39916800.0)));
+    p = _mm256_add_pd(_mm256_set1_pd(-1.0 / 5040.0), _mm256_mul_pd(z, p));
+    p = _mm256_add_pd(_mm256_set1_pd(1.0 / 120.0), _mm256_mul_pd(z, p));
+    p = _mm256_add_pd(_mm256_set1_pd(-1.0 / 6.0), _mm256_mul_pd(z, p));
+    return _mm256_add_pd(t, _mm256_mul_pd(_mm256_mul_pd(t, z), p));
+}
+
+// A cheap evaluation of a skip-planned `pre` on all W lanes of R that settles most conditions without the
+// exact sine: per op a value and a bound on its distance to what exec_blk computes (the operation's
+// own spread from its operands' errors, plus its roundings: 2^-51 of the value, a generous two; sin/cos from sincos_deg4_approx, 1e-7 from the true function and the exact kernel 1e-14
+// from it, plus pi/180 per degree of input error; no bound for |x| >= 2^40 or NaN). Bit j set where the
+// comparison is certain (its operands further apart than both errors); the conditions go to R's cond row,
+// where uncertain lanes are for skip_exact to overwrite. Op by op over the W / 4 groups.
 template <int W>
-u64 skip_certain_all(const Program &pr, const double *R, const double *sIn, const double *sV, size_t D) {
+u64 skip_approx_all(const Program &pr, double *R) {
     constexpr int NG = W / 4;
     const size_t n = pr.skip.size();
-    alignas(32) double dl[64][W];
-    const __m256d zero = _mm256_setzero_pd(), sgn = _mm256_set1_pd(-0.0), U = _mm256_set1_pd(0x1p-51),
+    alignas(32) double v[64][W], e[64][W];
+    const __m256d zero = _mm256_setzero_pd(), sgn = _mm256_set1_pd(-0.0), one = _mm256_set1_pd(1.0), U = _mm256_set1_pd(0x1p-51),
                   TINY = _mm256_set1_pd(1e-300), INF = _mm256_set1_pd(std::numeric_limits<double>::infinity());
-    auto ab = [&](__m256d v) { return _mm256_andnot_pd(sgn, v); };
-    auto L = [](const double *p, int g) { return _mm256_loadu_pd(p + 4 * g); };
-    auto dlt = [&](i32 a, int g) {
-        if (a >= 0) return _mm256_load_pd(dl[a] + 4 * g);
-        const size_t r = size_t(-1 - a);
-        return r < D ? ab(_mm256_sub_pd(L(R + r * W, g), L(sIn + r * W, g))) : zero;
-    };
-    auto vrow = [&](i32 a) {
-        return a >= 0 ? sV + size_t(a) * W : size_t(-1 - a) < D ? sIn + size_t(-1 - a) * W : R + size_t(-1 - a) * W;
-    };
-    auto rnd = [&](__m256d e, __m256d mag) { return _mm256_add_pd(_mm256_add_pd(e, _mm256_mul_pd(U, _mm256_add_pd(mag, e))), TINY); };
+    auto ab = [&](__m256d x) { return _mm256_andnot_pd(sgn, x); };
+    auto rnd = [&](__m256d er, __m256d mag) { return _mm256_add_pd(_mm256_add_pd(er, _mm256_mul_pd(U, _mm256_add_pd(mag, er))), TINY); };
+    auto ld = [&](i32 a, int g) { return a >= 0 ? _mm256_load_pd(v[a] + 4 * g) : _mm256_loadu_pd(R + size_t(-1 - a) * W + 4 * g); };
+    auto le = [&](i32 a, int g) { return a >= 0 ? _mm256_load_pd(e[a] + 4 * g) : zero; };
     for (size_t i = 0; i < n; i++) {
         const Program::SkipOp &o = pr.skip[i];
-        double *out = dl[i];
-        const double *vi = sV + i * W;
+        const __m256d kb = _mm256_set1_pd(o.kb);
         switch (o.op) {
-        case Op::Const: for (int g = 0; g < NG; g++) _mm256_store_pd(out + 4 * g, zero); break;
-        case Op::Neg: case Op::Abs: for (int g = 0; g < NG; g++) _mm256_store_pd(out + 4 * g, dlt(o.a, g)); break;
-        case Op::Add: case Op::Sub:
-            for (int g = 0; g < NG; g++)
-                _mm256_store_pd(out + 4 * g, rnd(o.bimm ? dlt(o.a, g) : _mm256_add_pd(dlt(o.a, g), dlt(o.b, g)), ab(L(vi, g))));
+        case Op::Const:
+            for (int g = 0; g < NG; g++) { _mm256_store_pd(v[i] + 4 * g, kb); _mm256_store_pd(e[i] + 4 * g, zero); }
             break;
-        case Op::Mul: case Op::MulAddK: {
-            const __m256d k = _mm256_set1_pd(std::fabs(o.kb));
-            const double *va = vrow(o.a), *vb = (o.op == Op::Mul && o.bimm) ? nullptr : vrow(o.b);
+        case Op::Add: case Op::Sub:
             for (int g = 0; g < NG; g++) {
-                const __m256d da = dlt(o.a, g), m = ab(L(vi, g));
-                __m256d e;
-                if (!vb) {
-                    e = _mm256_mul_pd(k, da);
-                } else {
-                    const __m256d db = dlt(o.b, g);
-                    e = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(ab(L(va, g)), db), _mm256_mul_pd(ab(L(vb, g)), da)), _mm256_mul_pd(da, db));
-                }
-                e = o.op == Op::MulAddK ? rnd(rnd(e, _mm256_add_pd(m, k)), m) : rnd(e, m);
-                _mm256_store_pd(out + 4 * g, e);
+                const __m256d a = ld(o.a, g), b = o.bimm ? kb : ld(o.b, g);
+                const __m256d r = o.op == Op::Add ? _mm256_add_pd(a, b) : _mm256_sub_pd(a, b);
+                _mm256_store_pd(v[i] + 4 * g, r);
+                _mm256_store_pd(e[i] + 4 * g, rnd(o.bimm ? le(o.a, g) : _mm256_add_pd(le(o.a, g), le(o.b, g)), ab(r)));
             }
             break;
-        }
-        case Op::Sin: case Op::Cos: {
-            // deg_lane reduces exactly below 2^44; beyond 2^40 no bound is claimed.
-            const double *va = vrow(o.a);
-            const __m256d deg = _mm256_set1_pd(0.017453292519943295 * (1 + 1e-12)), err = _mm256_set1_pd(2e-14), lim = _mm256_set1_pd(0x1p40);
+        case Op::Mul: case Op::MulAddK:
             for (int g = 0; g < NG; g++) {
-                const __m256d ok = _mm256_cmp_pd(ab(L(va, g)), lim, _CMP_LT_OQ);
-                _mm256_store_pd(out + 4 * g, _mm256_blendv_pd(INF, _mm256_add_pd(_mm256_mul_pd(dlt(o.a, g), deg), err), ok));
+                const __m256d a = ld(o.a, g), ea = le(o.a, g);
+                __m256d r, er;
+                if (o.op == Op::Mul && o.bimm) {
+                    r = _mm256_mul_pd(a, kb);
+                    er = rnd(_mm256_mul_pd(_mm256_set1_pd(std::fabs(o.kb)), ea), ab(r));
+                } else {
+                    const __m256d b = ld(o.b, g), eb = le(o.b, g);
+                    const __m256d pe = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(ab(a), eb), _mm256_mul_pd(ab(b), ea)), _mm256_mul_pd(ea, eb));
+                    const __m256d p = _mm256_mul_pd(a, b);
+                    if (o.op == Op::Mul) {
+                        r = p;
+                        er = rnd(pe, ab(r));
+                    } else {
+                        r = _mm256_add_pd(p, kb);
+                        er = rnd(rnd(pe, ab(p)), ab(r));
+                    }
+                }
+                _mm256_store_pd(v[i] + 4 * g, r);
+                _mm256_store_pd(e[i] + 4 * g, er);
+            }
+            break;
+        case Op::Neg: case Op::Abs:
+            for (int g = 0; g < NG; g++) {
+                const __m256d a = ld(o.a, g);
+                _mm256_store_pd(v[i] + 4 * g, o.op == Op::Neg ? _mm256_xor_pd(a, sgn) : ab(a));
+                _mm256_store_pd(e[i] + 4 * g, le(o.a, g));
+            }
+            break;
+        case Op::Sin: case Op::Cos: {
+            const __m256d deg = _mm256_set1_pd(0.017453292519943295 * (1 + 1e-12)), err = _mm256_set1_pd(1.1e-7), lim = _mm256_set1_pd(0x1p40);
+            for (int g = 0; g < NG; g++) {
+                const __m256d x = ld(o.a, g), ok = _mm256_cmp_pd(ab(x), lim, _CMP_LT_OQ);  // NaN: not ok
+                const __m256d r = o.op == Op::Cos ? sincos_deg4_approx<true>(x) : sincos_deg4_approx<false>(x);
+                _mm256_store_pd(v[i] + 4 * g, _mm256_and_pd(r, ok));
+                _mm256_store_pd(e[i] + 4 * g, _mm256_blendv_pd(INF, _mm256_add_pd(_mm256_mul_pd(le(o.a, g), deg), err), ok));
             }
             break;
         }
         case Op::Lt: case Op::Le: {
-            if (i32(i) != pr.skip_cond) { for (int g = 0; g < NG; g++) _mm256_store_pd(out + 4 * g, zero); break; }
-            const double *va = vrow(o.a), *vb = o.bimm ? nullptr : vrow(o.b);
-            const __m256d kb = _mm256_set1_pd(o.kb), shrink = _mm256_set1_pd(1 - 0x1p-50), grow = _mm256_set1_pd(1 + 1e-9);
+            const bool lt = o.op == Op::Lt;
+            if (i32(i) != pr.skip_cond) {  // dead (plan_skip): never read
+                for (int g = 0; g < NG; g++) { _mm256_store_pd(v[i] + 4 * g, zero); _mm256_store_pd(e[i] + 4 * g, zero); }
+                break;
+            }
+            const __m256d shrink = _mm256_set1_pd(1 - 0x1p-50), grow = _mm256_set1_pd(1 + 1e-9);
+            double *cr = R + size_t(pr.cond) * W;
             u64 cert = 0;
             for (int g = 0; g < NG; g++) {
-                const __m256d a = L(va, g), b = vb ? L(vb, g) : kb;
+                const __m256d a = ld(o.a, g), b = o.bimm ? kb : ld(o.b, g);
+                _mm256_storeu_pd(cr + 4 * g, _mm256_and_pd(lt ? _mm256_cmp_pd(a, b, _CMP_LT_OQ) : _mm256_cmp_pd(a, b, _CMP_LE_OQ), one));
                 const __m256d m = _mm256_mul_pd(ab(_mm256_sub_pd(a, b)), shrink);
-                const __m256d need = _mm256_add_pd(_mm256_mul_pd(_mm256_add_pd(dlt(o.a, g), vb ? dlt(o.b, g) : zero), grow), TINY);
+                const __m256d need = _mm256_add_pd(_mm256_mul_pd(_mm256_add_pd(le(o.a, g), o.bimm ? zero : le(o.b, g)), grow), TINY);
                 cert |= u64(unsigned(_mm256_movemask_pd(_mm256_cmp_pd(m, need, _CMP_GT_OQ)))) << (4 * g);
             }
             return cert;
@@ -2314,9 +2350,9 @@ u64 skip_certain_all(const Program &pr, const double *R, const double *sIn, cons
 }
 
 // The exact evaluation of a skip-planned `pre` on nc chunks of 4 lanes (ix, 4 per chunk), as exec_blk computes
-// it, op by op over the chunks: every op's value into its row of sV, the condition into R, the slots into sIn.
+// it, op by op over the chunks: the condition into R.
 template <int W>
-void skip_exact(const Program &pr, double *R, double *sV, double *sIn, size_t D, const int *ix, int nc) {
+void skip_exact(const Program &pr, double *R, const int *ix, int nc) {
     const size_t n = pr.skip.size();
     alignas(32) double v[64][W];
     const __m256d sgn = _mm256_set1_pd(-0.0), one = _mm256_set1_pd(1.0);
@@ -2359,12 +2395,7 @@ void skip_exact(const Program &pr, double *R, double *sV, double *sIn, size_t D,
             _mm256_store_pd(v[i] + 4 * c, r);
         }
     }
-    const int nl = 4 * nc;
-    for (size_t i = 0; i < n; i++)
-        for (int l = 0; l < nl; l++) sV[i * W + size_t(ix[l])] = v[i][l];
-    for (int l = 0; l < nl; l++) R[size_t(pr.cond) * W + size_t(ix[l])] = v[pr.skip_cond][l];
-    for (size_t r = 0; r < D; r++)
-        for (int l = 0; l < nl; l++) sIn[r * W + size_t(ix[l])] = R[r * W + size_t(ix[l])];
+    for (int l = 0; l < 4 * nc; l++) R[size_t(pr.cond) * W + size_t(ix[l])] = v[pr.skip_cond][l];
 }
 #endif
 
@@ -2452,20 +2483,14 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
     size_t kf = k0;
     StreamOut so;
     int next = 0, live = 0;
-    auto set_evt = [&](int j) { evt[j] = det[j] ? 0 : std::min(s0[j] + count, b0[j] + pw[j]); };
-    // Skipping state of the programs planned for it: per op a row of values and the slots of the lanes' last
-    // exact evaluation; valid: slots whose state is that of their lane.
-    struct SkipSt { std::vector<double> in, v; u64 valid = 0; };
-    std::vector<SkipSt> sk(prs.size());
-    bool any_skip = false;
-    for (size_t k = 0; k < prs.size(); k++)
-        if (!prs[k]->skip.empty()) {
-            sk[k].in.assign(D * W, 0.0);
-            sk[k].v.assign(prs[k]->skip.size() * W, 0.0);
-            any_skip = true;
-        }
+    // min_evt never exceeds the least evt; when the slot holding it changes, it is recomputed before its next use.
+    bool evt_dirty = false;
+    auto set_evt = [&](int j) {
+        if (evt[j] == min_evt) evt_dirty = true;
+        evt[j] = det[j] ? 0 : std::min(s0[j] + count, b0[j] + pw[j]);
+        min_evt = std::min(min_evt, evt[j]);
+    };
     auto load = [&](int j) {  // next < n
-        if (any_skip) for (SkipSt &x : sk) x.valid &= ~(u64(1) << j);
         const int li = next++;
         lane[j] = li;
         for (size_t k = 0; k < D; k++) R[k * W + size_t(j)] = tort[k * W + size_t(j)] = cur[k * L + size_t(li)];
@@ -2486,43 +2511,29 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
         lane[j] = -1;
         empty |= u64(1) << j;
         known &= ~(u64(1) << j);
+        if (evt[j] == min_evt) evt_dirty = true;
         evt[j] = ~u64(0);  // empty slots never have timed events (min_evt below)
     };
     // Registers 0..D-1 (the incoming stack) are never written by `pre` or `then` (code generation does not free
     // or reuse input slots): each unit blends its outputs back into them. A slot is refilled at a period boundary.
     static_assert(W % 8 == 0);
-    auto run_pre = [&](size_t k, const Program *pr) {
+    // A program planned for skipping (Program::skip) settles its condition with skip_approx_all, and exactly
+    // only on the lanes that leaves uncertain.
+    auto run_pre = [&](const Program *pr) {
 #if PARROCHA_AVX2
         if (pr->skip.empty()) {
             if (W == JIT_W && pr->jpre) pr->jpre(R);
             else exec_blk<W>(pr->pre, R, 0, W, nullptr);
             return;
         }
-        SkipSt &x = sk[k];
-        const size_t c = pr->cond, ci = size_t(pr->skip_cond);
-        u64 todo = 0;  // occupied slots evaluated exactly
-        const u64 cert_all = (x.valid & ~empty) ? skip_certain_all<W>(*pr, R, x.in.data(), x.v.data(), D) : 0;
-        for (int j0 = 0; j0 < W; j0 += 4) {
-            const u32 live = u32(~empty >> j0) & 15;
-            if (!live) continue;  // an empty group's condition is never read
-            u32 cm = 0;
-            if ((u32(x.valid >> j0) & live) == live) {
-                cm = u32(cert_all >> j0) & 15;
-                // The lanes' last conditions; uncertain ones are overwritten below.
-                std::memcpy(R + c * W + size_t(j0), x.v.data() + ci * W + size_t(j0), sizeof(double) * 4);
-            }
-            todo |= u64(live & ~cm) << j0;
-        }
-        // Uncertain lanes packed 4 at a time (the last chunk repeats a lane: the same values twice).
-        if (todo) {
-            x.valid |= todo;
+        u64 todo = ~skip_approx_all<W>(*pr, R) & ~empty & (W == 64 ? ~u64(0) : (u64(1) << W) - 1);
+        if (todo) {  // uncertain lanes packed 4 at a time (the last chunk repeats a lane: the same values twice)
             int ix[W], nl = 0;
             for (; todo; todo &= todo - 1) ix[nl++] = std::countr_zero(todo);
             while (nl % 4) { ix[nl] = ix[nl - 1]; nl++; }
-            skip_exact<W>(*pr, R, x.v.data(), x.in.data(), D, ix, nl / 4);
+            skip_exact<W>(*pr, R, ix, nl / 4);
         }
 #else
-        (void)k;
         if (W == JIT_W && pr->jpre) pr->jpre(R);
         else exec_blk<W>(pr->pre, R, 0, W, nullptr);
 #endif
@@ -2537,7 +2548,7 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
             // One program: a false condition means a final state now (retired before `then`); every slot left is
             // true, or empty with garbage that is never read, so the outputs need no blend.
             const Program *pr = prs[0];
-            run_pre(0, pr);
+            run_pre(pr);
             const u64 zm = mask_zero<W>(R + size_t(pr->cond) * W);
             if (zm) {
                 bool retired = false;
@@ -2545,8 +2556,9 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
                     retire(std::countr_zero(m));
                     retired = true;
                 }
-                if (retired) {
+                if (retired && evt_dirty) {
                     min_evt = min_u64<W>(evt);
+                    evt_dirty = false;
                 }
             }
             if (live == 0) continue;
@@ -2563,7 +2575,7 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
             took = 0;
             for (size_t k = 0; k < prs.size(); k++) {
                 const Program *pr = prs[k];
-                run_pre(k, pr);
+                run_pre(pr);
                 const double *c = R + size_t(pr->cond) * W;
                 const u64 tm = ~mask_zero<W>(c) & FULL;  // c != 0 (NaN included)
                 took |= tm;
@@ -2586,6 +2598,7 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
         // later period is the identity). Empty slots compute garbage that is never read.
         P++;
         so.lane_units += u64(live) * prs.size();
+
         u64 cand = 0;
         const u64 seeking = ~empty & ~known;  // slots whose state is compared with the tortoise
         if (k0 < D && seeking) {
@@ -2638,12 +2651,18 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
                 if (r == 0) retire(j);
             } else if (lam == pw[j]) {
                 for (size_t k = 0; k < D; k++) tort[k * W + size_t(j)] = R[k * W + size_t(j)];
-                pw[j] *= 2;
+                // The tortoise moves every pw periods: a cycle is seen at most pw + lam periods after it starts, so pw
+                // stops doubling at 32 and grows only with the lane's age (a 32nd of it), still reaching any lam
+                // (every period is compared anyway; a save is a copy of the state).
+                if (pw[j] < std::max<u64>(32, (P - s0[j]) / 32)) pw[j] *= 2;
                 b0[j] = P;
                 set_evt(j);
             }
         }
-        min_evt = min_u64<W>(evt);
+        if (evt_dirty) {
+            min_evt = min_u64<W>(evt);
+            evt_dirty = false;
+        }
     }
     return so;
 }

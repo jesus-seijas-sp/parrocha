@@ -95,9 +95,11 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   the body of an iterated function (each unit's test and update) is compiled to a fused loop that keeps its
   registers in vector registers (NEON on ARM64, AVX2 on x86-64 Linux): same operations, same order, no FMA,
   checked bit for bit against the interpreter before use and never writable and executable at once
-  (`PARROCHA_NOJIT=1` turns it off); on x86-64, a test built from +, −, ·, sin and cos is not re-evaluated on a
-  lane whose inputs have moved less than a proven bound on what could change its outcome since the last exact
-  evaluation (the same result; `PARROCHA_NOSKIP=1` evaluates every time);
+  (`PARROCHA_NOJIT=1` turns it off); on x86-64, a test built from +, −, ·, sin and cos is first settled with a
+  short sine polynomial and a proven bound on its error, exactly only where that bound could change the outcome
+  (the same result; `PARROCHA_NOSKIP=1` evaluates it exactly every time); cycle detection compares every period
+  and moves its reference state at least every 32 periods (or a 32nd of the lane's age), so a lane that has
+  fallen into a cycle stops soon after;
   shadings of types 1–7.
 - **Patterns**: coloured tiling patterns are sampled point by point through any depth of nesting, down to the
   level where a cell is smaller than a pixel, below which a cell contributes its exact average colour.
