@@ -2226,12 +2226,13 @@ void jit_programs(Type4::Impl &I) {
 // Lanes [0, n) of `cur` (stride Type4::LANES) are read and overwritten with the state after the run.
 struct StreamOut { u64 lane_units = 0, cycles = 0; };
 
+
 #if PARROCHA_AVX2
-// sin (or cos) of x degrees on 4 lanes within 7e-8 of the true function for |x| < 2^40 (the caller bounds no
+// sin (or cos) of x degrees on 4 lanes within 1.8e-4 of the true function for |x| < 2^40 (the caller bounds no
 // other lane). r = x - 360·round(x/360) is exact there (a multiple of 360 below 2^41 taken from a double within
 // 181 of it, so a multiple of x's ulp no larger than x), and so is the fold into [-91, 90] (Sterbenz; 90 - |r|
-// for |r| < 45 rounds by 7e-15 degrees); the Taylor polynomial to t^11 is within |t|^13/13! < 6.7e-8 of
-// sin t for |t| <= 91 degrees, its own roundings near 1e-15.
+// for |r| < 45 rounds by 7e-15 degrees); the Taylor polynomial to t^7 is within |t|^9/9! < 1.77e-4 of
+// sin t for |t| <= 91 degrees, its own roundings near 1e-15 (fused or not).
 template <bool want_cos>
 inline __m256d sincos_deg4_approx(__m256d x) {
     const __m256d sgn = _mm256_set1_pd(-0.0);
@@ -2246,21 +2247,26 @@ inline __m256d sincos_deg4_approx(__m256d x) {
         th = _mm256_blendv_pd(r, f, _mm256_cmp_pd(a, _mm256_set1_pd(90.0), _CMP_GT_OQ));
     }
     const __m256d t = _mm256_mul_pd(th, _mm256_set1_pd(0.017453292519943295)), z = _mm256_mul_pd(t, t);
-    __m256d p = _mm256_add_pd(_mm256_set1_pd(1.0 / 362880.0), _mm256_mul_pd(z, _mm256_set1_pd(-1.0 / 39916800.0)));
-    p = _mm256_add_pd(_mm256_set1_pd(-1.0 / 5040.0), _mm256_mul_pd(z, p));
-    p = _mm256_add_pd(_mm256_set1_pd(1.0 / 120.0), _mm256_mul_pd(z, p));
+#ifdef __FMA__
+    __m256d p = _mm256_fmadd_pd(z, _mm256_set1_pd(-1.0 / 5040.0), _mm256_set1_pd(1.0 / 120.0));
+    p = _mm256_fmadd_pd(z, p, _mm256_set1_pd(-1.0 / 6.0));
+    return _mm256_fmadd_pd(_mm256_mul_pd(t, z), p, t);
+#else
+    __m256d p = _mm256_add_pd(_mm256_set1_pd(1.0 / 120.0), _mm256_mul_pd(z, _mm256_set1_pd(-1.0 / 5040.0)));
     p = _mm256_add_pd(_mm256_set1_pd(-1.0 / 6.0), _mm256_mul_pd(z, p));
     return _mm256_add_pd(t, _mm256_mul_pd(_mm256_mul_pd(t, z), p));
+#endif
 }
 
 // A cheap evaluation of a skip-planned `pre` on all W lanes of R that settles most conditions without the
 // exact sine: per op a value and a bound on its distance to what exec_blk computes (the operation's
-// own spread from its operands' errors, plus its roundings: 2^-51 of the value, a generous two; sin/cos from sincos_deg4_approx, 1e-7 from the true function and the exact kernel 1e-14
+// own spread from its operands' errors, plus its roundings: 2^-51 of the value, a generous two; sin/cos from sincos_deg4_approx, 1.8e-4 from the true function and the exact kernel 1e-14
 // from it, plus pi/180 per degree of input error; no bound for |x| >= 2^40 or NaN). Bit j set where the
 // comparison is certain (its operands further apart than both errors); the conditions go to R's cond row,
-// where uncertain lanes are for skip_exact to overwrite. Op by op over the W / 4 groups.
+// where uncertain lanes are for skip_exact to overwrite; truth: bit j set where lane j's comparison came out
+// true here. Op by op over the W / 4 groups.
 template <int W>
-u64 skip_approx_all(const Program &pr, double *R) {
+u64 skip_approx_all(const Program &pr, double *R, u64 &truth) {
     constexpr int NG = W / 4;
     const size_t n = pr.skip.size();
     alignas(32) double v[64][W], e[64][W];
@@ -2316,7 +2322,7 @@ u64 skip_approx_all(const Program &pr, double *R) {
             }
             break;
         case Op::Sin: case Op::Cos: {
-            const __m256d deg = _mm256_set1_pd(0.017453292519943295 * (1 + 1e-12)), err = _mm256_set1_pd(1.1e-7), lim = _mm256_set1_pd(0x1p40);
+            const __m256d deg = _mm256_set1_pd(0.017453292519943295 * (1 + 1e-12)), err = _mm256_set1_pd(2e-4), lim = _mm256_set1_pd(0x1p40);
             for (int g = 0; g < NG; g++) {
                 const __m256d x = ld(o.a, g), ok = _mm256_cmp_pd(ab(x), lim, _CMP_LT_OQ);  // NaN: not ok
                 const __m256d r = o.op == Op::Cos ? sincos_deg4_approx<true>(x) : sincos_deg4_approx<false>(x);
@@ -2333,19 +2339,23 @@ u64 skip_approx_all(const Program &pr, double *R) {
             }
             const __m256d shrink = _mm256_set1_pd(1 - 0x1p-50), grow = _mm256_set1_pd(1 + 1e-9);
             double *cr = R + size_t(pr.cond) * W;
-            u64 cert = 0;
+            u64 cert = 0, tr = 0;
             for (int g = 0; g < NG; g++) {
                 const __m256d a = ld(o.a, g), b = o.bimm ? kb : ld(o.b, g);
-                _mm256_storeu_pd(cr + 4 * g, _mm256_and_pd(lt ? _mm256_cmp_pd(a, b, _CMP_LT_OQ) : _mm256_cmp_pd(a, b, _CMP_LE_OQ), one));
+                const __m256d t = lt ? _mm256_cmp_pd(a, b, _CMP_LT_OQ) : _mm256_cmp_pd(a, b, _CMP_LE_OQ);
+                _mm256_storeu_pd(cr + 4 * g, _mm256_and_pd(t, one));
+                tr |= u64(unsigned(_mm256_movemask_pd(t))) << (4 * g);
                 const __m256d m = _mm256_mul_pd(ab(_mm256_sub_pd(a, b)), shrink);
                 const __m256d need = _mm256_add_pd(_mm256_mul_pd(_mm256_add_pd(le(o.a, g), o.bimm ? zero : le(o.b, g)), grow), TINY);
                 cert |= u64(unsigned(_mm256_movemask_pd(_mm256_cmp_pd(m, need, _CMP_GT_OQ)))) << (4 * g);
             }
+            truth = tr;
             return cert;
         }
-        default: return 0;
+        default: truth = 0; return 0;
         }
     }
+    truth = 0;
     return 0;
 }
 
@@ -2416,25 +2426,24 @@ inline u64 mask_eq64(const u64 *a, const u64 *b) {
     for (int j = 0; j < W; j++) m |= u64(a[j] == b[j]) << j;
     return m;
 }
-// min over v[0..W) (unsigned).
+// Bit j set where v[j] <= x (unsigned).
 template <int W>
-inline u64 min_u64(const u64 *v) {
+inline u64 mask_le_u64(const u64 *v, u64 x) {
 #if PARROCHA_AVX2
     if constexpr (W % 4 == 0) {
         const __m256i sb = _mm256_set1_epi64x(i64(0x8000000000000000ull));  // unsigned order as signed
-        __m256i m = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(v)), sb);
-        for (int i = 4; i < W; i += 4) {
-            const __m256i x = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(v + i)), sb);
-            m = _mm256_blendv_epi8(m, x, _mm256_cmpgt_epi64(m, x));
+        const __m256i xs = _mm256_set1_epi64x(i64(x ^ 0x8000000000000000ull));
+        u64 m = 0;
+        for (int i = 0; i < W; i += 4) {
+            const __m256i a = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(v + i)), sb);
+            m |= u64(unsigned(_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpgt_epi64(a, xs))))) << i;
         }
-        alignas(32) u64 t[4];
-        _mm256_store_si256(reinterpret_cast<__m256i *>(t), _mm256_xor_si256(m, sb));
-        return std::min(std::min(t[0], t[1]), std::min(t[2], t[3]));
+        return ~m & (W == 64 ? ~u64(0) : (u64(1) << W) - 1);
     }
 #endif
-    u64 me = ~u64(0);
-    for (int j = 0; j < W; j++) me = std::min(me, v[j]);
-    return me;
+    u64 m = 0;
+    for (int j = 0; j < W; j++) m |= u64(v[j] <= x) << j;
+    return m;
 }
 template <int W>
 inline u64 mask_zero(const double *c) {
@@ -2464,18 +2473,12 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
     // Per slot, with P the periods run so far: done = P - s0 (periods run on the lane), lam = P - b0 (Brent's
     // steps since the tortoise was saved). evt: the first P at which the slot needs a look without a state match
     // (done reaches count, lam reaches pw; 0 once its cycle is known: every period). Between events a period
-    // costs a few vector compares (empty slots and min_evt as scalars).
+    // costs a few vector compares (empty slots as a scalar).
     u64 s0[W], b0[W], pw[W], rem[W], evt[W];
     std::fill_n(evt, W, ~u64(0));
-    // Bit j set where pred(j): plain loops over the slots that compile to vector compares.
-    auto bits = [](auto &&pred) {
-        u64 m = 0;
-        for (int j = 0; j < W; j++) m |= u64(pred(j)) << j;
-        return m;
-    };
     double mult[W];
     u8 det[W];
-    u64 P = 0, min_evt = ~u64(0), known = 0;  // known: slots whose cycle is known (det)
+    u64 P = 0, known = 0;  // known: slots whose cycle is known (det)
     u64 empty = W == 64 ? ~u64(0) : (u64(1) << W) - 1;  // slots without a lane
     size_t k0 = D;  // first register of the state proper (not a counter)
     for (size_t k = 0; k < D; k++)
@@ -2483,20 +2486,13 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
     size_t kf = k0;
     StreamOut so;
     int next = 0, live = 0;
-    // min_evt never exceeds the least evt; when the slot holding it changes, it is recomputed before its next use.
-    bool evt_dirty = false;
-    auto set_evt = [&](int j) {
-        if (evt[j] == min_evt) evt_dirty = true;
-        evt[j] = det[j] ? 0 : std::min(s0[j] + count, b0[j] + pw[j]);
-        min_evt = std::min(min_evt, evt[j]);
-    };
+    auto set_evt = [&](int j) { evt[j] = det[j] ? 0 : std::min(s0[j] + count, b0[j] + pw[j]); };
     auto load = [&](int j) {  // next < n
         const int li = next++;
         lane[j] = li;
         for (size_t k = 0; k < D; k++) R[k * W + size_t(j)] = tort[k * W + size_t(j)] = cur[k * L + size_t(li)];
         s0[j] = P, b0[j] = P, pw[j] = 1, det[j] = 0, rem[j] = 0, mult[j] = 0;
         set_evt(j);
-        min_evt = std::min(min_evt, evt[j]);
         live++;
         empty &= ~(u64(1) << j);
     };
@@ -2511,56 +2507,50 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
         lane[j] = -1;
         empty |= u64(1) << j;
         known &= ~(u64(1) << j);
-        if (evt[j] == min_evt) evt_dirty = true;
-        evt[j] = ~u64(0);  // empty slots never have timed events (min_evt below)
+        evt[j] = ~u64(0);  // empty slots never have timed events
     };
     // Registers 0..D-1 (the incoming stack) are never written by `pre` or `then` (code generation does not free
     // or reuse input slots): each unit blends its outputs back into them. A slot is refilled at a period boundary.
     static_assert(W % 8 == 0);
     // A program planned for skipping (Program::skip) settles its condition with skip_approx_all, and exactly
     // only on the lanes that leaves uncertain.
-    auto run_pre = [&](const Program *pr) {
+    // Returns the slots whose condition is not 0 (NaN included).
+    constexpr u64 FULL = W == 64 ? ~u64(0) : (u64(1) << W) - 1;
+    auto run_pre = [&](const Program *pr) -> u64 {
+        const double *c = R + size_t(pr->cond) * W;
 #if PARROCHA_AVX2
-        if (pr->skip.empty()) {
-            if (W == JIT_W && pr->jpre) pr->jpre(R);
-            else exec_blk<W>(pr->pre, R, 0, W, nullptr);
-            return;
+        if (!pr->skip.empty()) {
+            u64 truth;
+            u64 todo = ~skip_approx_all<W>(*pr, R, truth) & ~empty & FULL;
+            if (todo) {  // uncertain lanes packed 4 at a time (the last chunk repeats a lane: the same values twice)
+                int ix[W], nl = 0;
+                for (u64 t = todo; t; t &= t - 1) ix[nl++] = std::countr_zero(t);
+                while (nl % 4) { ix[nl] = ix[nl - 1]; nl++; }
+                skip_exact<W>(*pr, R, ix, nl / 4);
+                truth &= ~todo;
+                for (; todo; todo &= todo - 1) {
+                    const int j = std::countr_zero(todo);
+                    truth |= u64(c[j] != 0) << j;
+                }
+            }
+            return truth;
         }
-        u64 todo = ~skip_approx_all<W>(*pr, R) & ~empty & (W == 64 ? ~u64(0) : (u64(1) << W) - 1);
-        if (todo) {  // uncertain lanes packed 4 at a time (the last chunk repeats a lane: the same values twice)
-            int ix[W], nl = 0;
-            for (; todo; todo &= todo - 1) ix[nl++] = std::countr_zero(todo);
-            while (nl % 4) { ix[nl] = ix[nl - 1]; nl++; }
-            skip_exact<W>(*pr, R, ix, nl / 4);
-        }
-#else
+#endif
         if (W == JIT_W && pr->jpre) pr->jpre(R);
         else exec_blk<W>(pr->pre, R, 0, W, nullptr);
-#endif
+        return ~mask_zero<W>(c) & FULL;
     };
     for (;;) {
         while (empty && next < n) load(std::countr_zero(empty));
         if (live == 0) break;
-        constexpr u64 FULL = W == 64 ? ~u64(0) : (u64(1) << W) - 1;
         u64 took = FULL;  // bit j: some unit of the period took its then branch in slot j (else its state is unchanged)
         bool all_took = true;
         if (prs.size() == 1) {
             // One program: a false condition means a final state now (retired before `then`); every slot left is
             // true, or empty with garbage that is never read, so the outputs need no blend.
             const Program *pr = prs[0];
-            run_pre(pr);
-            const u64 zm = mask_zero<W>(R + size_t(pr->cond) * W);
-            if (zm) {
-                bool retired = false;
-                for (u64 m = zm & ~empty; m; m &= m - 1) {
-                    retire(std::countr_zero(m));
-                    retired = true;
-                }
-                if (retired && evt_dirty) {
-                    min_evt = min_u64<W>(evt);
-                    evt_dirty = false;
-                }
-            }
+            const u64 zm = ~run_pre(pr) & FULL;
+            for (u64 m = zm & ~empty; m; m &= m - 1) retire(std::countr_zero(m));
             if (live == 0) continue;
             if (W == JIT_W && pr->jthen_all) {
                 pr->jthen_all(R);  // slots of retired lanes (cond 0) are overwritten: they are never read again
@@ -2575,9 +2565,8 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
             took = 0;
             for (size_t k = 0; k < prs.size(); k++) {
                 const Program *pr = prs[k];
-                run_pre(pr);
+                const u64 tm = run_pre(pr);  // c != 0 (NaN included)
                 const double *c = R + size_t(pr->cond) * W;
-                const u64 tm = ~mask_zero<W>(c) & FULL;  // c != 0 (NaN included)
                 took |= tm;
                 const int nt = std::popcount(tm);
                 if (!nt) continue;  // identity in every slot
@@ -2617,7 +2606,7 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
         } else if (k0 >= D) {
             cand = seeking;
         }
-        if (P >= min_evt) cand |= bits([&](int j) { return P >= evt[j]; });
+        cand |= mask_le_u64<W>(evt, P);
         if (!all_took) cand |= ~took & FULL;
         cand &= ~empty;
         if (!cand) continue;
@@ -2658,10 +2647,6 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
                 b0[j] = P;
                 set_evt(j);
             }
-        }
-        if (evt_dirty) {
-            min_evt = min_u64<W>(evt);
-            evt_dirty = false;
         }
     }
     return so;
