@@ -12,6 +12,11 @@
 // A pipe may start at a later place `start` (it is then s_0, and the cuts are at start + k*C).
 //
 // Workers stay at most `window` chunks ahead of the consumer: memory is bounded (about 56 B per token).
+//
+// With `fuse_paths`, a run of path construction operators each with exactly its operands (numbers only: x y m,
+// x y l, 6 c, 4 v, 4 y, h, 4 re) comes as one PathOps token: its operators and their numbers in the pipe's
+// arrays, its text the bytes of the run (they lex to the same tokens, for a consumer that must see them one by
+// one). The interpreter applies such a run in one tight loop instead of a token at a time.
 #pragma once
 #include <algorithm>
 #include <condition_variable>
@@ -32,8 +37,9 @@ public:
     // final (less than upto only when the input is complete and shorter).
     using Avail = std::function<u64(u64 upto)>;
 
-    TokenPipe(Bytes buf, Avail avail, unsigned nthreads, size_t chunk = size_t(512) << 10, u64 start = 0)
-        : buf_(buf), avail_(std::move(avail)), C_(chunk), base_(start), pos_(start) {
+    TokenPipe(Bytes buf, Avail avail, unsigned nthreads, size_t chunk = size_t(512) << 10, u64 start = 0,
+              bool fuse_paths = false)
+        : buf_(buf), avail_(std::move(avail)), C_(chunk), base_(start), fuse_paths_(fuse_paths), pos_(start) {
         window_ = std::max<size_t>(4, size_t(nthreads) * 2);
         slots_.resize(window_);
         for (auto &s : slots_) s = std::make_unique<Slot>();
@@ -57,6 +63,14 @@ public:
     // The numbers of the OpNums token just returned (valid until the next call to next()).
     const double *nums(const Token &t) const { return cs_->nums.data() + (u64(t.i) >> 8); }
     static u32 nums_count(const Token &t) { return u32(t.i & 0xFF); }
+    // Path operators of a PathOps token (PathOp codes; valid until the next call to next()), their numbers in
+    // order (each operator takes its arity).
+    enum PathOp : u8 { PM, PL, PC, PV, PY, PH, PRE };
+    static constexpr u8 path_arity[7] = {2, 2, 6, 4, 4, 0, 4};
+    struct PathRun { u32 op0, nop; u64 num0; };
+    const PathRun &path_run(const Token &t) const { return cs_->pruns[size_t(t.i)]; }
+    const u8 *path_ops(const PathRun &r) const { return cs_->pops.data() + r.op0; }
+    const double *path_nums(const PathRun &r) const { return cs_->nums.data() + r.num0; }
     // Stops the workers; the caller lexes the rest itself from pos().
     void stop() {
         {
@@ -108,7 +122,9 @@ private:
         u64 x = 0;        // start of the first token not kept
         std::vector<Token> toks;
         std::vector<u64> starts, ends;
-        std::vector<double> nums;  // operands of OpNums tokens
+        std::vector<double> nums;  // operands of OpNums and PathOps tokens
+        std::vector<u8> pops;      // operators of PathOps tokens
+        std::vector<PathRun> pruns;
     };
     Bytes buf_;
     Avail avail_;
@@ -119,6 +135,7 @@ private:
     std::mutex mu_;
     std::condition_variable cv_;
     bool stop_ = false;
+    const bool fuse_paths_;
     u64 next_k_ = 0;  // next chunk a worker takes
     u64 cur_ = 0;     // chunk the consumer reads
     size_t idx_ = 0;
@@ -189,6 +206,21 @@ private:
             return t;
         }
     }
+    // PathOp of a keyword, -1 if it is none.
+    static int path_op(Bytes k) {
+        if (k.n == 1) {
+            switch (k.p[0]) {
+            case 'm': return PM;
+            case 'l': return PL;
+            case 'c': return PC;
+            case 'v': return PV;
+            case 'y': return PY;
+            case 'h': return PH;
+            default: return -1;
+            }
+        }
+        return k.n == 2 && k.p[0] == 'r' && k.p[1] == 'e' ? PRE : -1;
+    }
     // s_k (see the header comment) given that bytes [0, n) are final.
     u64 cut(u64 k, u64 n) const {
         if (k == 0) return std::min(base_, n);
@@ -225,6 +257,8 @@ private:
             sl.starts.clear();
             sl.ends.clear();
             sl.nums.clear();
+            sl.pops.clear();
+            sl.pruns.clear();
             sl.last = last;
             sl.n_end = s1;
             // Lex only this chunk plus slack: a worker must not run on to the end of the buffer (a stream of nothing
@@ -241,7 +275,25 @@ private:
             Token run_t[RUN];
             u64 run_s[RUN], run_e[RUN];
             size_t nrun = 0;
+            // The open run of path operators (PathOps), emitted before any other token. (Members read per token
+            // are copied first: the consumer writes its own members, next to them, on every token.)
+            const bool fuse = fuse_paths_;
+            const u8 *const bp = buf_.p;
+            bool pr_open = false;
+            u64 pr_s = 0, pr_e = 0;
+            auto close_run = [&] {
+                if (!pr_open) return;
+                Token t;
+                t.t = Tok::PathOps;
+                t.i = i64(sl.pruns.size() - 1);
+                t.text = Bytes{bp + pr_s, size_t(pr_e - pr_s)};
+                sl.toks.push_back(t);
+                sl.starts.push_back(pr_s);
+                sl.ends.push_back(pr_e);
+                pr_open = false;
+            };
             auto flush = [&] {
+                close_run();
                 for (size_t k = 0; k < nrun; k++) {
                     sl.toks.push_back(run_t[k]);
                     sl.starts.push_back(run_s[k]);
@@ -265,7 +317,25 @@ private:
                     nrun++;
                     continue;
                 }
+                if (fuse && t.t == Tok::Keyword) {
+                    const int k = path_op(t.text);
+                    if (k >= 0 && nrun == path_arity[k]) {
+                        if (pr_open && sl.pruns.back().nop >= 4096) close_run();  // runs of bounded size
+                        if (!pr_open) {
+                            pr_open = true;
+                            pr_s = nrun ? run_s[0] : st;
+                            sl.pruns.push_back(PathRun{u32(sl.pops.size()), 0, sl.nums.size()});
+                        }
+                        for (size_t j = 0; j < nrun; j++) sl.nums.push_back(run_t[j].t == Tok::Int ? double(run_t[j].i) : run_t[j].r);
+                        sl.pops.push_back(u8(k));
+                        sl.pruns.back().nop++;
+                        pr_e = lx.pos();
+                        nrun = 0;
+                        continue;
+                    }
+                }
                 if (t.t == Tok::Keyword && nrun > 0) {
+                    close_run();
                     const u64 first = sl.nums.size();
                     for (size_t k = 0; k < nrun; k++) sl.nums.push_back(run_t[k].t == Tok::Int ? double(run_t[k].i) : run_t[k].r);
                     t.t = Tok::OpNums;
@@ -276,7 +346,7 @@ private:
                     nrun = 0;
                     continue;
                 }
-                flush();
+                flush();  // (closes the open path run)
                 sl.toks.push_back(t);
                 sl.starts.push_back(st);
                 sl.ends.push_back(lx.pos());
