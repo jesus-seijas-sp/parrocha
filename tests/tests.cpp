@@ -245,7 +245,7 @@ static void type4_nan_merge() {
     CHECK(t.programs_used() == (off ? 4 : 3));  // one spelling left
     for (int with_nan = 0; with_nan < 2; with_nan++) {
         const int n = 2000;
-        std::vector<double> in(size_t(2) * Type4::LANES), out(size_t(Type4::LANES));
+        std::vector<double> in(size_t{2} * Type4::LANES), out(size_t{Type4::LANES});
         for (int i = 0; i < n; i++) {
             in[size_t(i)] = -2 + 3 * double(rng() % 100000) / 100000.0;
             in[size_t(Type4::LANES) + size_t(i)] = -1.5 + 3 * double(rng() % 100000) / 100000.0;
