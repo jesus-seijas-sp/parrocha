@@ -2090,7 +2090,9 @@ public:
         std::unique_ptr<u8, MapFree> mem{nullptr, MapFree{}};
         Bytes b;
     };
-    std::optional<BigBuf> big_stream(const Obj &so, u64 min_len) {
+    // after(B, pos, n): optional, called on the delivering thread once bytes [pos, pos + n) are in place in B.
+    std::optional<BigBuf> big_stream(const Obj &so, u64 min_len,
+                                     const std::function<void(const u8 *, u64, size_t)> *after = nullptr) {
         Bytes raw;
         if (getenv("PARROCHA_NOPINFLATE") || !big_raw(so, &raw, min_len)) return std::nullopt;
         size_t cap = std::min(raw.n * 64 + 1, size_t(48) << 30);
@@ -2109,6 +2111,7 @@ public:
             std::memcpy(B + pos, p, n);
             u64 e = pos + n, h = hi.load();
             while (e > h && !hi.compare_exchange_weak(h, e)) {}
+            if (after) (*after)(B, pos, n);
         };
         unsigned nt = std::max(1u, std::min(64u, cpu_count()));
         if (!inflate_parallel(raw, nt, deliver, nullptr, true) || over) return std::nullopt;
@@ -4431,7 +4434,186 @@ private:
             if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "mesh type %d: reused from the mesh cache\n", type);
             return true;
         }
-        auto big = big_stream(sh, u64(4) << 20);
+        // Lattice (type 5) set-up that needs no data, so the inflater's threads can measure each row as they
+        // deliver it (below).
+        const size_t bpv5 = size_t(2 * bpc + nc * bpcomp);
+        double cmax = std::ldexp(1.0, bpc) - 1, kmax = std::ldexp(1.0, bpcomp) - 1;
+        const Mat &M = g().ctm;
+        auto rd_at = [](const u8 *base, size_t &pos, int nb) -> u64 {
+            u64 v = 0;
+            if (!(pos & 7) && !(nb & 7)) {
+                const u8 *q = base + (pos >> 3);
+                for (int i = 0; i < nb; i += 8) v = (v << 8) | *q++;
+            } else {
+                for (int i = 0; i < nb; i++, pos++) v = (v << 1) | ((base[pos >> 3] >> (7 - (pos & 7))) & 1);
+                return v;
+            }
+            pos += size_t(nb);
+            return v;
+        };
+        const bool c16 = bpc == 16 && bpv5 % 8 == 0;
+        const double dx0 = D[0], dx1 = D[1] - D[0], dy0 = D[2], dy1 = D[3] - D[2], cm = cmax;
+        const Mat MM = M;
+        // Coordinates by table: a field of at most 16 bits takes at most 65536 values, so its decode (a
+        // division) and its matrix products are computed once per value instead of at every vertex visit
+        // (each vertex is visited about four times). The arithmetic is the same: M.apply is (a*x + c*y) + e
+        // (no contraction), so ttx/tty hold the products and the sums are done as before. With an
+        // axis-aligned matrix c*y is ±0, which leaves a*x unchanged unless a*x is 0 (then the sum is e, the
+        // same, unless e is 0 too): there the device coordinate is one float per value (ftx/fty).
+        static const bool no_tab = getenv("PARROCHA_NOMESHTAB") != nullptr;
+        const bool tab = type == 5 && !no_tab && bpc <= 16 && (size_t(1) << bpc) <= std::max<u64>(256, msi.length / 16);
+        std::vector<double> ttx, tty;  // per value: {a*x, b*x} and {c*y, d*y}
+        std::vector<float> ftx, fty;
+        bool ftab = false;
+        if (tab) {
+            const size_t nv = size_t(1) << bpc;
+            ttx.resize(2 * nv);
+            tty.resize(2 * nv);
+            std::atomic<bool> fok{MM.b == 0 && MM.c == 0};
+            const int ns = int(std::min<size_t>(16, nv / 256 + 1));
+            Pool::get().parallel_for(ns, [&](int s) {
+                bool ok = true;
+                for (size_t u = nv * size_t(s) / size_t(ns); u < nv * size_t(s + 1) / size_t(ns); u++) {
+                    const double x = dx0 + double(u) * dx1 / cm, y = dy0 + double(u) * dy1 / cm;
+                    ttx[2 * u] = MM.a * x;
+                    ttx[2 * u + 1] = MM.b * x;
+                    tty[2 * u] = MM.c * y;
+                    tty[2 * u + 1] = MM.d * y;
+                    ok = ok && std::isfinite(x) && std::isfinite(y) && (ttx[2 * u] != 0 || MM.e != 0) &&
+                         (tty[2 * u + 1] != 0 || MM.f != 0);
+                }
+                if (!ok) fok = false;
+            });
+            if (fok) {
+                ftx.resize(nv);
+                fty.resize(nv);
+                for (size_t u = 0; u < nv; u++) {
+                    ftx[u] = float(ttx[2 * u] + MM.e);
+                    fty[u] = float(tty[2 * u + 1] + MM.f);
+                }
+                ftab = true;
+            }
+        }
+        const double *TX = ttx.data(), *TY = tty.data();
+        const float *FX = ftx.data(), *FY = fty.data();
+        auto xy_at = [&, c16, dx0, dx1, dy0, dy1, cm, MM, tab, ftab, TX, TY, FX, FY](const u8 *bp, size_t &pos, float *dx, float *dy) {
+            if (tab) {
+                unsigned u, v;
+                if (c16) {
+                    const u8 *q = bp + (pos >> 3);
+                    u = (unsigned(q[0]) << 8) | q[1];
+                    v = (unsigned(q[2]) << 8) | q[3];
+                    pos += 32;
+                } else {
+                    u = unsigned(rd_at(bp, pos, bpc));
+                    v = unsigned(rd_at(bp, pos, bpc));
+                }
+                if (ftab) {
+                    *dx = FX[u];
+                    *dy = FY[v];
+                } else {
+                    *dx = float((TX[2 * u] + TY[2 * v]) + MM.e);
+                    *dy = float((TX[2 * u + 1] + TY[2 * v + 1]) + MM.f);
+                }
+                return;
+            }
+            double x, y;
+            if (c16) {  // byte-aligned 16-bit coordinates (same arithmetic as the generic reader)
+                const u8 *q = bp + (pos >> 3);
+                x = dx0 + double((unsigned(q[0]) << 8) | q[1]) * dx1 / cm;
+                y = dy0 + double((unsigned(q[2]) << 8) | q[3]) * dy1 / cm;
+                pos += 32;
+            } else {
+                x = D[0] + double(rd_at(bp, pos, bpc)) * (D[1] - D[0]) / cmax;
+                y = D[2] + double(rd_at(bp, pos, bpc)) * (D[3] - D[2]) / cmax;
+            }
+            Pt d = MM.apply({x, y});
+            *dx = float(d.x);
+            *dy = float(d.y);
+        };
+        constexpr i64 CW = 16;
+        const i64 nck = type == 5 && vpr >= 2 ? (vpr - 1 + CW - 1) / CW : 0;
+        // Each row's chunk ranges (4 floats per chunk: y lo, y hi, x lo, x hi over the chunk's vertices of that
+        // row, NaN skipped: the running value never is one), from the vertices' device coordinates.
+        auto row_ranges = [&](const u8 *base, size_t r, float *xs, float *ys, float *out) {
+            for (i64 i = 0; i < vpr; i++) {
+                size_t pos = (r * size_t(vpr) + size_t(i)) * bpv5;
+                xy_at(base, pos, &xs[size_t(i)], &ys[size_t(i)]);
+            }
+            for (i64 k = 0; k < nck; k++) {
+                float lo = INFINITY, hi = -INFINITY, l = INFINITY, h = -INFINITY;
+                const i64 ie = std::min(vpr - 1, (k + 1) * CW);
+                i64 i = k * CW;
+#if defined(__AVX2__)
+                static_assert(CW == 16);
+                if (ie - i == CW) {  // full chunk: 16 vertices in two vectors, then the shared last one
+                    // min_ps(v, m) is v < m ? v : m, as below (NaN lanes keep m).
+                    auto hmin = [](__m256 v) {
+                        __m128 m = _mm_min_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+                        m = _mm_min_ps(m, _mm_movehl_ps(m, m));
+                        return _mm_cvtss_f32(_mm_min_ss(m, _mm_shuffle_ps(m, m, 1)));
+                    };
+                    auto hmax = [](__m256 v) {
+                        __m128 m = _mm_max_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+                        m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+                        return _mm_cvtss_f32(_mm_max_ss(m, _mm_shuffle_ps(m, m, 1)));
+                    };
+                    const __m256 y0 = _mm256_loadu_ps(&ys[size_t(i)]), y1 = _mm256_loadu_ps(&ys[size_t(i) + 8]);
+                    const __m256 x0 = _mm256_loadu_ps(&xs[size_t(i)]), x1 = _mm256_loadu_ps(&xs[size_t(i) + 8]);
+                    const __m256 pinf = _mm256_set1_ps(INFINITY), ninf = _mm256_set1_ps(-INFINITY);
+                    lo = hmin(_mm256_min_ps(y1, _mm256_min_ps(y0, pinf)));
+                    hi = hmax(_mm256_max_ps(y1, _mm256_max_ps(y0, ninf)));
+                    l = hmin(_mm256_min_ps(x1, _mm256_min_ps(x0, pinf)));
+                    h = hmax(_mm256_max_ps(x1, _mm256_max_ps(x0, ninf)));
+                    i = ie;
+                }
+#endif
+                for (; i <= ie; i++) {
+                    const float y = ys[size_t(i)], x = xs[size_t(i)];
+                    lo = y < lo ? y : lo;
+                    hi = y > hi ? y : hi;
+                    l = x < l ? x : l;
+                    h = x > h ? x : h;
+                }
+                out[4 * k] = lo;
+                out[4 * k + 1] = hi;
+                out[4 * k + 2] = l;
+                out[4 * k + 3] = h;
+            }
+        };
+        // Rows measured on the inflater's threads as they arrive (the bytes are still in cache), kept in a
+        // reserved mapping sized for the largest output big_stream accepts (untouched pages cost nothing). A row
+        // split between deliveries counts its bytes as they come; the delivery that completes it measures it.
+        static const bool no_fuse = getenv("PARROCHA_NOMESHFUSE") != nullptr;
+        const size_t row_bits = bpv5 * size_t(std::max<i64>(vpr, 0));
+        const bool fuse = type == 5 && !no_fuse && nck > 0 && msi.length >= (u64(4) << 20) && row_bits % 8 == 0 && row_bits / 8 >= 64 && row_bits / 8 < (u64(1) << 31);
+        std::unique_ptr<u8, MapFree> rmap{nullptr, MapFree{}};
+        float *rrng = nullptr;
+        std::atomic<u32> *rgot = nullptr;  // per row: bytes delivered so far, row_bits / 8 once measured
+        size_t rcap = 0;
+        auto row_store = [&](size_t nrows) {
+            const size_t n = nrows * (size_t(nck) * 16 + sizeof(u32));
+            void *mp = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | PARROCHA_MAP_NORESERVE, -1, 0);
+            if (mp == MAP_FAILED) return false;
+            rmap = std::unique_ptr<u8, MapFree>(static_cast<u8 *>(mp), MapFree{n});
+            rgot = reinterpret_cast<std::atomic<u32> *>(mp);  // zero pages: all counts 0
+            rrng = reinterpret_cast<float *>(static_cast<u8 *>(mp) + nrows * sizeof(u32));
+            rcap = nrows;
+            return true;
+        };
+        std::function<void(const u8 *, u64, size_t)> on_rows = [&](const u8 *B, u64 pos, size_t n) {
+            const u64 RB = row_bits / 8;
+            std::vector<float> xs(static_cast<size_t>(vpr)), ys(static_cast<size_t>(vpr));
+            for (u64 r = pos / RB; r < rcap && r * RB < pos + n; r++) {
+                const u64 a = std::max(pos, r * RB), b = std::min(pos + n, (r + 1) * RB);
+                // memcpy above, then this add: whoever brings the count to RB sees all of the row's bytes.
+                if (rgot[r].fetch_add(u32(b - a), std::memory_order_acq_rel) + (b - a) == RB)
+                    row_ranges(B, size_t(r), xs.data(), ys.data(), rrng + size_t(r) * size_t(nck) * 4);
+            }
+        };
+        // big_stream's output cap (64x the compressed length, at most 48 GiB): no more rows than that.
+        const bool fused = fuse && row_store(size_t(std::min<u64>(msi.length * 64 + 1, u64(48) << 30) / (row_bits / 8) + 1));
+        auto big = big_stream(sh, u64(4) << 20, fused ? &on_rows : nullptr);
         decltype(doc_.stream_data(sh)) data;
         const u8 *bp;
         size_t nbits, bit = 0;
@@ -4457,11 +4639,9 @@ private:
             for (int i = 0; i < nb; i++, bit++) v = (v << 1) | ((bp[bit >> 3] >> (7 - (bit & 7))) & 1);
             return v;
         };
-        double cmax = std::ldexp(1.0, bpc) - 1, kmax = std::ldexp(1.0, bpcomp) - 1;
         // col: bit position of the colour components still to decode (lattice vertices decoded on the fly get
         // their colour only once a triangle sets a pixel); SIZE_MAX once c holds it.
         struct V { float x, y; mutable float c[3]; mutable size_t col = SIZE_MAX; };
-        const Mat &M = g().ctm;
         auto fill_c = [&](const V &v) {
             size_t pos = v.col;
             double comp[4];
@@ -4498,7 +4678,10 @@ private:
         u64 tris = 0;
         // rev: triangles arrive in reverse painter's order, so a pixel already set keeps its value (the last
         // triangle over it in painter's order got there first) and is skipped before any arithmetic.
-        auto tri_band = [&](const V &a, const V &b, const V &c, int ylo, int yhi, bool rev = false) -> u32 {
+        static const bool sign_pre = getenv("PARROCHA_NOMESHPRE") == nullptr;
+        // tl: the band's count of unset pixels per 8x8 tile (tw tiles a row), kept up to date when given.
+        auto tri_band = [&](const V &a, const V &b, const V &c, int ylo, int yhi, bool rev = false, u8 *tl = nullptr,
+                            int tw = 0) -> u32 {
             u32 set = 0;
             float y0 = fmin_i(a.y, fmin_i(b.y, c.y)), y1 = fmax_i(a.y, fmax_i(b.y, c.y));
             if (!(y1 >= float(ylo) && y0 <= float(yhi) + 1.f)) return 0;
@@ -4513,8 +4696,14 @@ private:
                 for (int x = ix0; x <= ix1; x++) {
                     if (rev && valid[size_t(y) * size_t(W) + size_t(x)]) continue;
                     double px = x + 0.5, py = y + 0.5;
-                    double w0 = (double(b.x - px) * (c.y - py) - double(b.y - py) * (c.x - px)) / area;
-                    double w1 = (double(c.x - px) * (a.y - py) - double(c.y - py) * (a.x - px)) / area;
+                    const double n0 = double(b.x - px) * (c.y - py) - double(b.y - py) * (c.x - px);
+                    const double n1 = double(c.x - px) * (a.y - py) - double(c.y - py) * (a.x - px);
+                    // n / area < 0 exactly when n and area have opposite signs: with float inputs |area| < 2^260
+                    // and a nonzero |n| > 2^-160, so the quotient never rounds to zero (NaN passes either way).
+                    // Outside pixels skip the divisions.
+                    if (sign_pre && (area > 0 ? (n0 < 0 || n1 < 0) : (n0 > 0 || n1 > 0))) continue;
+                    double w0 = n0 / area;
+                    double w1 = n1 / area;
                     double w2 = 1 - w0 - w1;
                     if (w0 < 0 || w1 < 0 || w2 < 0) continue;
                     if (!have_c) {
@@ -4525,7 +4714,10 @@ private:
                     }
                     size_t i = size_t(y) * size_t(W) + size_t(x);
                     for (int k = 0; k < 3; k++) img[i * 3 + size_t(k)] = float(w0 * a.c[k] + w1 * b.c[k] + w2 * c.c[k]);
-                    set += valid[i] == 0;
+                    if (valid[i] == 0) {
+                        set++;
+                        if (tl) tl[size_t((y - ylo) >> 3) * size_t(tw) + size_t(x >> 3)]--;
+                    }
                     valid[i] = 1;
                 }
             return set;
@@ -4535,40 +4727,11 @@ private:
             // Decode the whole lattice, then rasterise in horizontal bands in parallel: each band walks the
             // triangles in painter's order, so every pixel sees the same sequence as a serial pass.
             // Lattice vertices are fixed-size bit records (no flags): rows decode in parallel from their offsets.
-            const size_t bpv = size_t(2 * bpc + nc * bpcomp);
+            const size_t bpv = bpv5;
             const size_t rows = nbits / (bpv * size_t(vpr));
             // Vertices are decoded where the rasteriser needs them, straight from the stream bytes: no lattice
             // array (180 MB of fresh pages for a 3000² mesh), and each vertex costs a few multiply-adds.
-            auto rd_at = [bp](size_t &pos, int nb) -> u64 {
-                u64 v = 0;
-                if (!(pos & 7) && !(nb & 7)) {
-                    const u8 *q = bp + (pos >> 3);
-                    for (int i = 0; i < nb; i += 8) v = (v << 8) | *q++;
-                } else {
-                    for (int i = 0; i < nb; i++, pos++) v = (v << 1) | ((bp[pos >> 3] >> (7 - (pos & 7))) & 1);
-                    return v;
-                }
-                pos += size_t(nb);
-                return v;
-            };
-            const bool c16 = bpc == 16 && bpv % 8 == 0;
-            const double dx0 = D[0], dx1 = D[1] - D[0], dy0 = D[2], dy1 = D[3] - D[2], cm = cmax;
-            const Mat MM = M;
-            auto dev_xy = [&, c16, dx0, dx1, dy0, dy1, cm, MM](size_t &pos, float *dx, float *dy) {
-                double x, y;
-                if (c16) {  // byte-aligned 16-bit coordinates (same arithmetic as the generic reader)
-                    const u8 *q = bp + (pos >> 3);
-                    x = dx0 + double((unsigned(q[0]) << 8) | q[1]) * dx1 / cm;
-                    y = dy0 + double((unsigned(q[2]) << 8) | q[3]) * dy1 / cm;
-                    pos += 32;
-                } else {
-                    x = D[0] + double(rd_at(pos, bpc)) * (D[1] - D[0]) / cmax;
-                    y = D[2] + double(rd_at(pos, bpc)) * (D[3] - D[2]) / cmax;
-                }
-                Pt d = MM.apply({x, y});
-                *dx = float(d.x);
-                *dy = float(d.y);
-            };
+            auto dev_xy = [&](size_t &pos, float *dx, float *dy) { xy_at(bp, pos, dx, dy); };
             auto vtx = [&](size_t k, V &v) {
                 size_t pos = k * bpv;
                 dev_xy(pos, &v.x, &v.y);
@@ -4579,44 +4742,133 @@ private:
             tris = rows > 1 ? u64(rows - 1) * u64(vpr - 1) * 2 : 0;
             // y-range of each strip (lattice rows r-1, r), in chunks of columns: a band skips whole chunks whose
             // range misses it (the chunk range contains each of its triangles' ranges: same result).
-            constexpr i64 CW = 16;
-            const i64 nck = (vpr - 1 + CW - 1) / CW;
-            std::vector<float> clo(rows * size_t(nck)), chi(rows * size_t(nck));
+            std::vector<float, Canvas::NoInit<float>> clo(rows * size_t(nck)), chi(rows * size_t(nck));  // all written (strips 1..rows-1) before read
+            // And their x-range, for the culled reverse walk (bands' chunk lists, tiles).
+            static const bool no_cull = getenv("PARROCHA_NOMESHCULL") != nullptr;
+            const bool tiles = !no_cull && !getenv("PARROCHA_MESHFWD") && rows * size_t(nck) < (size_t(1) << 32);
+            std::vector<float, Canvas::NoInit<float>> cxl(tiles ? rows * size_t(nck) : 0), cxh(tiles ? rows * size_t(nck) : 0);
+            const int nb = std::max(1, std::min(int(cpu_count()) * 2, H / 8));
+            auto band_lo = [&](int bi) { return int(i64(H) * bi / nb); };
+            // Rows of pixel centres a chunk's box holds, on the canvas; false if none (or no column either):
+            // then none of its triangles can set a pixel.
+            auto chunk_px = [&](size_t o, int &py0, int &py1) -> bool {
+                const float cy0 = std::ceil(clo[o] - 0.5f), cy1 = std::floor(chi[o] - 0.5f);
+                const float cx0 = std::ceil(cxl[o] - 0.5f), cx1 = std::floor(cxh[o] - 0.5f);
+                if (!(cy0 <= cy1 && cy0 <= float(H - 1) && cy1 >= 0.f && cx0 <= cx1 && cx0 <= float(W - 1) && cx1 >= 0.f))
+                    return false;
+                py0 = cy0 <= 0.f ? 0 : int(cy0);
+                py1 = cy1 >= float(H - 1) ? H - 1 : int(cy1);
+                return true;
+            };
+            std::vector<int> bandof(tiles ? size_t(H) : 0);
+            for (int bi = 0; bi < nb && tiles; bi++)
+                for (int y = band_lo(bi); y < band_lo(bi + 1); y++) bandof[size_t(y)] = bi;
+            // Each band's chunks, in painter's order (walked backwards), listed by the pass below per row group
+            // (groups in order, each in order). A band then visits only chunks that reach it.
+            std::vector<std::vector<u32>> glist(tiles ? size_t(nchunks) * size_t(nb) : 0);
+            // Rows not measured during the inflate (all of them without the parallel inflater; then the store is
+            // made now: a failed parallel attempt's rows are not trusted).
+            if ((!big || !fused) && !row_store(std::max<size_t>(rows, 1))) return true;
+            const bool measured = big && fused;
+            const u32 RB32 = u32(row_bits / 8);
+            size_t fused_rows = 0;
+            if (getenv("PARROCHA_TRAZA") && measured)
+                for (size_t r = 0; r < rows; r++) fused_rows += rgot[r].load() == RB32;
+            Pool::get().parallel_for(nchunks, [&](int ci) {
+                size_t r0 = rows * size_t(ci) / size_t(nchunks), r1 = rows * size_t(ci + 1) / size_t(nchunks);
+                std::vector<float> xs(static_cast<size_t>(vpr)), ys(static_cast<size_t>(vpr));
+                for (size_t r = r0; r < r1; r++)
+                    if (!measured || rgot[r].load(std::memory_order_relaxed) != RB32) row_ranges(bp, r, xs.data(), ys.data(), rrng + r * size_t(nck) * 4);
+            });
+            const double mta = now();
+            // A strip's chunk range joins its two rows'.
             Pool::get().parallel_for(nchunks, [&](int ci) {
                 size_t r0 = std::max<size_t>(1, rows * size_t(ci) / size_t(nchunks)), r1 = rows * size_t(ci + 1) / size_t(nchunks);
-                std::vector<float> ya(static_cast<size_t>(vpr)), yb(static_cast<size_t>(vpr));
-                auto row_y = [&](size_t r, float *out) {
-                    for (i64 i = 0; i < vpr; i++) {
-                        size_t pos = (r * size_t(vpr) + size_t(i)) * bpv;
-                        float dx;
-                        dev_xy(pos, &dx, &out[i]);
-                    }
-                };
-                if (r0 < r1) row_y(r0 - 1, ya.data());
                 for (size_t r = r0; r < r1; r++) {
-                    row_y(r, yb.data());
-                    const float *pv = ya.data(), *rw = yb.data();
+                    const float *prv = rrng + (r - 1) * size_t(nck) * 4, *cur = rrng + r * size_t(nck) * 4;
                     for (i64 k = 0; k < nck; k++) {
-                        float lo = INFINITY, hi = -INFINITY;
-                        for (i64 i = k * CW; i <= std::min(vpr - 1, (k + 1) * CW); i++) {
-                            lo = fmin_i(lo, fmin_i(pv[i], rw[i]));
-                            hi = fmax_i(hi, fmax_i(pv[i], rw[i]));
+                        const size_t o = r * size_t(nck) + size_t(k);
+                        clo[o] = std::min(prv[4 * k], cur[4 * k]);
+                        chi[o] = std::max(prv[4 * k + 1], cur[4 * k + 1]);
+                        if (tiles) {
+                            cxl[o] = std::min(prv[4 * k + 2], cur[4 * k + 2]);
+                            cxh[o] = std::max(prv[4 * k + 3], cur[4 * k + 3]);
+                            int py0, py1;
+                            if (chunk_px(o, py0, py1))
+                                for (int bi = bandof[size_t(py0)]; bi <= bandof[size_t(py1)]; bi++) glist[size_t(ci) * size_t(nb) + size_t(bi)].push_back(u32(o));
                         }
-                        clo[r * size_t(nck) + size_t(k)] = lo;
-                        chi[r * size_t(nck) + size_t(k)] = hi;
                     }
-                    ya.swap(yb);
                 }
             });
+            std::vector<size_t> blen(static_cast<size_t>(nb));  // chunks per band
+            for (size_t g = 0; g < glist.size(); g++) blen[g % size_t(nb)] += glist[g].size();
             double mt1 = now();
-            int nb = std::max(1, std::min(int(cpu_count()) * 2, H / 8));
             std::atomic<int> nextb{0};
+            std::atomic<u64> busy_sum{0}, busy_max{0};
+#if defined(__AVX2__) && defined(__BMI2__)
+            // The boxes of a full chunk's 32 triangles, 8 cells at a time: a triangle whose box holds no pixel
+            // centre of the band is dropped here instead of in tri_band (same float min/max, ceil and floor:
+            // the same verdict), saving its call and its unpredictable branches. Chunks with a coordinate that
+            // is NaN or beyond ±1e9 (where tri_band's int conversions differ) keep every triangle.
+            static const bool simd_pre = getenv("PARROCHA_NOMESHPRE") == nullptr;
+            auto chunk_mask = [&](const V *P, const V *R, int ylo, int yhi) -> u32 {
+                alignas(32) float px[CW + 8], py[CW + 8], rx[CW + 8], ry[CW + 8];
+                for (int i = 0; i <= CW; i++) {
+                    px[i] = P[i].x; py[i] = P[i].y; rx[i] = R[i].x; ry[i] = R[i].y;
+                }
+                const __m256 big = _mm256_set1_ps(1e9f), nbig = _mm256_set1_ps(-1e9f);
+                __m256 okv = _mm256_castsi256_ps(_mm256_set1_epi32(-1));
+                u32 m1 = 0, m2 = 0;  // first / second triangle of each cell
+                const __m256 h = _mm256_set1_ps(0.5f), fylo = _mm256_set1_ps(float(ylo)), fyhi = _mm256_set1_ps(float(yhi));
+                const __m256 z = _mm256_setzero_ps(), fw = _mm256_set1_ps(float(W - 1));
+                for (int i = 0; i < CW; i += 8) {
+                    const __m256 p0x = _mm256_loadu_ps(px + i), p1x = _mm256_loadu_ps(px + i + 1);
+                    const __m256 r0x = _mm256_loadu_ps(rx + i), r1x = _mm256_loadu_ps(rx + i + 1);
+                    const __m256 p0y = _mm256_loadu_ps(py + i), p1y = _mm256_loadu_ps(py + i + 1);
+                    const __m256 r0y = _mm256_loadu_ps(ry + i), r1y = _mm256_loadu_ps(ry + i + 1);
+                    // Every coordinate within ±1e9 (false for NaN).
+                    auto in = [&](__m256 v) { return _mm256_and_ps(_mm256_cmp_ps(v, big, _CMP_LT_OQ), _mm256_cmp_ps(v, nbig, _CMP_GT_OQ)); };
+                    okv = _mm256_and_ps(okv, _mm256_and_ps(_mm256_and_ps(in(p0x), in(p1x)), _mm256_and_ps(in(r0x), in(r1x))));
+                    okv = _mm256_and_ps(okv, _mm256_and_ps(_mm256_and_ps(in(p0y), in(p1y)), _mm256_and_ps(in(r0y), in(r1y))));
+                    // Empty box: max(ylo, ceil(y0 - .5)) > min(yhi, floor(y1 - .5)), or the same in x over [0, W-1].
+                    auto empty = [&](__m256 x0, __m256 x1, __m256 y0, __m256 y1) {
+                        const __m256 cx0 = _mm256_max_ps(z, _mm256_round_ps(_mm256_sub_ps(x0, h), _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC));
+                        const __m256 cx1 = _mm256_min_ps(fw, _mm256_round_ps(_mm256_sub_ps(x1, h), _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC));
+                        const __m256 cy0 = _mm256_max_ps(fylo, _mm256_round_ps(_mm256_sub_ps(y0, h), _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC));
+                        const __m256 cy1 = _mm256_min_ps(fyhi, _mm256_round_ps(_mm256_sub_ps(y1, h), _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC));
+                        return _mm256_or_ps(_mm256_cmp_ps(cx0, cx1, _CMP_GT_OQ), _mm256_cmp_ps(cy0, cy1, _CMP_GT_OQ));
+                    };
+                    // (P[i+1], R[i+1], R[i]) and (P[i], P[i+1], R[i]).
+                    const __m256 e1 = empty(_mm256_min_ps(p1x, _mm256_min_ps(r1x, r0x)), _mm256_max_ps(p1x, _mm256_max_ps(r1x, r0x)),
+                                            _mm256_min_ps(p1y, _mm256_min_ps(r1y, r0y)), _mm256_max_ps(p1y, _mm256_max_ps(r1y, r0y)));
+                    const __m256 e2 = empty(_mm256_min_ps(p0x, _mm256_min_ps(p1x, r0x)), _mm256_max_ps(p0x, _mm256_max_ps(p1x, r0x)),
+                                            _mm256_min_ps(p0y, _mm256_min_ps(p1y, r0y)), _mm256_max_ps(p0y, _mm256_max_ps(p1y, r0y)));
+                    m1 |= u32(~_mm256_movemask_ps(e1) & 0xff) << i;
+                    m2 |= u32(~_mm256_movemask_ps(e2) & 0xff) << i;
+                }
+                if (_mm256_movemask_ps(okv) != 0xff) return ~u32(0);
+                return _pdep_u32(m1, 0xaaaaaaaau) | _pdep_u32(m2, 0x55555555u);
+            };
+#endif
+            // Bands by decreasing length of their chunk list (their work, roughly): the longest start first, so
+            // the short ones fill in at the end instead of one long band finishing alone.
+            std::vector<int> border(static_cast<size_t>(nb));
+            for (int bi = 0; bi < nb; bi++) border[size_t(bi)] = bi;
+            if (tiles)
+                std::stable_sort(border.begin(), border.end(), [&](int a, int b) {
+                    return blen[size_t(a)] > blen[size_t(b)];
+                });
             std::atomic<u64> visited_all{0};
+            constexpr size_t PFD = 4;  // chunks ahead (2..8 measured alike)
             Pool::get().parallel_for(std::min(nb, int(cpu_count())), [&](int) {
               u64 visited = 0;
+              std::vector<u8> tlv;
               struct VA { std::atomic<u64> &a; u64 &v; ~VA() { a += v; } } va{visited_all, visited};
+              // Trace: busy time of the workers (sum and longest), against the wall time of the pass.
+              struct BT { double t0 = now(); std::atomic<u64> &s, &m; ~BT() { u64 d = u64((now() - t0) * 1e6); s += d; for (u64 o = m.load(); d > o && !m.compare_exchange_weak(o, d);) {} } } bt{now(), busy_sum, busy_max};
               static const bool fwd = getenv("PARROCHA_MESHFWD") != nullptr;
-              for (int bi; (bi = nextb.fetch_add(1)) < nb;) {
+              for (int bj; (bj = nextb.fetch_add(1)) < nb;) {
+                const int bi = border[size_t(bj)];
                 int ylo = int(i64(H) * bi / nb), yhi = int(i64(H) * (bi + 1) / nb) - 1;
                 if (fwd) {
                     for (size_t r = 1; r < rows; r++) {
@@ -4643,6 +4895,70 @@ private:
                 }
                 // Reverse painter's order; once every pixel of the band is set, nothing below can show.
                 u64 left = u64(W) * u64(yhi - ylo + 1);
+                if (tiles) {
+                    // The same per 8x8 tile: a chunk whose pixel centres in the band all lie in finished tiles
+                    // cannot set a pixel (its triangles' boxes lie in the chunk's box), so it is skipped without
+                    // decoding its vertices. The band walks only its own chunk list. The same pixels, the same values.
+                    const int tw = (W + 7) >> 3, th = (yhi - ylo + 8) >> 3;
+                    tlv.resize(size_t(tw) * size_t(th));
+                    for (int ty = 0; ty < th; ty++)
+                        for (int tx = 0; tx < tw; tx++)
+                            tlv[size_t(ty) * size_t(tw) + size_t(tx)] = u8(std::min(8, W - 8 * tx) * std::min(8, yhi - ylo + 1 - 8 * ty));
+                    u8 *tl = tlv.data();
+                    for (int ci = nchunks - 1; ci >= 0 && left; ci--) {
+                        const std::vector<u32> &gl = glist[size_t(ci) * size_t(nb) + size_t(bi)];
+                        for (size_t j = gl.size(); j-- > 0 && left;) {
+                            if (j >= PFD) {  // the vertex bytes of a chunk a few steps ahead (two rows, far apart)
+                                const size_t o2 = gl[j - PFD], r2 = o2 / size_t(nck), k2 = o2 % size_t(nck);
+                                const u8 *q0 = bp + (((r2 - 1) * size_t(vpr) + k2 * CW) * bpv >> 3);
+                                const u8 *q1 = bp + ((r2 * size_t(vpr) + k2 * CW) * bpv >> 3);
+                                const size_t span = (size_t(CW + 1) * bpv + 7) >> 3;
+                                for (size_t q = 0; q < span; q += 64) {
+                                    __builtin_prefetch(q0 + q);
+                                    __builtin_prefetch(q1 + q);
+                                }
+                            }
+                            const size_t o = gl[j], r = o / size_t(nck);
+                            const i64 k = i64(o % size_t(nck));
+                            // Pixel centres of the chunk's box in the band (it holds some: the list says so), a superset
+                            // of what its triangles can set (their ranges come the same way from inner boxes).
+                            int py0, py1;
+                            chunk_px(o, py0, py1);
+                            py0 = std::max(py0, ylo);
+                            py1 = std::min(py1, yhi);
+                            const float cx0 = std::ceil(cxl[o] - 0.5f), cx1 = std::floor(cxh[o] - 0.5f);
+                            const int px0 = cx0 <= 0.f ? 0 : int(cx0), px1 = cx1 >= float(W - 1) ? W - 1 : int(cx1);
+                            bool open = false;
+                            for (int ty = (py0 - ylo) >> 3; ty <= (py1 - ylo) >> 3 && !open; ty++)
+                                for (int tx = px0 >> 3; tx <= px1 >> 3; tx++)
+                                    if (tl[size_t(ty) * size_t(tw) + size_t(tx)]) { open = true; break; }
+                            if (!open) continue;
+                            const size_t pb = (r - 1) * size_t(vpr) + size_t(k * CW), rb = r * size_t(vpr) + size_t(k * CW);
+                            const int n = int(std::min(vpr - 1, (k + 1) * CW) - k * CW);  // cells in the chunk
+                            visited += u64(n) * 2;
+                            // The chunk's vertices (cell i: P[i], P[i+1] above R[i], R[i+1]); its triangles in reverse
+                            // order: for i = n-1 .. 0, (P[i+1], R[i+1], R[i]) then (P[i], P[i+1], R[i]).
+                            V P[CW + 1], R[CW + 1];
+                            for (int i = 0; i <= n; i++) {
+                                vtx(pb + size_t(i), P[i]);
+                                vtx(rb + size_t(i), R[i]);
+                            }
+                            // mask bit 2i+1: first triangle of cell i may set a pixel; bit 2i: the second.
+                            u32 mask = 2 * n >= 32 ? ~u32(0) : (u32(1) << (2 * n)) - 1;
+#if defined(__AVX2__) && defined(__BMI2__)
+                            if (n == CW && simd_pre) mask = chunk_mask(P, R, ylo, yhi);
+#endif
+                            while (mask) {
+                                const int bit = 31 - __builtin_clz(mask);
+                                mask &= ~(u32(1) << bit);
+                                const int i = bit >> 1;
+                                if (bit & 1) left -= tri_band(P[i + 1], R[i + 1], R[i], ylo, yhi, true, tl, tw);
+                                else left -= tri_band(P[i], P[i + 1], R[i], ylo, yhi, true, tl, tw);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 for (size_t r = rows - 1; rows >= 2 && r >= 1 && left; r--) {
                     const size_t pb = (r - 1) * size_t(vpr), rb = r * size_t(vpr);
                     for (i64 k = nck - 1; k >= 0; k--) {
@@ -4668,7 +4984,7 @@ private:
                 }
               }
             });
-            if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "mesh lattice %zu x %lld: decode %.3fs, raster %.3fs, %llu triangle visits in %d bands\n", rows, (long long)vpr, mt1 - mt0, now() - mt1, (unsigned long long)visited_all.load(), nb);
+            if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "mesh lattice %zu x %lld: coordinates %s, %zu rows measured while inflating; decode %.3fs (rows %.3fs, strips %.3fs), raster %.3fs (workers busy %.3fs, longest %.3fs), %llu triangle visits in %d bands\n", rows, (long long)vpr, ftab ? "by float table" : tab ? "by table" : "computed", fused_rows, mt1 - mt0, mta - mt0, mt1 - mta, now() - mt1, double(busy_sum.load()) / 1e6, double(busy_max.load()) / 1e6, (unsigned long long)visited_all.load(), nb);
         } else if (type == 6 || type == 7) {
             // Coons (6) and tensor-product (7) patches: each patch is evaluated as a bicubic tensor surface (a
             // Coons patch through its equivalent interior points, §8.7.4.5.7) on an n×n grid sized to ~4 device
