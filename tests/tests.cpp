@@ -127,7 +127,9 @@ static void token_pipe() {
     const char *pieces[] = {"1 0 0 1 10.5 -3 cm\n", "/F1 12 Tf\n", "(a long\nstring (with) parens\n and more) Tj\n",
                             "% a comment\n", "<48656c6c6f> Tj\n", "[(x) -20 (y)] TJ\n", "0.25 g 1 2 3 4 re f\n",
                             "<< /K 1 >> BDC EMC\n", "q Q ", "12345678901234567890 ", "\n\n\n", "1 2 [3 4 Tj 5] 6 m\n",
-                            "-.5 7 [8 ] 9 l ", "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 c\n", "3.0 -0 +4 TL\n"};
+                            "-.5 7 [8 ] 9 l ", "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 c\n", "3.0 -0 +4 TL\n",
+                            "1 2 m 3.5 4 l\n5 6 7 8 9 10 c h\n", "1 2 3 4 v 5 6 7 8 y 9 10 11 12 re ", "h h f\n",
+                            "7 1 2 m (s) h /N 3 l\n", "1 2 3 l 4 m 0 0 m\n"};
     std::string many;  // a run of numbers too long to fuse
     for (int i = 0; i < 300; i++) many += std::to_string(i) + (i % 7 ? " " : ".5\n");
     many += "re\n";
@@ -159,8 +161,33 @@ static void token_pipe() {
             }
         };
         {
-            TokenPipe tp(b, av, th, chunk);
+            const bool fuse = round % 3 != 0;
+            TokenPipe tp(b, av, th, chunk, 0, fuse);
             for (Token t; (t = tp.next()).t != Tok::End;) {
+                if (t.t == Tok::PathOps) {
+                    // Its operators and numbers, and its bytes lexed again: both the sequential tokens.
+                    CHECK(fuse);
+                    const TokenPipe::PathRun &pr = tp.path_run(t);
+                    const u8 *o = tp.path_ops(pr);
+                    const double *v = tp.path_nums(pr);
+                    static const char *const kw[] = {"m", "l", "c", "v", "y", "h", "re"};
+                    std::vector<std::pair<int, std::string>> a, r;
+                    for (u32 j = 0; j < pr.nop; j++) {
+                        for (u32 k = 0; k < TokenPipe::path_arity[o[j]]; k++) {
+                            Token n;
+                            n.t = Tok::Real;
+                            n.r = *v++;
+                            a.push_back(tok_key(n));
+                        }
+                        a.push_back({int(Tok::Keyword), kw[o[j]]});
+                    }
+                    const size_t s0 = size_t(t.text.p - b.p);
+                    Lexer rl(Bytes{b.p, s0 + t.text.n}, s0);
+                    for (Token q; (q = rl.next()).t != Tok::End;) r.push_back(tok_key(q));
+                    CHECK(a == r);
+                    got.insert(got.end(), r.begin(), r.end());
+                    continue;
+                }
                 if (t.t == Tok::OpNums) {
                     const double *v = tp.nums(t);
                     for (u32 k = 0; k < TokenPipe::nums_count(t); k++) {

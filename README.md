@@ -92,7 +92,9 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   scratch piece and copied). The result is identical either way. Not yet: JBIG2, JPEG 2000. Standard security handler with the
   empty user password (RC4 and AES-128, `/V` 1, 2 and 4).
 - **Content**: a pipelined lexer (chunks lexed in parallel, stitched in order; each run of numbers arrives with its
-  operator as one token, already converted) feeds the interpreter, which
+  operator as one token, already converted, and a run of path construction operators `m l c v y h re` with exactly
+  their operands as one token the interpreter applies in a tight loop: `PARROCHA_NOPATHRUN=1` turns that off)
+  feeds the interpreter, which
   records paths, text, images and shadings into display-list batches painted by a separate thread while parsing
   continues. Between the two, job threads prepare each batch (flattening fills, the coverage of sub-pixel shapes,
   the dust boxes of strings of sub-pixel glyphs) so the painter only composites, in order

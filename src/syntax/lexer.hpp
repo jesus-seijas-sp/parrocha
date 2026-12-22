@@ -9,7 +9,9 @@ enum class Tok : u8 {
     BraceOpen, BraceClose, Keyword, Bad,
     // Only from TokenPipe: a keyword with the run of numbers just before it (i = count | first << 8, into the
     // pipe's number array; text = the keyword). Same as those Int/Real tokens followed by the keyword.
-    OpNums
+    OpNums,
+    // Only from TokenPipe with fuse_paths: a run of path construction operators (see tokpipe.hpp).
+    PathOps
 };
 
 struct Token {

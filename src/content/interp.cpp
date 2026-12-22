@@ -9084,6 +9084,76 @@ private:
         default: return false;
         }
     }
+    struct TJItem { bool is_str; double n; std::string s; };
+    // A PathOps token from the pipe: the path operators the run loop would apply, with the same calls (none of
+    // them touches the canvas or the graphics state).
+    [[gnu::noinline]] void path_run(const TokenPipe &pipe, const Token &t) {
+        const TokenPipe::PathRun &pr = pipe.path_run(t);
+        const u8 *o = pipe.path_ops(pr);
+        const double *v = pipe.path_nums(pr);
+        for (u32 j = 0; j < pr.nop; j++) {
+            switch (o[j]) {
+            case TokenPipe::PM: path_.move({v[0], v[1]}); v += 2; break;
+            case TokenPipe::PL: path_.line({v[0], v[1]}); v += 2; break;
+            case TokenPipe::PC: path_.cubic({v[0], v[1]}, {v[2], v[3]}, {v[4], v[5]}); v += 6; break;
+            case TokenPipe::PV: path_.cubic(path_.cur, {v[0], v[1]}, {v[2], v[3]}); v += 4; break;
+            case TokenPipe::PY: path_.cubic({v[0], v[1]}, {v[2], v[3]}, {v[2], v[3]}); v += 4; break;
+            case TokenPipe::PH: path_.close(); break;
+            default: {
+                const double x = v[0], y = v[1], w = v[2], h = v[3];
+                v += 4;
+                path_.move({x, y});
+                path_.line({x + w, y});
+                path_.line({x + w, y + h});
+                path_.line({x, y + h});
+                path_.close();
+                break;
+            }
+            }
+        }
+        stats.ops += pr.nop;
+    }
+    // The same inside an array or after many leftover operands: each operator exactly as run() would take its
+    // numbers (into the array, or onto the operand stack up to maxop) and then apply it.
+    [[gnu::noinline]] void path_run_plain(const TokenPipe &pipe, const Token &t, double *num, int &nn, int maxop, bool in_arr,
+                                          std::vector<double> &arr, std::vector<TJItem> &tj) {
+        const TokenPipe::PathRun &pr = pipe.path_run(t);
+        const u8 *o = pipe.path_ops(pr);
+        const double *v = pipe.path_nums(pr);
+        for (u32 j = 0; j < pr.nop; j++) {
+            const int k = TokenPipe::path_arity[o[j]];
+            for (int i = 0; i < k; i++) {
+                if (in_arr) {
+                    arr.push_back(v[i]);
+                    tj.push_back({false, v[i], {}});
+                } else if (nn < maxop) num[nn++] = v[i];
+            }
+            v += k;
+            auto arg = [&](int i, int count) { return num[nn - count + i]; };
+            switch (o[j]) {
+            case TokenPipe::PM: if (nn >= 2) path_.move({arg(0, 2), arg(1, 2)}); break;
+            case TokenPipe::PL: if (nn >= 2) path_.line({arg(0, 2), arg(1, 2)}); break;
+            case TokenPipe::PC:
+                if (nn >= 6) path_.cubic({arg(0, 6), arg(1, 6)}, {arg(2, 6), arg(3, 6)}, {arg(4, 6), arg(5, 6)});
+                break;
+            case TokenPipe::PV: if (nn >= 4) path_.cubic(path_.cur, {arg(0, 4), arg(1, 4)}, {arg(2, 4), arg(3, 4)}); break;
+            case TokenPipe::PY: if (nn >= 4) path_.cubic({arg(0, 4), arg(1, 4)}, {arg(2, 4), arg(3, 4)}, {arg(2, 4), arg(3, 4)}); break;
+            case TokenPipe::PH: path_.close(); break;
+            default:
+                if (nn >= 4) {
+                    const double x = arg(0, 4), y = arg(1, 4), w = arg(2, 4), h = arg(3, 4);
+                    path_.move({x, y});
+                    path_.line({x + w, y});
+                    path_.line({x + w, y + h});
+                    path_.line({x, y + h});
+                    path_.close();
+                }
+                break;
+            }
+            stats.ops++;
+            nn = 0;
+        }
+    }
     Result<bool> run(Bytes content, const Obj &res, u32 depth) {
         Lexer lx(content);
         const bool fed = feed_ && depth == 0 && content.p == feed_->buf;
@@ -9106,8 +9176,12 @@ private:
                 const u64 n = content.n;
                 av = [n](u64) -> u64 { return n; };
             }
-            unsigned nt = unsigned(std::clamp(getenv("PARROCHA_PIPE_THREADS") ? atoi(getenv("PARROCHA_PIPE_THREADS")) : 3, 1, 16));
-            pipe = std::make_unique<TokenPipe>(content, std::move(av), nt, size_t(512) << 10, from);
+            // Runs of path operators come fused (PathOps), except where operators are checked one by one. The
+            // interpreter then consumes faster, and a fourth lexing thread keeps up with it (abismo -4%).
+            static const bool no_pathrun = getenv("PARROCHA_NOPATHRUN") != nullptr;
+            const bool fuse = !no_pathrun && !nested_ && !rec_ && !op_prof_;
+            unsigned nt = unsigned(std::clamp(getenv("PARROCHA_PIPE_THREADS") ? atoi(getenv("PARROCHA_PIPE_THREADS")) : fuse ? 4 : 3, 1, 16));
+            pipe = std::make_unique<TokenPipe>(content, std::move(av), nt, size_t(512) << 10, from, fuse);
             if (!painter_ && !nested_ && !getenv("PARROCHA_NOPAINTER")) start_painter();
         }
         struct PainterStop {
@@ -9120,7 +9194,6 @@ private:
         Token names[MAXOP];
         int nn = 0, nnames = 0;
         std::vector<double> arr;
-        struct TJItem { bool is_str; double n; std::string s; };
         std::vector<TJItem> tj;
         std::string str;
         bool in_arr = false;
@@ -9172,6 +9245,13 @@ private:
                 t.t = Tok::Keyword;
                 break;
             }
+            case Tok::PathOps:
+                // Operands left over (fewer than MAXOP - 6) are dropped by the first operator, as they would be.
+                if (!in_arr && nn <= MAXOP - 6) path_run(*pipe, t);
+                else path_run_plain(*pipe, t, num, nn, MAXOP, in_arr, arr, tj);
+                nn = 0;
+                nnames = 0;
+                continue;
             case Tok::Keyword: break;
             default: continue;  // strings, dicts: operands of ops we do not draw yet
             }
