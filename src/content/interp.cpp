@@ -377,6 +377,9 @@ struct GState {
     int bm = 0;  // blend mode (Canvas::blend numbering)
     StrokeStyle ss;
     std::shared_ptr<SpanMask> clip;
+    // Nested-clip run: clips applied in this state and its ancestors (q copies it). A Q that would restore a
+    // state with fewer clips widens the clip, which the run cannot model; an equal count restores the same clip.
+    u32 nested_clips = 0;
     // Text state (Tm/Tlm live in the interpreter: they are not part of the graphics state).
     double tc = 0, tw = 0, th = 1, tl = 0, tfs = 0, rise = 0;
     int tr = 0;
@@ -3980,6 +3983,7 @@ private:
 
     void fill(Rule rule) {
         if (nested_) {
+            if (oc_hidden_) return;  // hidden optional content paints nothing (its clips still apply, as below)
             // Only opaque solid fills that cover every live sample.
             flatten(path_, g().ctm, tol(), scratch_);
             bool rect = scratch_.subpaths() == 1 && scratch_.pts.size() >= 4 && scratch_.pts.size() <= 5;
@@ -4548,6 +4552,7 @@ private:
                 flatten(path_, g().ctm, NestedClips::TOL, scratch_);
                 if (!nested_->clip(scratch_)) nested_abort_ = true;
             } else if (!nested_->clip_path(path_, g().ctm)) nested_abort_ = true;
+            g().nested_clips++;
             pending_clip_ = -1;
             return;
         }
@@ -6638,7 +6643,9 @@ private:
             if (nested_) {
                 static const std::unordered_set<std::string_view> ok_ops = {
                     "q", "m", "l", "c", "v", "y", "h", "re", "W", "W*", "n", "f", "F", "f*", "cm", "g", "rg", "k",
-                    "cs", "sc", "scn", "w", "J", "j", "M", "d", "i", "ri"};
+                    "cs", "sc", "scn", "w", "J", "j", "M", "d", "i", "ri",
+                    // A Q that keeps the clip (checked below) and marked content (hidden fills paint nothing).
+                    "Q", "BMC", "BDC", "EMC"};
                 if (nested_abort_ || !ok_ops.count(op)) {
                     nested_abort_ = true;
                     return fail(Err::Unsupported, "nested clips: outside the model");
@@ -6665,6 +6672,10 @@ private:
                     if (gs_.size() < 4096) gs_.push_back(g());
                     break;
                 case 'Q':
+                    if (nested_ && gs_.size() > q_base && gs_.size() >= 2 && gs_[gs_.size() - 2].nested_clips != g().nested_clips) {
+                        nested_abort_ = true;
+                        return fail(Err::Unsupported, "nested clips: Q restores a wider clip");
+                    }
                     if (gs_.size() > q_base) gs_.pop_back();
                     break;
                 case 'm': if (need(2)) path_.move({arg(0, 2), arg(1, 2)}); break;
@@ -6877,11 +6888,15 @@ static bool nested_candidate(Document &doc, const PageInfo &page) {
     if (!data || data->size() < 60000) { if (tr) fprintf(stderr, "nested: small/broken stream %d\n", data ? int(data->size()) : -1); return false; }
     Lexer lx(Bytes{data->data(), data->size()});
     int kws = 0, clips = 0;
+    std::vector<int> qclips;  // clips seen at each open q: a Q after none of them keeps the clip (the run allows it)
     for (Token t; (t = lx.next()).t != Tok::End && kws < 256;) {
         if (t.t != Tok::Keyword) continue;
         kws++;
         auto k = t.text.sv();
-        if (k == "Q" || k == "BT" || k == "Do" || k == "sh" || k == "gs") { if (tr) fprintf(stderr, "nested: early %.*s\n", int(k.size()), k.data()); return false; }
+        if (k == "q") qclips.push_back(clips);
+        bool keep_q = k == "Q" && !qclips.empty() && qclips.back() == clips;
+        if (keep_q) qclips.pop_back();
+        if ((k == "Q" && !keep_q) || k == "BT" || k == "Do" || k == "sh" || k == "gs") { if (tr) fprintf(stderr, "nested: early %.*s\n", int(k.size()), k.data()); return false; }
         if (k == "W" || k == "W*") clips++;
     }
     if (tr) fprintf(stderr, "nested: %d clips in %d ops\n", clips, kws);
