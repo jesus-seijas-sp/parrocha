@@ -386,6 +386,7 @@ struct Acc {
     }
 #endif
 
+#if defined(__AVX2__)
     // run4()'s whole rows [Y0, Y1) of four shallow edges (see Run). Per row, the values of seg()'s step() for a
     // whole row (dy = 1, d = dir, no clamp), lane by lane as step_to() computes them, rounded to float; then each
     // edge's cells as a vector (cell j from its first: 0 and 1 the ends' neighbours, then the middle ones, the
@@ -473,6 +474,7 @@ struct Acc {
         }
         _mm256_storeu_pd(xs, x);
     }
+#endif
 
     // seg()'s rows [ya, yb) of a queued edge, continuing its x.
     void seg_rows(Run &r, int ya, int yb) {
