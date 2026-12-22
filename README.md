@@ -94,6 +94,12 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   Consecutive fills of one colour paint together: where their coverages at a pixel add up to at most 1 they
   cannot overlap there, so their ink adds instead of compositing, and shapes that only touch leave no seam
   where their anti-aliased edges meet (`PARROCHA_NOSEAMLESS=1` composites each fill on its own).
+- **Nested clips**: a page made of many nested clips, each followed by an opaque fill, is point-sampled: each
+  sample takes the colour of the last fill before the clip that removes it (`PARROCHA_NONESTED=1` draws it
+  normally). The clips are replayed in parallel row bands. A convex clip is not binned into the bands: each band
+  finds its rows' crossings on the polygon's two y-monotone chains, from bounds computed in one walk up each chain
+  (`PARROCHA_NOCHAINS=1` bins every edge); the interpreter prepares the next clips while it waits for a replay
+  (`PARROCHA_NC_NOHELP=1`). The result is identical either way.
 - **Fonts**: Type 1 (with its charstring interpreter), CFF/Type 1C, TrueType (with composite glyphs), Type 3,
   and CID-keyed composite fonts (embedded CMaps with mixed-width codespaces, vertical writing).
 - **Functions and shadings**: PostScript (type 4) functions are compiled to a register program (built from a

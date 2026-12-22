@@ -675,6 +675,10 @@ struct NestedClips {
         Mat m;
         bool lazy = false;
         bool convex = false;  // one convex subpath (see convex_poly): lets a band skip a clip it provably keeps whole
+        // Convex clips are not binned: each band finds its crossings on the polygon's two y-monotone chains
+        // (see Chain), from its lowest vertex cmin to its highest cmax.
+        bool chain = false;
+        u32 cmin = 0, cmax = 0;
     };
     std::vector<Ev> log;
     size_t log_pts = 0;
@@ -787,45 +791,136 @@ struct NestedClips {
     // A simple convex polygon: one subpath, every turn the same way (or straight on), and y going up and down
     // exactly once around it. Then every sample row in its y range crosses exactly two edges, and its left
     // and right boundaries are convex and concave functions of y.
-    static bool convex_poly(const Polys &p) {
+    // One pass over the points, without storing the edge vectors: the same checks on the same consecutive
+    // pairs of non-zero edges (the last with the first), so the same answer. imin/imax: the lowest and highest
+    // vertex (the first of each, in point order).
+    static bool convex_poly(const Polys &p, u32 &imin, u32 &imax) {
         if (p.subpaths() != 1) return false;
         auto pts = p.sub(0);
         const size_t n = pts.size();
         if (n < 3) return false;
-        thread_local std::vector<Pt> d;
-        d.clear();
-        for (size_t i = 0; i < n; i++) {
-            const Pt a = pts[i], b = pts[i + 1 < n ? i + 1 : 0];
-            const double dx = b.x - a.x, dy = b.y - a.y;
-            if (!(std::isfinite(dx) && std::isfinite(dy))) return false;
-            if (dx != 0 || dy != 0) d.push_back({dx, dy});
-        }
-        const size_t m = d.size();
-        if (m < 3) return false;
-        int sg = 0;
-        for (size_t i = 0; i < m; i++) {
-            const Pt &u = d[i], &v = d[i + 1 < m ? i + 1 : 0];
+        size_t m = 0;
+        Pt d0{}, dp{};
+        int sg = 0, first = 0, last = 0, changes = 0;
+        bool ok = true;
+        auto pair = [&](const Pt &u, const Pt &v) {
             const double cr = u.x * v.y - u.y * v.x;
-            if (cr == 0 && u.x * v.x + u.y * v.y < 0) return false;  // a reversal
+            if (cr == 0 && u.x * v.x + u.y * v.y < 0) ok = false;  // a reversal
             const int cs = (cr > 0) - (cr < 0);
             if (cs) {
-                if (sg && cs != sg) return false;
+                if (sg && cs != sg) ok = false;
                 sg = cs;
             }
+        };
+        u32 lo = 0, hi = 0;
+        for (size_t i = 0; i < n; i++) {
+            const Pt a = pts[i], b = pts[i + 1 < n ? i + 1 : 0];
+            if (a.y < pts[lo].y) lo = u32(i);
+            if (a.y > pts[hi].y) hi = u32(i);
+            const double dx = b.x - a.x, dy = b.y - a.y;
+            if (!(std::isfinite(dx) && std::isfinite(dy))) return false;
+            if (dx == 0 && dy == 0) continue;
+            const Pt dc{dx, dy};
+            if (m == 0) d0 = dc;
+            else pair(dp, dc);
+            const int ds = (dy > 0) - (dy < 0);
+            if (ds) {
+                if (!first) first = ds;
+                else if (ds != last) changes++;
+                last = ds;
+            }
+            dp = dc;
+            m++;
+            if (!ok) return false;
         }
-        int first = 0, last = 0, changes = 0;
-        for (size_t i = 0; i < m; i++) {
-            const int ds = (d[i].y > 0) - (d[i].y < 0);
-            if (!ds) continue;
-            if (!first) first = ds;
-            else if (ds != last) changes++;
-            last = ds;
-        }
+        if (m < 3) return false;
+        pair(dp, d0);
         if (first && last != first) changes++;
-        return sg != 0 && changes == 2;
+        imin = lo;
+        imax = hi;
+        return ok && sg != 0 && changes == 2;
     }
+    // One of the two chains of a convex_poly polygon between its lowest and highest vertex: forwards or
+    // backwards around it, y never falls along it (its sign changes exactly twice around the polygon, at those
+    // vertices). Edge t joins at(t) and at(t + 1), the lower end first, so it is the Edge {A, B} bin() makes of
+    // that segment. Its sample rows [key(A.y), key(B.y)) tile the chain's rows in order, so a row's crossing on
+    // the chain comes from the single edge whose rows contain it: the crossings of the binned edge loop, found
+    // by a search instead of binning every edge into every band it touches. Band k searches edges t0 .. t1:
+    // the last edges starting at or below its first row and the next band's (0 if none).
+    struct Chain {
+        const Pt *p;
+        u32 n, i0, len;
+        bool fwd;
+        u32 t0, t1;  // edge range of the band using it
+        const Pt *ptr(u32 t) const {
+            u32 i = fwd ? i0 + t : i0 + n - t;
+            return p + (i >= n ? i - n : i);
+        }
+        Pt at(u32 t) const { return *ptr(t); }
+        static int key(double y) { return int(std::ceil(y * S - 0.5)); }
+        // The last edge start at or below row r (0 if none), for r in the band: edge t covers r iff
+        // key(at(t)) <= r < key(at(t + 1)).
+        u32 find(int r) const {
+            u32 a = t0, b = t1;  // key(at(a)) <= r (or a == 0, the answer then); the answer is at most t1
+            while (a < b) {
+                const u32 m = a + (b - a + 1) / 2;
+                if (key(at(m).y) <= r) a = m;
+                else b = m - 1;
+            }
+            return a;
+        }
+        // In one walk up the chain, for bands k < nb with rows [b[k], b[k + 1]) (b non-decreasing): st[k] (and
+        // st[nb]), the edge range starts find() takes, and the crossings at_row gives on each band's first and
+        // last rows (x[2k], x[2k + 1]; NaN where it gives none).
+        void sweep(const int *b, int nb, u32 *st, double *x) const {
+            // key(y) <= r iff y S - 0.5 <= r (r an integer): the walk compares without rounding, stepping a
+            // pointer to at(t + 1) around the polygon.
+            u32 t = 0;
+            const Pt *q = len ? ptr(1) : p, *const end = p + n;
+            auto go = [&](int r) {
+                const double rd = r;
+                while (t < len && q->y * S - 0.5 <= rd) {
+                    t++;
+                    if (fwd) { if (++q == end) q = p; }
+                    else q = q == p ? end - 1 : q - 1;
+                }
+            };
+            auto cross_at = [&](int r) {
+                if (t >= len) return std::numeric_limits<double>::quiet_NaN();
+                const Pt A = at(t), B = at(t + 1);
+                if (key(A.y) > r) return std::numeric_limits<double>::quiet_NaN();
+                double yc = (r + 0.5) / S;
+                double inv = (B.x - A.x) / (B.y - A.y);
+                return A.x + (yc - A.y) * inv;
+            };
+            for (int k = 0; k <= nb; k++) {
+                go(b[k]);
+                st[k] = t;
+                if (k == nb) break;
+                x[2 * k] = x[2 * k + 1] = std::numeric_limits<double>::quiet_NaN();
+                if (b[k + 1] <= b[k]) continue;
+                x[2 * k] = cross_at(b[k]);
+                go(b[k + 1] - 1);
+                x[2 * k + 1] = cross_at(b[k + 1] - 1);
+            }
+        }
+        // The crossing with sample row r, if the chain has one.
+        bool at_row(int r, double &x) const {
+            if (len == 0) return false;
+            u32 t = find(r);
+            const Pt A = at(t);
+            if (t >= len || key(A.y) > r) return false;
+            const Pt B = at(t + 1);
+            if (key(B.y) <= r) return false;
+            double yc = (r + 0.5) / S;
+            double inv = (B.x - A.x) / (B.y - A.y);
+            x = A.x + (yc - A.y) * inv;
+            return true;
+        }
+    };
     void clip_band(double ymin, double ymax, const Edge *e0, const Edge *e1, int &lo, int &hi, const float c[3],
-                   std::vector<double> &xs, std::vector<u8> &nx, i32 *la, i32 *lb, int base, bool convex, i32 &amin, i32 &bmax) {
+                   std::vector<double> &xs, std::vector<u8> &nx, i32 *la, i32 *lb, int base, bool convex, i32 &amin, i32 &bmax,
+                   const Chain *ch = nullptr, const double *pre = nullptr, bool whole = false) {
         auto Aof = [&](int r) -> i32 & { return la[r - base]; };
         auto Bof = [&](int r) -> i32 & { return lb[r - base]; };
         int r0 = std::max(lo, int(std::ceil(ymin * S - 0.5))), r1 = std::min(hi, int(std::floor(ymax * S - 0.5)) + 1);
@@ -837,7 +932,14 @@ struct NestedClips {
         // [amin, bmax), so if both ends clear that box no row loses a sample, no row is dead or killed, and lo/hi
         // stay: the result the row loop would give.
         static const bool noskip = getenv("PARROCHA_NC_NOSKIP") != nullptr;
-        if (convex && !noskip && lo < hi && r0 <= lo && r1 >= hi && amin < bmax) {
+        // pre: the same test's xl and xr on the band's first and last rows, computed when the clip was binned
+        // (rows that contain the live ones, so a pass is as sound; it fails when the chains miss either row).
+        // whole: the live rows are the band's, so the test below would compute the same values.
+        if (pre && convex && !noskip && lo < hi && amin < bmax) {
+            constexpr double EPS = 1e-6;
+            if (pre[0] <= (amin + 0.5) / S - EPS && pre[1] >= (bmax - 0.5) / S + EPS) return;
+        }
+        if (convex && !noskip && !(pre && whole) && lo < hi && r0 <= lo && r1 >= hi && amin < bmax) {
             double xl = -HUGE_VAL, xr = HUGE_VAL;
             bool ok = true;
             for (int q = 0; q < 2 && ok; q++) {
@@ -845,6 +947,10 @@ struct NestedClips {
                 const double yc = (r + 0.5) / S;
                 int k = 0;
                 double v[2] = {0, 0};
+                if (ch) {
+                    for (int s = 0; s < 2; s++)
+                        if (r >= r0 && r < r1 && ch[s].at_row(r, v[k])) k++;
+                }
                 for (const Edge *ep = e0; ep != e1 && k <= 2; ep++) {
                     const Pt A = ep->A, B = ep->B;
                     int ra = std::max(r0, int(std::ceil(A.y * S - 0.5))), rb = std::min(r1, int(std::ceil(B.y * S - 0.5)));
@@ -864,38 +970,35 @@ struct NestedClips {
         if (r1 <= r0) { lo = hi = 0; return; }
         int n = r1 - r0;
         static const bool xstats = getenv("PARROCHA_XSTATS") != nullptr;
+        if (nx.size() < size_t(n)) { nx.resize(size_t(n)); xs.resize(size_t(n) * 2); }
         if (xstats) {
             row_steps.fetch_add(u64(n), std::memory_order_relaxed);
             edge_steps.fetch_add(u64(e1 - e0), std::memory_order_relaxed);
         }
-        if (nx.size() < size_t(n)) { nx.resize(size_t(n)); xs.resize(size_t(n) * 2); }
-        std::fill_n(nx.begin(), n, u8(0));
-        for (const Edge *ep = e0; ep != e1; ep++) {
-            const Pt A = ep->A, B = ep->B;
-            int ra = std::max(r0, int(std::ceil(A.y * S - 0.5))), rb = std::min(r1, int(std::ceil(B.y * S - 0.5)));
-            if (ra >= rb) continue;
-            double inv = (B.x - A.x) / (B.y - A.y);
-            for (int r = ra; r < rb; r++) {
-                double yc = (r + 0.5) / S;
-                u8 &kk = nx[size_t(r - r0)];
-                if (kk >= 2) { bad = true; return; }
-                xs[size_t(r - r0) * 2 + kk++] = A.x + (yc - A.y) * inv;
-            }
-        }
         int nlo = r1, nhi = r0;
         i32 mn = INT32_MAX, mx = INT32_MIN;
-        for (int r = r0; r < r1; r++) {
-            u8 k = nx[size_t(r - r0)];
+        // One row: k crossings v0, v1 (k == 2, or 0: the row is outside the clip).
+        auto row = [&](int r, int k, double v0, double v1) {
             i32 c0 = 0, c1 = 0;
-            if (k == 2) {
-                double v0 = xs[size_t(r - r0) * 2], v1 = xs[size_t(r - r0) * 2 + 1];
-                double x0 = std::min(v0, v1), x1 = std::max(v0, v1);  // finite crossings: as fmin/fmax, inlined
-                c0 = i32(std::clamp(std::ceil(x0 * S - 0.5), -1.0, double(W * S)));
-                c1 = i32(std::clamp(std::ceil(x1 * S - 0.5), -1.0, double(W * S)));
-            } else if (k) { bad = true; return; }
             i32 &A = Aof(r), &B = Bof(r);
+            if (k == 2) {
+                double x0 = std::min(v0, v1), x1 = std::max(v0, v1);  // finite crossings: as fmin/fmax, inlined
+                const double y0 = x0 * S - 0.5, y1 = x1 * S - 0.5;
+                // Most rows keep their samples: ceil(y0) <= A iff y0 <= A, and ceil(y1) >= B iff y1 > B - 1
+                // (A, B are integers in [0, W·S], inside the clamp), so na = A and nb = B below: nothing to
+                // commit, and a live row stays live.
+                if (B > A && y0 <= A && y1 > B - 1.0) {
+                    mn = std::min(mn, A);
+                    mx = std::max(mx, B);
+                    nlo = std::min(nlo, r);
+                    nhi = std::max(nhi, r + 1);
+                    return true;
+                }
+                c0 = i32(std::clamp(std::ceil(y0), -1.0, double(W * S)));
+                c1 = i32(std::clamp(std::ceil(y1), -1.0, double(W * S)));
+            } else if (k) { bad = true; return false; }
             i32 na = std::max(A, c0), nb = std::min(B, c1);
-            if (nb <= na) { commit(r, A, B, c); A = B = 0; continue; }
+            if (nb <= na) { commit(r, A, B, c); A = B = 0; return true; }
             commit(r, A, na, c);
             commit(r, nb, B, c);
             A = na; B = nb;
@@ -903,8 +1006,80 @@ struct NestedClips {
             mx = std::max(mx, nb);
             nlo = std::min(nlo, r);
             nhi = std::max(nhi, r + 1);
+            return true;
+        };
+        if (ch) {
+            // Both chains walked up the rows together: each row's crossings as the edge loop below finds them,
+            // used at once.
+            struct Walk {
+                const Chain *c = nullptr;
+                u32 t = 0;
+                Pt A{}, B{};
+                int ka = 0, kb = 0;
+                double inv = 0;
+                void edge() {
+                    A = c->at(t);
+                    ka = Chain::key(A.y);
+                    if (t < c->len) {
+                        B = c->at(t + 1);
+                        kb = Chain::key(B.y);
+                        if (kb > ka) inv = (B.x - A.x) / (B.y - A.y);
+                    }
+                }
+                // Moves to the edge with row r (rows rising); false if the chain has none there. Then the
+                // chain's crossings on rows r .. kb - 1 come from edge A B.
+                bool cover(int r) {
+                    if (t >= c->len) return false;
+                    if (kb <= r) {
+                        do t++;
+                        while (t < c->len && Chain::key(c->at(t + 1).y) <= r);
+                        edge();
+                        if (t >= c->len) return false;
+                    }
+                    return ka <= r;
+                }
+                double x(int r) const {
+                    double yc = (r + 0.5) / S;
+                    return A.x + (yc - A.y) * inv;
+                }
+            } w[2];
+            for (int s = 0; s < 2; s++) {
+                w[s].c = &ch[s];
+                w[s].t = ch[s].find(r0);
+                w[s].edge();
+            }
+            for (int r = r0; r < r1;) {
+                const bool c0 = w[0].cover(r), c1 = w[1].cover(r);
+                if (!(c0 && c1)) {
+                    if (!row(r, int(c0) + int(c1), c0 ? w[0].x(r) : c1 ? w[1].x(r) : 0, 0)) return;
+                    r++;
+                    continue;
+                }
+                // A run of rows on the same two edges.
+                for (const int re = std::min({r1, w[0].kb, w[1].kb}); r < re; r++)
+                    if (!row(r, 2, w[0].x(r), w[1].x(r))) return;
+            }
+        } else {
+            std::fill_n(nx.begin(), n, u8(0));
+            for (const Edge *ep = e0; ep != e1; ep++) {
+                const Pt A = ep->A, B = ep->B;
+                int ra = std::max(r0, int(std::ceil(A.y * S - 0.5))), rb = std::min(r1, int(std::ceil(B.y * S - 0.5)));
+                if (ra >= rb) continue;
+                double inv = (B.x - A.x) / (B.y - A.y);
+                for (int r = ra; r < rb; r++) {
+                    double yc = (r + 0.5) / S;
+                    u8 &kk = nx[size_t(r - r0)];
+                    if (kk >= 2) { bad = true; return; }
+                    xs[size_t(r - r0) * 2 + kk++] = A.x + (yc - A.y) * inv;
+                }
+            }
+            for (int r = r0; r < r1; r++) {
+                const u8 k = nx[size_t(r - r0)];
+                if (!row(r, k, xs[size_t(r - r0) * 2], xs[size_t(r - r0) * 2 + 1])) return;
+            }
         }
-        for (int r = r0; r < r1; r++) if (r < nlo || r >= nhi) Aof(r) = Bof(r) = 0;
+        for (int r = r0; r < std::min(nlo, r1); r++) Aof(r) = Bof(r) = 0;
+        for (int r = std::max(nhi, r0); r < r1; r++) Aof(r) = Bof(r) = 0;
         lo = nlo; hi = std::max(nlo, nhi);
         amin = mn;
         bmax = mx;
@@ -912,7 +1087,18 @@ struct NestedClips {
     // Bins a clip's edges by the bands their sample rows touch (edge order kept within a band).
     // Band-major replay data: each band reads its own edges and offsets sequentially, plus a small array of
     // per-event bounds and colours, instead of touching every logged event's scattered allocations.
-    struct EvC { double y0, y1; float c[3]; bool is_col, convex; };
+    struct EvC { double y0, y1; float c[3]; bool is_col, convex; Chain ch[2]; };
+    static void chains_of(const Ev &ev, Chain ch[2]) {
+        auto pts = ev.p.sub(0);
+        const u32 n = u32(pts.size()), fl = (ev.cmax + n - ev.cmin) % n;
+        ch[0] = Chain{pts.data(), n, ev.cmin, fl, true, 0, 0};
+        ch[1] = Chain{pts.data(), n, ev.cmin, n - fl, false, 0, 0};
+    }
+    // Per band, per event (band-major, so a band reads its records in order; filled for chained clips): the
+    // skip test's bounds on the band's first and last rows (clip_band's pre) and each chain's edge range in the
+    // band. Computed in one walk up each chain per clip, where the points are read in order.
+    struct BandEv { double xl, xr; u32 t0[2], t1[2]; };
+    std::vector<BandEv> bev;
     std::vector<EvC> evc;
     std::vector<std::vector<Edge>> bed;   // per band: edges of every event, in log order
     std::vector<std::vector<u32>> boff;   // per band: event e's edges are bed[k][boff[k][e] .. boff[k][e+1])
@@ -958,33 +1144,66 @@ struct NestedClips {
     // Replays: a full log is handed to a background thread (one at a time, in order) while the interpreter keeps
     // logging; replay() waits for it and then replays the rest here. Results do not depend on the timing.
     std::thread rp_;
+    std::atomic<bool> rp_done_{true};
     std::vector<Ev> pend_;
+    size_t pend_prepped_ = 0;
     float col_pend_[3] = {1, 1, 1};
     void wait_async() { if (rp_.joinable()) rp_.join(); }
+    // A clip's own preparation (flattened, its shape classified), which needs no band state.
+    static void prep(Ev &ev) {
+        static const bool chains = getenv("PARROCHA_NOCHAINS") == nullptr;
+        if (ev.lazy) {
+            ev.p.pts.reserve(flatten_count(ev.path, ev.m, TOL));
+            flatten(ev.path, ev.m, TOL, ev.p);
+            ev.lazy = false;
+        }
+        ev.convex = convex_poly(ev.p, ev.cmin, ev.cmax);
+        ev.chain = ev.convex && chains;
+    }
+    // While the previous replay runs, the interpreter (otherwise waiting for it) prepares clips of the log from
+    // the front; the replay prepares the rest. Returns how many events are done.
+    size_t prep_while_busy(std::vector<Ev> &lg) {
+        static const bool off = getenv("PARROCHA_NC_NOHELP") != nullptr;
+        size_t n = 0;
+        if (off) return 0;
+        for (; n < lg.size() && rp_.joinable() && !rp_done_.load(std::memory_order_acquire); n++)
+            if (!lg[n].is_col) prep(lg[n]);
+        return n;
+    }
     void replay_async() {
         static const bool sync = getenv("PARROCHA_NC_SYNC") != nullptr;
         if (sync) { replay(); return; }
+        const size_t np = prep_while_busy(log);
         wait_async();
         pend_.swap(log);
+        pend_prepped_ = np;
         log.clear();
         log_pts = 0;
         std::copy(col_replay, col_replay + 3, col_pend_);
         std::copy(col, col + 3, col_replay);
-        rp_ = std::thread([this] { tune_thread(); replay_log(pend_, col_pend_); });
+        rp_done_.store(false, std::memory_order_relaxed);
+        rp_ = std::thread([this] {
+            tune_thread();
+            replay_log(pend_, col_pend_, pend_prepped_);
+            rp_done_.store(true, std::memory_order_release);
+        });
     }
     void replay() {
+        const size_t np = prep_while_busy(log);
         wait_async();
-        replay_log(log, col_replay);
+        replay_log(log, col_replay, np);
         log.clear();
         log_pts = 0;
         std::copy(col, col + 3, col_replay);
     }
-    void replay_log(std::vector<Ev> &log, const float col_start[3]) {
+    // Events before `prepped` have had prep().
+    void replay_log(std::vector<Ev> &log, const float col_start[3], size_t prepped = 0) {
         if (log.empty()) return;
         n_replay++;
         u64 t0 = cycles();
         rebalance();
         const size_t L = log.size();
+        static const bool chains = getenv("PARROCHA_NOCHAINS") == nullptr;
         {
             const int nt = std::max(1, int(cpu_count()));
             std::atomic<size_t> ne{0};
@@ -993,13 +1212,8 @@ struct NestedClips {
                     for (size_t j = e; j < std::min(L, e + 64); j++)
                         if (!log[j].is_col) {
                             Ev &ev = log[j];
-                            if (ev.lazy) {
-                                ev.p.pts.reserve(flatten_count(ev.path, ev.m, TOL));
-                                flatten(ev.path, ev.m, TOL, ev.p);
-                                ev.lazy = false;
-                            }
-                            bin(ev);
-                            ev.convex = convex_poly(ev.p);
+                            if (j >= prepped) prep(ev);
+                            if (!ev.chain) bin(ev);
                         }
             });
             bed.resize(size_t(NB));
@@ -1012,16 +1226,19 @@ struct NestedClips {
                     u32 run = 0;
                     for (size_t j = 0; j < L; j++) {
                         o[j] = run;
-                        if (!log[j].is_col) run += log[j].off[size_t(k) + 1] - log[j].off[size_t(k)];
+                        if (!log[j].is_col && !log[j].chain) run += log[j].off[size_t(k) + 1] - log[j].off[size_t(k)];
                     }
                     o[L] = run;
                     bed[size_t(k)].resize(run);
                 }
             });
             evc.resize(L);
+            if (chains) bev.resize(size_t(NB) * L);
             ne = 0;
             Pool::get().parallel_for(nt, [&](int) {  // edges into the band arrays; compact event records
                 std::vector<u32> cur(static_cast<size_t>(NB), 0u);
+                std::vector<u32> st(2 * (size_t(NB) + 1));
+                std::vector<double> sx(4 * (size_t(NB) + 1));
                 for (size_t e; (e = ne.fetch_add(64)) < L;)
                     for (size_t j = e; j < std::min(L, e + 64); j++) {
                         Ev &ev = log[j];
@@ -1031,7 +1248,30 @@ struct NestedClips {
                         std::copy(ev.c, ev.c + 3, E.c);
                         E.y0 = ev.p.bbox.y0;
                         E.y1 = ev.p.bbox.y1;
+                        E.ch[0].p = E.ch[1].p = nullptr;
                         if (ev.is_col) continue;
+                        if (ev.chain) {
+                            chains_of(ev, E.ch);
+                            const size_t N1 = size_t(NB) + 1;
+                            for (int s = 0; s < 2; s++) E.ch[s].sweep(bnd.data(), NB, st.data() + size_t(s) * N1, sx.data() + size_t(s) * 2 * N1);
+                            for (int k = 0; k < NB; k++) {
+                                BandEv &q = bev[size_t(k) * L + j];
+                                for (int s = 0; s < 2; s++) {
+                                    q.t0[s] = st[size_t(s) * N1 + size_t(k)];
+                                    q.t1[s] = st[size_t(s) * N1 + size_t(k) + 1];
+                                }
+                                // The skip test's bounds on the band's first and last rows (see clip_band).
+                                const double *v0 = sx.data() + 2 * size_t(k), *v1 = sx.data() + 2 * N1 + 2 * size_t(k);
+                                if (std::isnan(v0[0]) || std::isnan(v0[1]) || std::isnan(v1[0]) || std::isnan(v1[1])) {
+                                    q.xl = HUGE_VAL;
+                                    q.xr = -HUGE_VAL;
+                                    continue;
+                                }
+                                q.xl = std::max(std::min(v0[0], v1[0]), std::min(v0[1], v1[1]));
+                                q.xr = std::min(std::max(v0[0], v1[0]), std::max(v0[1], v1[1]));
+                            }
+                            continue;
+                        }
                         for (int k = 0; k < NB; k++) cur[size_t(k)] = boff[size_t(k)][j];
                         bin(ev, cur.data());
                     }
@@ -1057,7 +1297,22 @@ struct NestedClips {
                 if (lo >= hi || bad.load(std::memory_order_relaxed)) break;  // a dead band stays dead (clips only remove samples)
                 const EvC &e = evc[j];
                 if (e.is_col) { std::copy(e.c, e.c + 3, c); continue; }
-                clip_band(e.y0, e.y1, ed + of[j], ed + of[j + 1], lo, hi, c, xs, nx, la.data(), lb.data(), base, e.convex, amin, bmax);
+                const Chain *ch = nullptr;
+                Chain lc[2];
+                const BandEv *q = nullptr;
+                if (e.ch[0].p) {
+                    q = &bev[size_t(k) * L + j];
+                    for (int s = 0; s < 2; s++) lc[s] = e.ch[s], lc[s].t0 = q->t0[s], lc[s].t1 = q->t1[s];
+                    ch = lc;
+                }
+                // The clip a few events on: its points where this band's searches start are far apart in memory
+                // from one clip to the next.
+                if (j + 8 < L && evc[j + 8].ch[0].p) {
+                    const BandEv &qn = bev[size_t(k) * L + j + 8];
+                    for (int s = 0; s < 2; s++) __builtin_prefetch(evc[j + 8].ch[s].ptr(qn.t0[s]));
+                }
+                clip_band(e.y0, e.y1, ed + of[j], ed + of[j + 1], lo, hi, c, xs, nx, la.data(), lb.data(), base, e.convex, amin, bmax, ch,
+                          q ? &q->xl : nullptr, lo == base && hi == base + cnt);
             }
             blo[size_t(k)] = lo;
             bhi[size_t(k)] = hi;
