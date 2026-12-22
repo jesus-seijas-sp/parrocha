@@ -164,6 +164,10 @@ Result<bool> Document::read_xref_stream(u64 off, Obj *trailer) {
     auto clk = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double t0 = clk();
     std::vector<u8> data;
+    // The parallel path's buffer: mapped lazily (huge pages), so its pages are faulted in by the inflate threads
+    // as they write, not zeroed first on this thread (that took 15 ms of the infinito's 50 ms open).
+    LazyTable<u8> pdata;
+    size_t pn = 0;
     bool par = false;
     {
         // Big Flate xref streams (the infinito's is 17 MB → 36 MB): inflate in parallel into a buffer of the
@@ -174,18 +178,18 @@ Result<bool> Document::read_xref_stream(u64 off, Obj *trailer) {
         const StreamInfo &si = st_.stream(so);
         if (sp && sp->size() == 1 && (*sp)[0].name == n_FlateDecode && (*sp)[0].predictor <= 1 && si.length > (u64(4) << 20) &&
             si.offset < file().n && want_n > 0 && want_n <= (u64(1) << 32) && !getenv("PARROCHA_NOPXREF")) {
-            data.resize(size_t(want_n));
+            pdata.set_huge(true);
+            if (pdata.resize(size_t(want_n))) pn = size_t(want_n);
             std::atomic<bool> over{false};
             std::atomic<u64> got{0};
             Bytes raw = file().sub(size_t(si.offset), size_t(std::min<u64>(si.length, file().n - si.offset)));
             unsigned nt = std::max(1u, std::min(32u, cpu_count()));
             std::function<void(u64, const u8 *, size_t)> deliver = [&](u64 pos, const u8 *q, size_t n) {
-                if (pos + n > data.size()) { over = true; return; }
-                std::memcpy(data.data() + pos, q, n);
+                if (pos + n > pn) { over = true; return; }
+                std::memcpy(&pdata[0] + pos, q, n);
                 got += n;
             };
-            par = inflate_parallel(raw, nt, deliver) && !over && got.load() == want_n;
-            if (!par) data.clear();
+            par = pn && inflate_parallel(raw, nt, deliver) && !over && got.load() == want_n;
         }
     }
     if (!par) {
@@ -193,9 +197,11 @@ Result<bool> Document::read_xref_stream(u64 off, Obj *trailer) {
         data = std::move(dd);
     }
     double t1 = clk();
+    const u8 *d = par ? &pdata[0] : data.data();
+    const size_t dsize = par ? pn : data.size();
     // Size the tables once (growing them entry by entry remaps the lazy tables over and over).
     {
-        u64 avail = data.size() / size_t(rec), used = 0, hi = 0;
+        u64 avail = dsize / size_t(rec), used = 0, hi = 0;
         for (auto [start, count] : sections) {
             u64 c = std::min<u64>(u64(count), avail > used ? avail - used : 0);
             used += c;
@@ -208,11 +214,10 @@ Result<bool> Document::read_xref_stream(u64 off, Obj *trailer) {
             state_.resize(size_t(hi));
         }
     }
-    const u8 *d = data.data();
     // One section covering many entries: fill in parallel (distinct slots; the older-section check only reads).
-    if (sections.size() == 1 && data.size() / size_t(rec) >= (size_t(1) << 20)) {
+    if (sections.size() == 1 && dsize / size_t(rec) >= (size_t(1) << 20)) {
         const u64 start = u64(sections[0].first);
-        const u64 n = std::min<u64>(u64(sections[0].second), data.size() / size_t(rec));
+        const u64 n = std::min<u64>(u64(sections[0].second), dsize / size_t(rec));
         const u64 fn = file().n;
         unsigned nt = std::max(1u, std::min(16u, cpu_count()));
         std::vector<std::thread> ts;
@@ -237,7 +242,7 @@ Result<bool> Document::read_xref_stream(u64 off, Obj *trailer) {
                 }
             });
         for (auto &th : ts) th.join();
-        if (tr) fprintf(stderr, "xref stream: %zu bytes decoded in %.3fs%s, %llu entries in %.3fs (parallel)\n", data.size(), t1 - t0, par ? " (parallel)" : "",
+        if (tr) fprintf(stderr, "xref stream: %zu bytes decoded in %.3fs%s, %llu entries in %.3fs (parallel)\n", dsize, t1 - t0, par ? " (parallel)" : "",
                         (unsigned long long)n, clk() - t1);
         return true;
     }
@@ -251,7 +256,7 @@ Result<bool> Document::read_xref_stream(u64 off, Obj *trailer) {
     const u64 fn = file().n;
     for (auto [start, count] : sections) {
         for (i64 k = 0; k < count; k++) {
-            if (p + size_t(rec) > data.size()) goto done;  // short stream: keep what we have
+            if (p + size_t(rec) > dsize) goto done;  // short stream: keep what we have
             u64 ty = field(ws[0], 1), f2 = field(ws[1], 0), f3 = field(ws[2], 0);
             u64 num = u64(start + k);
             if (num >= xref_.size()) continue;
@@ -262,7 +267,7 @@ Result<bool> Document::read_xref_stream(u64 off, Obj *trailer) {
         }
     }
 done:
-    if (tr) fprintf(stderr, "xref stream: %zu bytes decoded in %.3fs, %zu entries in %.3fs\n", data.size(), t1 - t0, data.size() / size_t(rec), clk() - t1);
+    if (tr) fprintf(stderr, "xref stream: %zu bytes decoded in %.3fs, %zu entries in %.3fs\n", dsize, t1 - t0, dsize / size_t(rec), clk() - t1);
     return true;
 }
 
@@ -559,6 +564,114 @@ Result<Obj> Document::load_from_objstm(u64 stm, u32 idx, i64 num) {
 }
 
 static u64 tcpu() { timespec ts; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts); return u64(ts.tv_sec) * 1000000000u + u64(ts.tv_nsec); }
+
+// Header of an object stream ("num gen obj << ... >> stream EOL"), read from bytes at its xref offset without the
+// object store, so it can run on any thread. Only the plain shape is accepted: direct non-negative integers for
+// /N, /First and /Length, /Filter /FlateDecode (or [/FlateDecode]) without /DecodeParms, an optional /Type name
+// and /Extends reference, each key once, no comments or '#' escapes. Anything else returns false and the stream
+// goes through load() and filter_specs() as before. *data_rel is where the stream data starts within `h`.
+static bool fast_objstm_header(Bytes h, u64 num, size_t *data_rel, i64 *N, i64 *first, i64 *len) {
+    const u8 *p = h.p, *e = h.p + h.n;
+    auto cls = [](u8 c) { return kCharClass.t[c]; };  // 0 regular, 1 white, 2 delimiter
+    auto skip_ws = [&] { while (p < e && cls(*p) == 1) p++; };
+    // Plain integer (digits only), followed by whitespace or a delimiter within the buffer.
+    auto integer = [&](i64 *v) -> bool {
+        const u8 *d0 = p;
+        i64 x = 0;
+        while (p < e && *p >= '0' && *p <= '9' && p - d0 < 18) x = x * 10 + (*p++ - '0');
+        if (p == d0 || p >= e || cls(*p) == 0) { p = d0; return false; }
+        *v = x;
+        return true;
+    };
+    // An integer that is a whole value: the next token starts a key or closes the dict (so not "n g R").
+    auto value_int = [&](i64 *v) -> bool {
+        if (!integer(v)) return false;
+        const u8 *q = p;
+        skip_ws();
+        bool ok = p < e && (*p == '/' || *p == '>');
+        p = q;
+        return ok;
+    };
+    auto word = [&](std::string_view w) -> bool {
+        if (size_t(e - p) <= w.size() || memcmp(p, w.data(), w.size()) != 0 || cls(p[w.size()]) == 0) return false;
+        p += w.size();
+        return true;
+    };
+    auto name = [&](std::string_view *out) -> bool {  // at '/'
+        const u8 *s0 = ++p;
+        while (p < e && cls(*p) == 0) {
+            if (*p == '#') return false;
+            p++;
+        }
+        if (p >= e) return false;
+        *out = std::string_view(reinterpret_cast<const char *>(s0), size_t(p - s0));
+        return true;
+    };
+    i64 a, g;
+    skip_ws();
+    if (!integer(&a) || u64(a) != num) return false;
+    skip_ws();
+    if (!integer(&g)) return false;
+    skip_ws();
+    if (!word("obj")) return false;
+    skip_ws();
+    if (e - p < 2 || p[0] != '<' || p[1] != '<') return false;
+    p += 2;
+    unsigned seen = 0;
+    for (;;) {
+        skip_ws();
+        if (p >= e) return false;
+        if (*p == '>') {
+            if (p + 1 < e && p[1] == '>') { p += 2; break; }
+            return false;
+        }
+        if (*p != '/') return false;
+        std::string_view k, v;
+        if (!name(&k)) return false;
+        skip_ws();
+        if (p >= e) return false;
+        unsigned bit;
+        if (k == "Type") {
+            bit = 1;
+            if (*p != '/' || !name(&v)) return false;
+        } else if (k == "N") {
+            bit = 2;
+            if (!value_int(N)) return false;
+        } else if (k == "First") {
+            bit = 4;
+            if (!value_int(first)) return false;
+        } else if (k == "Length") {
+            bit = 8;
+            if (!value_int(len)) return false;
+        } else if (k == "Filter") {
+            bit = 16;
+            bool arr = *p == '[';
+            if (arr) { p++; skip_ws(); if (p >= e) return false; }
+            if (*p != '/' || !name(&v) || (v != "FlateDecode" && v != "Fl")) return false;
+            if (arr) { skip_ws(); if (p >= e || *p != ']') return false; p++; }
+        } else if (k == "Extends") {
+            bit = 32;
+            i64 x, y;
+            if (!integer(&x)) return false;
+            skip_ws();
+            if (!integer(&y)) return false;
+            skip_ws();
+            if (!word("R")) return false;
+        } else {
+            return false;
+        }
+        if (seen & bit) return false;
+        seen |= bit;
+    }
+    if ((seen & 30) != 30) return false;
+    skip_ws();
+    if (!word("stream") || e - p < 2) return false;
+    if (*p == '\r') p++;  // as parse_indirect_at
+    if (*p == '\n') p++;
+    *data_rel = size_t(p - h.p);
+    return true;
+}
+
 Result<bool> Document::decode_all_objstms(const std::function<void(unsigned, u64, const ObjStm &)> *visit, unsigned *nworkers) {
     if (nworkers) *nworkers = 1;
     if (bulk_decoded_) return true;
@@ -570,135 +683,188 @@ Result<bool> Document::decode_all_objstms(const std::function<void(unsigned, u64
     std::vector<u64> nums;
     {
         // Object streams referenced by the xref, found with a byte map over stream numbers (in parallel: the
-        // infinito has 4 M entries; hash lookups per entry cost more than everything else here).
+        // infinito has 4 M entries; hash lookups per entry cost more than everything else here). The map is then
+        // collected in order.
         const size_t N = xref_.size();
-        std::vector<u8> is_stm(N, 0);
+        std::unique_ptr<u8[]> is_stm(new u8[N]());
         unsigned nt0 = std::max(1u, std::min(16u, cpu_count()));
         std::vector<std::thread> ts0;
         for (unsigned t = 0; t < nt0; t++)
             ts0.emplace_back([&, t] {
                 for (size_t i = N * t / nt0, e = N * (t + 1) / nt0; i < e; i++) {
                     const XEntry &x = xref_[i];
-                    if (x.type == 2 && x.off < N) is_stm[size_t(x.off)] = 1;  // racy writes of the same value
+                    // Racy writes of the same value; written only when not yet set, as a store to a line every
+                    // thread keeps writing bounces it between their caches (that took 10 ms here).
+                    if (x.type == 2 && x.off < N && !is_stm[size_t(x.off)]) is_stm[size_t(x.off)] = 1;
                 }
             });
         for (auto &th : ts0) th.join();
-        for (size_t i = 0; i < N; i++)
+        // Collected a word at a time: the map is almost all zeros.
+        size_t i = 0;
+        for (; i + 8 <= N; i += 8) {
+            u64 w;
+            memcpy(&w, &is_stm[i], 8);
+            if (!w) continue;
+            for (size_t j = i; j < i + 8; j++)
+                if (is_stm[j] && !objstms_.count(u64(j))) nums.push_back(u64(j));
+        }
+        for (; i < N; i++)
             if (is_stm[i] && !objstms_.count(u64(i))) nums.push_back(u64(i));
     }
     if (trz) fprintf(stderr, "objstms: %zu found in %.3fs\n", nums.size(), clk() - tq0);
     if (nums.size() < 8) return true;
-    // Parse the stream headers sequentially (cheap), inflate in parallel (the expensive part).
-    struct Job { u64 num; Obj so; std::vector<u8> out; bool ok = false; };
-    std::vector<Job> jobs;
-    jobs.reserve(nums.size());
-    for (u64 n : nums) {
-        auto so = load(i64(n));
-        if (so && so->is(Kind::Stream)) jobs.push_back({n, *so, {}, false});
-    }
-    std::vector<std::vector<FilterSpec>> specs(jobs.size());
-    std::vector<size_t> flate;  // jobs whose filters resolved: all of them decode in parallel
-    for (size_t j = 0; j < jobs.size(); j++) {
-        auto sp = filter_specs(jobs[j].so);
-        if (!sp) continue;
-        specs[j] = std::move(*sp);
-        flate.push_back(j);
-    }
-    // Headers (N, First) read serially; inflate and the offset table parse run in parallel, building each
-    // ObjStm on its worker (the offset tables hold millions of entries in page-tree-heavy files).
-    std::vector<i64> hn(jobs.size(), -1), hfirst(jobs.size(), -1);
-    for (size_t j : flate) {
-        Obj n = st_.get(jobs[j].so, n_N_), first = st_.get(jobs[j].so, n_First);
-        if (n.is(Kind::Int) && first.is(Kind::Int) && n.i > 0 && first.i >= 0 && n.i < (1 << 24)) {
-            hn[j] = n.i;
-            hfirst[j] = first.i;
-        }
-    }
-    if (trz) fprintf(stderr, "objstms: headers parsed at %.3fs\n", clk() - tq0);
-    std::vector<std::unique_ptr<ObjStm>> built(jobs.size());
     unsigned nt = std::max(1u, std::min(32u, cpu_count()));
     if (nworkers) *nworkers = nt;
-    // Reading the stream headers faulted in pages (and their neighbours) all over the file: drop them.
-    if (visit) file_.release(0, file().n);
-    std::atomic<size_t> next{0};
-    Bytes f = file();
+    std::vector<std::unique_ptr<ObjStm>> built(nums.size());
     std::atomic<u64> c_inf{0}, c_off{0}, c_vis{0}, b_out{0};
-    auto work = [&](unsigned w) {
-        for (size_t k; (k = next.fetch_add(1)) < flate.size();) {
-            size_t j = flate[k];
-            if (hn[j] < 0) continue;
-            Job &jb = jobs[j];
-            const StreamInfo &si = st_.stream(jb.so);
-            u64 q0 = trz ? tcpu() : 0;
-            thread_local std::vector<u8> tl_out;  // visit mode: each stream is dropped after its visit
-            thread_local std::vector<u8> tl_in;
-            // Visit mode reads the compressed bytes with pread: faulting the mapping in and dropping it again
-            // per stream (madvise) costs a TLB shootdown on every thread of the process each time.
-            static const bool use_pread = getenv("PARROCHA_OBJSTM_MAP") == nullptr;
-            Bytes src_in = f.sub(size_t(si.offset), size_t(si.length));
-            bool pread_ok = false;
-            if (visit && use_pread && src_in.n == size_t(si.length)) {
-                tl_in.resize(src_in.n);
-                pread_ok = file_.read_at(u64(si.offset), tl_in.data(), tl_in.size()) == tl_in.size();
-                if (pread_ok) src_in = Bytes{tl_in.data(), tl_in.size()};
+    // Inflates one stream (compressed bytes `src_in`), parses its offset table and visits it, on worker w.
+    auto finish = [&](unsigned w, size_t ix, Bytes src_in, const std::vector<FilterSpec> &specs, i64 hn, i64 hfirst,
+                      std::vector<u8> &tl_out) {
+        u64 q0 = trz ? tcpu() : 0;
+        auto r = decode_filters(src_in, specs, u64(1) << 31, false, visit && !getenv_noreuse() ? &tl_out : nullptr);
+        u64 q1 = trz ? tcpu() : 0;
+        if (trz) { c_inf += q1 - q0; if (r) b_out += r->size(); }
+        if (!r) return;
+        auto os = std::make_unique<ObjStm>();
+        os->data = std::move(*r);
+        os->first = u64(hfirst);
+        os->offsets.reserve(size_t(hn));
+        // Pairs of plain integers separated by whitespace: scanned directly; anything else (comments, signs,
+        // reals) continues with the lexer from where the scan stopped, so the result is the lexer's.
+        {
+            const u8 *p = os->data.data(), *e = p + os->data.size();
+            auto ws = [](u8 c) { return c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '\f' || c == 0; };
+            auto plain = [&](i64 *v) -> bool {
+                while (p < e && ws(*p)) p++;
+                const u8 *d0 = p;
+                i64 x = 0;
+                while (p < e && *p >= '0' && *p <= '9' && p - d0 < 18) x = x * 10 + (*p++ - '0');
+                if (p == d0 || (p < e && !ws(*p))) { p = d0; return false; }
+                *v = x;
+                return true;
+            };
+            i64 q = 0;
+            while (q < hn) {
+                const u8 *pair0 = p;
+                i64 a, b;
+                if (!plain(&a) || !plain(&b)) { p = pair0; break; }
+                os->offsets.push_back({a, u64(b)});
+                q++;
             }
-            auto r = decode_filters(src_in, specs[j], u64(1) << 31, false, visit && !getenv_noreuse() ? &tl_out : nullptr);
-            u64 q1 = trz ? tcpu() : 0;
-            if (trz) { c_inf += q1 - q0; if (r) b_out += r->size(); }
-            if (visit && !pread_ok) file_.release(si.offset, si.length, true);
-            if (!r) continue;
-            auto os = std::make_unique<ObjStm>();
-            os->data = std::move(*r);
-            os->first = u64(hfirst[j]);
-            os->offsets.reserve(size_t(hn[j]));
-            // Pairs of plain integers separated by whitespace: scanned directly; anything else (comments, signs,
-            // reals) continues with the lexer from where the scan stopped, so the result is the lexer's.
-            {
-                const u8 *p = os->data.data(), *e = p + os->data.size();
-                auto ws = [](u8 c) { return c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '\f' || c == 0; };
-                auto plain = [&](i64 *v) -> bool {
-                    while (p < e && ws(*p)) p++;
-                    const u8 *d0 = p;
-                    i64 x = 0;
-                    while (p < e && *p >= '0' && *p <= '9' && p - d0 < 18) x = x * 10 + (*p++ - '0');
-                    if (p == d0 || (p < e && !ws(*p))) { p = d0; return false; }
-                    *v = x;
-                    return true;
-                };
-                i64 q = 0;
-                while (q < hn[j]) {
-                    const u8 *pair0 = p;
-                    i64 a, b;
-                    if (!plain(&a) || !plain(&b)) { p = pair0; break; }
-                    os->offsets.push_back({a, u64(b)});
-                    q++;
+            if (q < hn) {
+                Lexer lx(Bytes{os->data.data(), os->data.size()}, size_t(p - os->data.data()));
+                for (; q < hn; q++) {
+                    Token ta = lx.next(), tb = lx.next();
+                    if (ta.t != Tok::Int || tb.t != Tok::Int || tb.i < 0) break;
+                    os->offsets.push_back({ta.i, u64(tb.i)});
                 }
-                if (q < hn[j]) {
-                    Lexer lx(Bytes{os->data.data(), os->data.size()}, size_t(p - os->data.data()));
-                    for (; q < hn[j]; q++) {
-                        Token ta = lx.next(), tb = lx.next();
-                        if (ta.t != Tok::Int || tb.t != Tok::Int || tb.i < 0) break;
-                        os->offsets.push_back({ta.i, u64(tb.i)});
+            }
+        }
+        os->ok = true;
+        u64 q2 = trz ? tcpu() : 0;
+        if (trz) c_off += q2 - q1;
+        if (visit) (*visit)(w, nums[ix], *os);
+        if (trz) c_vis += tcpu() - q2;
+        if (visit && os->data.capacity() <= (size_t(16) << 20)) tl_out = std::move(os->data);  // keep for the next stream
+        else built[ix] = std::move(os);
+    };
+    // Visit mode reads the compressed bytes with pread: faulting the mapping in and dropping it again per stream
+    // (madvise) costs a TLB shootdown on every thread of the process each time.
+    static const bool use_pread = getenv("PARROCHA_OBJSTM_MAP") == nullptr;
+    // First pass (visit mode): each worker also reads its streams' headers (fast_objstm_header) with pread, so
+    // nothing runs serially before the inflates (2,219 headers parsed one by one took 27 ms in the infinito). The
+    // streams it declines go through the general pass below.
+    std::vector<size_t> rest;
+    static const bool nofasthdr = getenv("PARROCHA_NOFASTOBJSTM") != nullptr;
+    if (visit && use_pread && !nofasthdr) {
+        static const std::vector<FilterSpec> flate = [] { FilterSpec f; f.name = n_FlateDecode; return std::vector<FilterSpec>{f}; }();
+        std::vector<std::vector<size_t>> declined(nt);
+        std::atomic<size_t> next{0};
+        auto work = [&](unsigned w) {
+            thread_local std::vector<u8> tl_out, tl_in;
+            for (size_t k; (k = next.fetch_add(1)) < nums.size();) {
+                const u64 num = nums[k];
+                const XEntry x = xref_[size_t(num)];
+                u8 hb[1024];
+                size_t data_rel;
+                i64 hn = -1, hfirst = -1, len = -1;
+                bool ok = x.type == 1;
+                size_t got = ok ? file_.read_at(x.off, hb, sizeof hb) : 0;
+                ok = ok && fast_objstm_header(Bytes{hb, got}, num, &data_rel, &hn, &hfirst, &len) &&
+                     hn > 0 && hn < (1 << 24) && hfirst >= 0 && u64(len) < file().n;
+                if (ok) {
+                    // The data, then "endstream" right after /Length bytes (whitespace between): what
+                    // parse_indirect_at checks before trusting /Length.
+                    const u64 at = x.off + data_rel;
+                    constexpr size_t M = 64;
+                    tl_in.resize(size_t(len) + M);
+                    size_t n = file_.read_at(at, tl_in.data(), tl_in.size());
+                    ok = n == tl_in.size();
+                    if (ok) {
+                        const u8 *p = tl_in.data() + len, *e = tl_in.data() + n;
+                        while (p < e && kCharClass.t[*p] == 1) p++;
+                        ok = e - p > 9 && memcmp(p, "endstream", 9) == 0 && kCharClass.t[p[9]] != 0;
                     }
                 }
+                if (!ok) { declined[w].push_back(k); continue; }
+                finish(w, k, Bytes{tl_in.data(), size_t(len)}, flate, hn, hfirst, tl_out);
             }
-            os->ok = true;
-            u64 q2 = trz ? tcpu() : 0;
-            if (trz) c_off += q2 - q1;
-            if (visit) (*visit)(w, jb.num, *os);
-            if (trz) c_vis += tcpu() - q2;
-            if (visit && os->data.capacity() <= (size_t(16) << 20)) tl_out = std::move(os->data);  // keep for the next stream
-            else built[j] = std::move(os);
+        };
+        std::vector<std::thread> ts;
+        for (unsigned i = 0; i < nt; i++) ts.emplace_back(work, i);
+        for (auto &t : ts) t.join();
+        for (auto &v : declined) rest.insert(rest.end(), v.begin(), v.end());
+        std::sort(rest.begin(), rest.end());
+        if (trz) fprintf(stderr, "objstms: fast pass done at %.3fs, %zu streams left for the general pass\n", clk() - tq0, rest.size());
+    } else {
+        rest.resize(nums.size());
+        for (size_t k = 0; k < nums.size(); k++) rest[k] = k;
+    }
+    if (!rest.empty()) {
+        // Parse the stream headers sequentially (they need the object store), inflate in parallel.
+        struct Job { size_t ix; Obj so; std::vector<FilterSpec> specs; i64 hn = -1, hfirst = -1; };
+        std::vector<Job> jobs;
+        jobs.reserve(rest.size());
+        for (size_t k : rest) {
+            auto so = load(i64(nums[k]));
+            if (!so || !so->is(Kind::Stream)) continue;
+            auto sp = filter_specs(*so);
+            if (!sp) continue;
+            Obj n = st_.get(*so, n_N_), first = st_.get(*so, n_First);
+            if (!(n.is(Kind::Int) && first.is(Kind::Int) && n.i > 0 && first.i >= 0 && n.i < (1 << 24))) continue;
+            jobs.push_back({k, *so, std::move(*sp), n.i, first.i});
         }
-    };
-    std::vector<std::thread> ts;
-    for (unsigned i = 0; i < nt; i++) ts.emplace_back(work, i);
-    for (auto &t : ts) t.join();
+        if (trz) fprintf(stderr, "objstms: headers parsed at %.3fs\n", clk() - tq0);
+        // Reading the stream headers faulted in pages (and their neighbours) all over the file: drop them.
+        if (visit) file_.release(0, file().n);
+        std::atomic<size_t> next{0};
+        Bytes f = file();
+        auto work = [&](unsigned w) {
+            thread_local std::vector<u8> tl_out;  // visit mode: each stream is dropped after its visit
+            thread_local std::vector<u8> tl_in;
+            for (size_t k; (k = next.fetch_add(1)) < jobs.size();) {
+                Job &jb = jobs[k];
+                const StreamInfo &si = st_.stream(jb.so);
+                Bytes src_in = f.sub(size_t(si.offset), size_t(si.length));
+                bool pread_ok = false;
+                if (visit && use_pread && src_in.n == size_t(si.length)) {
+                    tl_in.resize(src_in.n);
+                    pread_ok = file_.read_at(u64(si.offset), tl_in.data(), tl_in.size()) == tl_in.size();
+                    if (pread_ok) src_in = Bytes{tl_in.data(), tl_in.size()};
+                }
+                finish(w, jb.ix, src_in, jb.specs, jb.hn, jb.hfirst, tl_out);
+                if (visit && !pread_ok) file_.release(si.offset, si.length, true);
+            }
+        };
+        std::vector<std::thread> ts;
+        for (unsigned i = 0; i < nt; i++) ts.emplace_back(work, i);
+        for (auto &t : ts) t.join();
+    }
     if (trz) fprintf(stderr, "objstms: decoded+visited at %.3fs (CPU seconds over all threads: inflate %.3f, offsets %.3f, visit %.3f; %.1f MB out)\n",
                      clk() - tq0, c_inf / 1e9, c_off / 1e9, c_vis / 1e9, b_out / 1e6);
-    objstms_.reserve(objstms_.size() + flate.size());
-    for (size_t j : flate)
-        if (built[j]) objstms_.emplace(jobs[j].num, std::move(built[j]));
+    objstms_.reserve(objstms_.size() + nums.size());
+    for (size_t k = 0; k < nums.size(); k++)
+        if (built[k]) objstms_.emplace(nums[k], std::move(built[k]));
     return true;
 }
 
@@ -1210,8 +1376,9 @@ static bool peek_dict(Bytes src, size_t pos, NodeInfo *ni) {
 bool Document::peek_node(i64 num, NodeInfo *ni) {
     if (num < 0 || u64(num) >= state_.size()) return false;
     if (tree_index_ready_) {
-        const TreeRec &t = tree_[size_t(num)];
-        if (!(t.flags & TreeRec::Known)) return false;
+        const TreeRec *tp = tree_rec(num);
+        if (!tp) return false;
+        const TreeRec &t = *tp;
         ni->reset();
         ni->has_kids = t.flags & TreeRec::HasKids;
         ni->typed_page = t.flags & TreeRec::TypedPage;
@@ -1249,11 +1416,12 @@ Result<bool> Document::build_tree_index() {
     double t_dec = now();
     tree_.set_huge(true);  // dense here: built only for large trees, read at random
     tree_.assign_zero(xref_.size());
+    tree_leaf_.set_huge(true);
+    tree_leaf_.assign_zero(xref_.size());
     static const bool nochain = getenv("PARROCHA_NOCHAIN") != nullptr;
     if (!nochain && page_count_ >= 4096 && page_count_ <= i64(xref_.size())) {
-        chain_n_ = page_count_;
-        chain_slot_.reset(new std::atomic<u32>[size_t(chain_n_)]);
-        for (i64 i = 0; i < chain_n_; i++) chain_slot_[size_t(i)].store(0, std::memory_order_relaxed);
+        chain_.set_huge(true);
+        if (chain_.resize(size_t(page_count_))) chain_n_ = page_count_;  // lazily zeroed
     }
     // Work units: one per already-cached object stream, plus one per 64K in-file objects. Streams not yet
     // cached are indexed as they decode, and dropped.
@@ -1267,8 +1435,22 @@ Result<bool> Document::build_tree_index() {
         for (size_t lo = 0; lo < xref_.size(); lo += 4096) units.push_back({UINT64_MAX, lo, std::min(xref_.size(), lo + 4096)});
     }
     unsigned nt = std::max(1u, std::min(32u, cpu_count()));  // also decode_all_objstms' worker count
-    std::vector<std::vector<Obj>> kid_pools(nt);
+    // One kid pool per worker, each on its own cache line: their vector headers are written on every insert.
+    struct alignas(64) Pool { std::vector<Obj> v; };
+    std::vector<Pool> kid_pools(nt);
     std::atomic<size_t> next{0};
+    constexpr unsigned PK = 8;
+    struct alignas(64) Pending {  // per worker: chain slots to claim
+        size_t depth[PK];
+        ChainSlot slot[PK];
+        unsigned n = 0;
+    };
+    std::vector<Pending> pend(nt);
+    auto chain_flush = [&](unsigned w) {
+        Pending &pd = pend[w];
+        for (unsigned i = 0; i < pd.n; i++) chain_claim(pd.depth[i], pd.slot[i]);
+        pd.n = 0;
+    };
     auto record = [&](unsigned w, i64 num, Bytes src, size_t pos, NodeInfo &ni) -> bool {  // false: dict not peekable
         if (!peek_dict(src, pos, &ni)) return false;
         if (!ni.has_kids && !ni.typed_page && !ni.typed_pages) return true;  // not page-tree material
@@ -1276,69 +1458,128 @@ Result<bool> Document::build_tree_index() {
         t.flags = TreeRec::Known | (ni.has_kids ? TreeRec::HasKids : 0) | (ni.typed_page ? TreeRec::TypedPage : 0);
         t.count = i32(std::min<i64>(ni.count, INT32_MAX));
         t.attrs = ni.has_attr;
-        if (kid_pools[w].size() + ni.kids.size() > UINT32_MAX) return true;
+        std::vector<Obj> &pool = kid_pools[w].v;
+        if (pool.size() + ni.kids.size() > UINT32_MAX) return true;
         t.pool = u8(w);
-        t.kids_off = u32(kid_pools[w].size());
+        t.kids_off = u32(pool.size());
         t.nkids = u32(ni.kids.size());
-        kid_pools[w].insert(kid_pools[w].end(), ni.kids.begin(), ni.kids.end());
+        pool.insert(pool.end(), ni.kids.begin(), ni.kids.end());
         tree_[size_t(num)] = t;  // object numbers are distinct across workers
-        chain_place(num, ni);
+        if (!ni.has_kids || ni.typed_page) tree_leaf_[size_t(num)] = 1;
+        // The slot's line is fetched now and claimed a few nodes later (chain_flush): the compare-exchange
+        // would otherwise wait for a cache miss at every node.
+        Pending &pd = pend[w];
+        if (chain_slot_for(num, ni, &pd.depth[pd.n], &pd.slot[pd.n])) {
+            __builtin_prefetch(&chain_[pd.depth[pd.n]], 1);
+            if (++pd.n == PK) chain_flush(w);
+        }
         return true;
     };
     static const bool nofilter = getenv("PARROCHA_NOPEEKFILTER") != nullptr;
+    static const bool nolite = getenv("PARROCHA_NOLITELEAF") != nullptr;
     auto index_stream = [&](unsigned w, u64 stm, const ObjStm &os, NodeInfo &ni) {
         Bytes src{os.data.data(), os.data.size()};
         static const bool nopf = getenv("PARROCHA_NOPREFETCH") != nullptr;
-        constexpr size_t PF = 16;  // object numbers are scattered: fetch their xref/tree entries ahead
-        if (!nopf)
-            for (size_t i = 0; i < std::min(PF, os.offsets.size()); i++) {
-                i64 n = os.offsets[i].first;
-                if (n >= 0 && u64(n) < xref_.size()) { __builtin_prefetch(&xref_[size_t(n)]); __builtin_prefetch(&tree_[size_t(n)], 1); }
-            }
+        // First the objects' bytes alone (in order through the stream), keeping the page-tree candidates; then
+        // their xref and tree entries, which are scattered (fetched ahead): most objects never touch them.
+        thread_local std::vector<std::pair<u32, bool>> cand;  // (offset table index, lite leaf)
+        cand.clear();
         for (size_t i = 0; i < os.offsets.size(); i++) {
-            if (!nopf && i + PF < os.offsets.size()) {
-                i64 n = os.offsets[i + PF].first;
-                if (n >= 0 && u64(n) < xref_.size()) { __builtin_prefetch(&xref_[size_t(n)]); __builtin_prefetch(&tree_[size_t(n)], 1); }
-            }
             auto [num, off] = os.offsets[i];
             if (num < 0 || u64(num) >= xref_.size()) continue;
-            const XEntry &e = xref_[size_t(num)];
-            if (e.type != 2 || e.off != stm) continue;  // superseded by a newer revision
             u64 at;
             if (!add_ok(os.first, off, &at) || at >= src.n) continue;
+            // The object ends where the next one starts (or, if offsets are not ascending, at the stream's end: a
+            // wider range only filters less).
+            u64 end = src.n, nx;
+            bool bounded = i + 1 == os.offsets.size();  // the range is exactly the object's
+            if (i + 1 < os.offsets.size() && os.offsets[i + 1].second > off && add_ok(os.first, os.offsets[i + 1].second, &nx)) {
+                end = std::min<u64>(nx, src.n);
+                bounded = nx <= src.n;
+            }
+            bool lite = false;
             if (!nofilter) {
                 // Exact prefilter: page-tree material needs a /Kids or /Type key, spelled out unless it uses '#'
-                // escapes. The object ends where the next one starts (or, if offsets are not ascending, at the
-                // stream's end: a wider range only filters less).
-                u64 end = src.n, nx;
-                if (i + 1 < os.offsets.size() && os.offsets[i + 1].second > off && add_ok(os.first, os.offsets[i + 1].second, &nx))
-                    end = std::min<u64>(nx, src.n);
+                // escapes. One pass over the object, the same test as memmem("/Kids") || memmem("/Type") ||
+                // memchr('#') without three calls per small object.
+                //
+                // It also finds leaves that need no parse: a dict ("<<" ... ">>", in an object stream so not a
+                // stream) with /Type but no "/Kids" bytes is a leaf for the walk (no /Kids key), and with none of
+                // the inherited attributes' names, no strings, comments or '#' escapes either, its record is known
+                // without reading it: a leaf defining nothing. Most pages of a large file look like that, and
+                // parsing them was most of the index's cost. (A malformed dict of that shape is taken as a page;
+                // a parse would reject it.)
                 const char *b = reinterpret_cast<const char *>(src.p + at);
-                size_t len = size_t(end - at);
-                // One pass, stopping at the first hit (page-tree dicts usually start with such a key): the same
-                // test as memmem("/Kids") || memmem("/Type") || memchr('#'), without three calls per small object.
-                bool hit = false;
+                const size_t len = size_t(end - at);
+                bool full = false, typed = false, plain = !nolite;
                 auto at_k = [&](size_t k) {
                     const char c = b[k];
-                    return c == '#' || (c == '/' && k + 5 <= len &&
-                                        ((b[k + 1] == 'K' && b[k + 2] == 'i' && b[k + 3] == 'd' && b[k + 4] == 's') ||
-                                         (b[k + 1] == 'T' && b[k + 2] == 'y' && b[k + 3] == 'p' && b[k + 4] == 'e')));
+                    if (c != '/') {
+                        if (c == '#') full = true;
+                        else plain = false;  // '%' or '('
+                        return;
+                    }
+                    const char *n = b + k + 1;
+                    const size_t r = len - k - 1;  // bytes after the '/'
+                    auto is = [&](std::string_view w) { return r >= w.size() && memcmp(n, w.data(), w.size()) == 0; };
+                    switch (*n) {
+                    case 'K': if (is("Kids")) full = true; break;
+                    case 'T': if (is("Type")) typed = true; break;
+                    case 'M': if (is("MediaBox")) plain = false; break;
+                    case 'C': if (is("CropBox")) plain = false; break;
+                    case 'R': if (is("Rotate") || is("Resources")) plain = false; break;
+                    default: break;
+                    }
                 };
+                // Stops at the first sign that a parse is needed (page-tree nodes usually start with /Kids or
+                // /Type, then a parse follows anyway).
+                auto done = [&] { return full || (typed && !plain); };
                 size_t k = 0;
 #if defined(__AVX2__)
-                // 32 bytes at a time: only '/' and '#' can start a hit.
-                const __m256i vs = _mm256_set1_epi8('/'), vh = _mm256_set1_epi8('#');
-                for (; k + 32 <= len && !hit; k += 32) {
+                // 32 bytes at a time: only '/', '#', '%' and '(' matter. The last block may read past the object
+                // (within the stream: its bytes are masked off).
+                const __m256i vs = _mm256_set1_epi8('/'), vh = _mm256_set1_epi8('#'), vp = _mm256_set1_epi8('%'),
+                              vo = _mm256_set1_epi8('(');
+                for (; k < len && !done() && at + k + 32 <= src.n; k += 32) {
                     const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + k));
-                    u32 m = u32(_mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(v, vs), _mm256_cmpeq_epi8(v, vh))));
-                    for (; m && !hit; m &= m - 1) hit = at_k(k + size_t(std::countr_zero(m)));
+                    u32 m = u32(_mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(_mm256_cmpeq_epi8(v, vs), _mm256_cmpeq_epi8(v, vh)),
+                                                                     _mm256_or_si256(_mm256_cmpeq_epi8(v, vp), _mm256_cmpeq_epi8(v, vo)))));
+                    if (len - k < 32) m &= (u32(1) << (len - k)) - 1;
+                    for (; m && !done(); m &= m - 1) at_k(k + size_t(std::countr_zero(m)));
                 }
 #endif
-                for (; k < len && !hit; k++) hit = at_k(k);
-                if (!hit) continue;
+                if (!full && !typed) continue;
+                if (!full && plain && bounded) {
+                    // "<<" first and ">>" last, whitespace aside.
+                    size_t s0 = 0, s1 = len;
+                    while (s0 < len && is_white(u8(b[s0]))) s0++;
+                    while (s1 > s0 && is_white(u8(b[s1 - 1]))) s1--;
+                    lite = s1 - s0 >= 4 && b[s0] == '<' && b[s0 + 1] == '<' && b[s1 - 1] == '>' && b[s1 - 2] == '>';
+                }
             }
-            record(w, num, src, size_t(at), ni);
+            cand.push_back({u32(i), lite});
         }
+        auto fetch = [&](size_t c) {
+            i64 n = os.offsets[cand[c].first].first;  // in range: checked above
+            __builtin_prefetch(&xref_[size_t(n)]);
+            if (cand[c].second) __builtin_prefetch(&tree_leaf_[size_t(n)], 1);
+            else __builtin_prefetch(&tree_[size_t(n)], 1);
+        };
+        constexpr size_t PF = 16;
+        if (!nopf)
+            for (size_t c = 0; c < std::min(PF, cand.size()); c++) fetch(c);
+        for (size_t c = 0; c < cand.size(); c++) {
+            if (!nopf && c + PF < cand.size()) fetch(c + PF);
+            auto [num, off] = os.offsets[cand[c].first];
+            const XEntry &e = xref_[size_t(num)];
+            if (e.type != 2 || e.off != stm) continue;  // superseded by a newer revision
+            if (cand[c].second) {
+                tree_leaf_[size_t(num)] = 1;
+                continue;
+            }
+            record(w, num, src, size_t(os.first + off), ni);  // offset checked above
+        }
+        chain_flush(w);
     };
     {
         std::function<void(unsigned, u64, const ObjStm &)> visit = [&](unsigned w, u64 stm, const ObjStm &os) {
@@ -1382,6 +1623,7 @@ Result<bool> Document::build_tree_index() {
                         goto retry;
                     }
                 }
+                chain_flush(w);
             }
         }
     };
@@ -1390,11 +1632,13 @@ Result<bool> Document::build_tree_index() {
     for (unsigned i = 0; i < nt; i++) ts.emplace_back(work, i);
     for (auto &t : ts) t.join();
     if (getenv("PARROCHA_TRAZA")) {
+        fprintf(stderr, "tree index: %zu cached streams indexed in %.3fs\n", units.size(), now() - t_scan);
         size_t n1 = 0, recs = 0;
-        for (size_t i = 0; i < xref_.size(); i++) { if (xref_[i].type == 1) { n1++; if (tree_[i].flags) recs++; } }
+        for (size_t i = 0; i < xref_.size(); i++) { if (xref_[i].type == 1) { n1++; if (tree_rec(i64(i))) recs++; } }
         fprintf(stderr, "tree index: in-file scan %.3fs over %zu in-file objects, %zu of them tree records\n", now() - t_scan, n1, recs);
     }
-    tree_kid_pools_ = std::move(kid_pools);
+    tree_kid_pools_.resize(nt);
+    for (unsigned i = 0; i < nt; i++) tree_kid_pools_[i] = std::move(kid_pools[i].v);
     tree_workers_ = nt;
     rss_note("end of index build");
     file_.release(0, file().n);
@@ -1403,35 +1647,58 @@ Result<bool> Document::build_tree_index() {
     return true;
 }
 
+bool Document::chain_slot_for(i64 num, const NodeInfo &ni, size_t *depth, ChainSlot *s) const {
+    if (!chain_n_ || !ni.has_kids || ni.typed_page || ni.count < 1 || ni.count > chain_n_ || u64(num) >= UINT32_MAX) return false;
+    auto kid = [&](size_t i) -> u32 {
+        if (i >= ni.kids.size()) return 0;
+        const Obj &k = ni.kids[i];
+        return k.is(Kind::Ref) && k.a == 0 && k.i >= 0 && u64(k.i) < tree_.size() && u64(k.i) < UINT32_MAX ? u32(k.i + 1) : 0;
+    };
+    *depth = size_t(chain_n_ - ni.count);
+    s->node = u32(num + 1);
+    s->page = kid(0);
+    s->next = kid(1);
+    s->nkids = u8(std::min<size_t>(ni.kids.size(), 255));
+    s->attrs = ni.has_attr;
+    return true;
+}
+
+void Document::chain_claim(size_t depth, const ChainSlot &v) {
+    ChainSlot &s = chain_[depth];
+    u32 z = 0;
+    if (!std::atomic_ref<u32>(s.node).compare_exchange_strong(z, v.node, std::memory_order_relaxed)) {
+        std::atomic_ref<u8>(s.bad).store(1, std::memory_order_relaxed);  // two nodes, one depth: no link
+        return;
+    }
+    s.page = v.page;
+    s.next = v.next;
+    s.nkids = v.nkids;
+    s.attrs = v.attrs;
+}
+
+void Document::chain_place(i64 num, const NodeInfo &ni) {
+    size_t d;
+    ChainSlot v;
+    if (chain_slot_for(num, ni, &d, &v)) chain_claim(d, v);
+}
+
 bool Document::chain_validate() {
     if (chain_state_) return chain_state_ > 0;
     chain_state_ = -1;
-    if (!chain_slot_ || !tree_index_ready_) return false;
+    if (!chain_n_ || !tree_index_ready_) return false;
     const double t0 = now();
     const i64 N = chain_n_;
-    auto slot = [&](i64 d) -> i64 { return i64(chain_slot_[size_t(d)].load(std::memory_order_relaxed)) - 1; };
-    auto rec = [&](const Obj &r) -> const TreeRec * {
-        if (!r.is(Kind::Ref) || r.i < 0 || u64(r.i) >= tree_.size()) return nullptr;
-        const TreeRec &t = tree_[size_t(r.i)];
-        return (t.flags & TreeRec::Known) ? &t : nullptr;
-    };
     auto is_leaf = [](const TreeRec *t) { return t && !((t->flags & TreeRec::HasKids) && !(t->flags & TreeRec::TypedPage)); };
-    if (!pages_root_.is(Kind::Ref) || slot(0) != pages_root_.i) return false;
-    chain_attrs_.assign(size_t(N), 0);
+    if (!pages_root_.is(Kind::Ref) || i64(chain_[0].node) - 1 != pages_root_.i || chain_[0].bad) return false;
     // Level d is a link when its node has exactly two kids: a page, then the node of level d + 1.
     // Each worker reports the first level of its range that is not a link.
     unsigned nt = std::max(1u, std::min(32u, cpu_count()));
     std::vector<i64> first_bad(nt, N);
     auto work = [&](unsigned w) {
         for (i64 d = N * w / nt, e = N * (w + 1) / nt; d < e; d++) {
-            i64 num = slot(d);
-            const TreeRec *R = num < 0 ? nullptr : &tree_[size_t(num)];
-            bool link = false;
-            if (R && (R->flags & TreeRec::Known) && (R->flags & TreeRec::HasKids) && !(R->flags & TreeRec::TypedPage)) {
-                chain_attrs_[size_t(d)] = R->attrs;
-                const Obj *k = tree_kid_pools_[R->pool].data() + R->kids_off;
-                link = R->nkids == 2 && d + 1 < N && is_leaf(rec(k[0])) && k[1].is(Kind::Ref) && k[1].i == slot(d + 1) && slot(d + 1) >= 0;
-            }
+            const ChainSlot &S = chain_[size_t(d)];
+            const bool link = S.node && !S.bad && S.nkids == 2 && d + 1 < N && S.page && tree_leaf_[S.page - 1] && S.next &&
+                              S.next == chain_[size_t(d + 1)].node;
             if (!link) { first_bad[w] = d; break; }
         }
     };
@@ -1441,14 +1708,13 @@ bool Document::chain_validate() {
     i64 D = *std::min_element(first_bad.begin(), first_bad.end());
     if (D < 1 || D >= N) return false;
     // The last node: a page-tree node whose kids are all pages.
-    i64 num = slot(D);
-    if (num < 0) return false;
-    const TreeRec &R = tree_[size_t(num)];
-    if (!(R.flags & TreeRec::Known) || !(R.flags & TreeRec::HasKids) || (R.flags & TreeRec::TypedPage)) return false;
-    const Obj *k = tree_kid_pools_[R.pool].data() + R.kids_off;
-    for (u32 i = 0; i < R.nkids; i++)
-        if (!is_leaf(rec(k[i]))) return false;
-    chain_attrs_[size_t(D)] = R.attrs;
+    const ChainSlot &S = chain_[size_t(D)];
+    if (!S.node || S.bad) return false;
+    const TreeRec *R = tree_rec(i64(S.node) - 1);
+    if (!R || !(R->flags & TreeRec::HasKids) || (R->flags & TreeRec::TypedPage)) return false;
+    const Obj *k = tree_kid_pools_[R->pool].data() + R->kids_off;
+    for (u32 i = 0; i < R->nkids; i++)
+        if (!k[i].is(Kind::Ref) || !is_leaf(tree_rec(k[i].i))) return false;
     chain_end_ = D;
     chain_state_ = 1;
     if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "chain index: %lld levels validated in %.3fs\n", (long long)D, now() - t0);
@@ -1490,6 +1756,7 @@ void Document::scan_infile_tree() {
                         t.nkids = u32(ni.kids.size());
                         pool.insert(pool.end(), ni.kids.begin(), ni.kids.end());
                         tree_[num] = t;
+                        if (!ni.has_kids || ni.typed_page) tree_leaf_[num] = 1;
                         chain_place(i64(num), ni);
                     }
                     break;
@@ -1564,23 +1831,23 @@ Result<PageInfo> Document::page(i64 index) {
     std::vector<Obj> kv;
     bool index_tried = false;
     int slim_levels = 0;  // consecutive descents that kept >= 15/16 of the parent's /Count
+    int peel_levels = 0;  // consecutive descents that left at most 16 of the parent's pages behind (but some)
     for (;;) {
         // Chain-shaped tree: jump from the current level to the target's (see chain_validate). Same result as
         // descending level by level: each skipped level holds one page and the next node.
-        if (tree_index_ready_ && chain_slot_ && cur.obj.is(Kind::Ref) && left > 0 && chain_validate()) {
-            const TreeRec &C = tree_[size_t(cur.obj.i)];
-            i64 d = (C.flags & TreeRec::Known) && C.count >= 1 ? chain_n_ - C.count : -1;
-            if (d >= 0 && d < chain_end_ && i64(chain_slot_[size_t(d)].load(std::memory_order_relaxed)) - 1 == cur.obj.i) {
+        if (tree_index_ready_ && chain_n_ && cur.obj.is(Kind::Ref) && left > 0 && chain_validate()) {
+            const TreeRec *C = tree_rec(cur.obj.i);
+            i64 d = C && C->count >= 1 ? chain_n_ - C->count : -1;
+            if (d >= 0 && d < chain_end_ && i64(chain_[size_t(d)].node) - 1 == cur.obj.i) {
                 i64 to = std::min(chain_end_, d + left);
                 if (visited + u64(2 * (to - d)) <= budget_.max_tree_nodes) {
                     // Deepest definition of each inheritable attribute on the skipped levels (d, to].
                     auto ref_at = [&](i64 e) -> Obj {  // the reference to level e's node, from its parent's /Kids
-                        const TreeRec &P = tree_[size_t(chain_slot_[size_t(e - 1)].load(std::memory_order_relaxed) - 1)];
-                        return tree_kid_pools_[P.pool][P.kids_off + 1];
+                        return Obj::ref(i64(chain_[size_t(e - 1)].next) - 1, 0);
                     };
                     unsigned need = 15;
                     for (i64 e = to; e > d && need; e--) {
-                        u8 a = chain_attrs_[size_t(e)] & u8(need);
+                        u8 a = chain_[size_t(e)].attrs & u8(need);
                         if (!a) continue;
                         Obj node = ref_at(e);
                         for (int i = 0; i < 4; i++)
@@ -1600,11 +1867,7 @@ Result<PageInfo> Document::page(i64 index) {
         // without a record (unusual dict, not indexed) sends this node back to the general loop below, with
         // `left` as it was at the node's start.
         if (tree_index_ready_ && cur.obj.is(Kind::Ref) && !getenv_noslowwalk_) {
-            auto rec_of = [&](const Obj &r) -> const TreeRec * {
-                if (!r.is(Kind::Ref) || r.i < 0 || u64(r.i) >= tree_.size()) return nullptr;
-                const TreeRec &t = tree_[size_t(r.i)];
-                return (t.flags & TreeRec::Known) ? &t : nullptr;
-            };
+            auto rec_of = [&](const Obj &r) -> const TreeRec * { return r.is(Kind::Ref) ? tree_rec(r.i) : nullptr; };
             const TreeRec *R = rec_of(cur.obj);
             Obj node = cur.obj;
             bool bail = false;
@@ -1662,9 +1925,11 @@ Result<PageInfo> Document::page(i64 index) {
             // looks like a long chain: several levels in a row that each keep almost all of their parent's pages
             // while the target is still thousands of pages away (balanced trees divide the count instead).
             if (!tree_index_ready_ && !index_tried &&
-                (visited == 4096 || (visited > 64 && objstms_.size() >= 16) || (slim_levels >= 4 && left >= 4096))) {
+                (visited == 4096 || (visited > 64 && objstms_.size() >= 16) || (slim_levels >= 4 && left >= 4096) ||
+                 (peel_levels >= 2 && left >= 4096))) {
                 index_tried = true;
                 double t0 = now();
+                if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "index triggered %.3fs after page() start (visited %llu)\n", t0 - t_start, (unsigned long long)visited);
                 (void)build_tree_index();
                 if (getenv("PARROCHA_TRAZA"))
                     fprintf(stderr, "build_tree_index %.3fs (%zu streams)\n", now() - t0, objstms_.size());
@@ -1684,6 +1949,9 @@ Result<PageInfo> Document::page(i64 index) {
             i64 cnt = kid.count >= 0 ? kid.count : 0;
             if (left < cnt) {
                 slim_levels = cur.count > 0 && cnt * 16 >= cur.count * 15 ? slim_levels + 1 : 0;
+                // A chain that peels off a few pages per level needs thousands of levels to reach `left`: index
+                // now rather than decode an object stream or two per level until the slim test fires.
+                peel_levels = cnt < cur.count && cur.count - cnt <= 16 ? peel_levels + 1 : 0;
                 if (!mark(kref)) return fail(Err::Syntax, "cycle in page tree");
                 absorb(kid);
                 std::swap(cur, kid);

@@ -70,7 +70,10 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
 - **Document**: the file is memory-mapped. Cross-reference tables and streams are read lazily into page-backed
   tables (untouched entries cost no memory); big xref streams are inflated and parsed in parallel; object
   streams are found with a byte map over the xref and decoded on demand; the page tree is walked through a
-  compact index, so page 1,000,000 of a 2-million-page file opens in a fraction of a second.
+  compact index, so page 1,000,000 of a 2-million-page file opens in a fraction of a second. Deep trees build
+  that index over every object stream in parallel (headers, inflate and scan on the workers; most page dicts
+  are recognised from their bytes without a parse), and chain-shaped trees place each node at its depth, so
+  a page is reached by a jump after a sequential check of the links.
 - **Filters**: an own inflate (table-driven, two interleaved decode chains, parallel decoding of large streams
   split at block boundaries, release of consumed pages), CCITT G3/G4, baseline and progressive JPEG, LZW,
   ASCII85/hex, run-length, PNG/TIFF predictors. Not yet: JBIG2, JPEG 2000. Standard security handler with the
