@@ -1395,6 +1395,19 @@ bool inflate_parallel(Bytes in, unsigned nthreads, const std::function<void(u64,
     if (tr) fprintf(stderr, "pinflate threads %u: thread-seconds decode %.2f wait %.2f deliver %.2f\n", nthreads, us_dec / 1e6, us_wait / 1e6, us_del / 1e6);
     if (tr) fprintf(stderr, "pinflate: last zone taken %.3fs before the end\n", clk() - t_last);
     if (tr) fprintf(stderr, "pinflate: %zu zones, probe %.3fs, decode+deliver %.3fs, %.0f%% decoded as bytes%s\n", N, t1 - t0, clk() - t1, 100.0 * double(n8.load()) / double(std::max<u64>(1, off[N])), fail ? " FAILED" : "");
+    // Freeing the zone buffers (tens of MB of pages, from every worker's heap) took ~2 ms on this thread at every
+    // return (malla: twice per page): a detached thread frees them (PARROCHA_NOASYNCFREE=1: here, as before).
+    static const bool no_async_free = getenv("PARROCHA_NOASYNCFREE") != nullptr;
+    if (!no_async_free) {
+        struct Trash {
+            std::vector<Slot> slots;
+            std::vector<std::vector<u8>> win;
+            std::vector<V16> f16;
+            std::vector<V8> f8;
+        };
+        auto *t = new Trash{std::move(slots), std::move(win), std::move(free16), std::move(free8)};
+        std::thread([t] { delete t; }).detach();
+    }
     return !fail;
 }
 
