@@ -126,19 +126,37 @@ private:
     u64 slow_since_index_ = 0;
     unsigned tree_workers_ = 1;
     // Chain-shaped page trees (each node: one page, then the next node). A node's depth there is
-    // page_count − /Count, so index records place themselves (depth → object number + 1) without a traversal;
-    // chain_validate() then checks every link in parallel, and page() jumps straight to the target depth.
-    std::unique_ptr<std::atomic<u32>[]> chain_slot_;
-    i64 chain_n_ = 0;        // slots allocated (page_count_ when the index was built)
+    // page_count − /Count, so index records place themselves at their depth without a traversal, with what the
+    // check and the jump need (kids, attributes): chain_validate() then checks every link in parallel reading
+    // only these slots, and page() jumps straight to the target depth.
+    struct ChainSlot {  // 16 bytes
+        u32 node = 0;   // object number + 1, claimed with a compare-exchange
+        u32 page = 0;   // first kid: object number + 1 when a generation-0 reference, else 0
+        u32 next = 0;   // second kid, likewise
+        u8 nkids = 0;   // saturated at 255
+        u8 attrs = 0;   // inheritable attributes the node defines
+        u8 bad = 0;     // a second node claimed this depth
+        u8 pad = 0;
+    };
+    LazyTable<ChainSlot> chain_;
+    i64 chain_n_ = 0;        // slots allocated (page_count_ when the index was built); 0: none
     int chain_state_ = 0;    // 0 not validated, 1 valid, -1 not a chain
     i64 chain_end_ = 0;      // depth of the last node (all its kids are pages)
-    std::vector<u8> chain_attrs_;  // inheritable attributes defined at each depth
-    void chain_place(i64 num, const NodeInfo &ni) {
-        if (chain_slot_ && ni.has_kids && !ni.typed_page && ni.count >= 1 && ni.count <= chain_n_ && u64(num) < UINT32_MAX)
-            chain_slot_[size_t(chain_n_ - ni.count)].store(u32(num + 1), std::memory_order_relaxed);
-    }
+    bool chain_slot_for(i64 num, const NodeInfo &ni, size_t *depth, ChainSlot *s) const;  // false: not placed
+    void chain_claim(size_t depth, const ChainSlot &s);
+    void chain_place(i64 num, const NodeInfo &ni);
     bool chain_validate();
     LazyTable<TreeRec> tree_;
+    // 1 for objects indexed as leaves of the walk (pages). Leaves that define no inherited attribute have no
+    // record in tree_ (the index finds most pages without parsing them): tree_rec() answers for both.
+    LazyTable<u8> tree_leaf_;
+    const TreeRec *tree_rec(i64 num) const {
+        static constexpr TreeRec kLeaf{TreeRec::Known};
+        if (num < 0 || u64(num) >= tree_.size()) return nullptr;
+        const TreeRec &t = tree_[size_t(num)];
+        if (t.flags & TreeRec::Known) return &t;
+        return tree_leaf_[size_t(num)] ? &kLeaf : nullptr;
+    }
     const bool getenv_noslowwalk_ = getenv("PARROCHA_NOFASTWALK") != nullptr;
     std::vector<std::vector<Obj>> tree_kid_pools_;
     bool tree_index_ready_ = false;
