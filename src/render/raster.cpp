@@ -469,6 +469,80 @@ inline float apply_rule(double sum, Rule rule) {
     return float(c);
 }
 
+// Whether subpath `sp` stays more than a pixel away from the box [X0, X1] × [Y0, Y1]: its own box misses it, or
+// one of its edges' lines has all its points on one side and the box's corners well on the other (then so is
+// its convex hull, which holds the polygon). Such a subpath adds no winding inside the box. The tolerances
+// cover rounding at the coordinates' scale (shapes 1e20 px wide in deep pattern zooms).
+static bool sub_off_box(std::span<const Pt> sp, double X0, double Y0, double X1, double Y1) {
+    Rect b = Rect::none();
+    for (const Pt &q : sp) {
+        if (!std::isfinite(q.x) || !std::isfinite(q.y)) return false;
+        b.add(q);
+    }
+    if (b.x1 < X0 - 2 || b.x0 > X1 + 2 || b.y1 < Y0 - 2 || b.y0 > Y1 + 2) return true;
+    if (sp.size() < 3 || sp.size() > 16) return false;
+    double M = std::max({std::fabs(X0), std::fabs(X1), std::fabs(Y0), std::fabs(Y1)});
+    for (const Pt &q : sp) M = std::max({M, std::fabs(q.x), std::fabs(q.y)});
+    const Pt box[4] = {{X0, Y0}, {X1, Y0}, {X0, Y1}, {X1, Y1}};
+    for (size_t i = 0; i < sp.size(); i++) {
+        const Pt A = sp[i], B = sp[i + 1 < sp.size() ? i + 1 : 0];
+        const double dx = B.x - A.x, dy = B.y - A.y, L = std::fabs(dx) + std::fabs(dy);
+        if (!(L > 0)) continue;
+        const double tol = 1e-9 * M * L, far = 2 * L + tol;  // |side| > 2L: over 2 px from the line
+        auto side = [&](const Pt &P) { return dx * (P.y - A.y) - dy * (P.x - A.x); };
+        double lo = 0, hi = 0;
+        for (const Pt &q : sp) { const double v = side(q); lo = std::min(lo, v); hi = std::max(hi, v); }
+        double blo = 1e308, bhi = -1e308;
+        for (const Pt &q : box) { const double v = side(q); blo = std::min(blo, v); bhi = std::max(bhi, v); }
+        if ((lo >= -tol && bhi < -far) || (hi <= tol && blo > far)) return true;
+    }
+    return false;
+}
+
+// Whether subpath `sp` is a convex polygon holding the box [X0, X1] × [Y0, Y1] more than a pixel inside each of
+// its edges (every edge's line has all the points on one side, the box's corners well on the same side, the same
+// side for all edges). Its winding number inside the box goes to `*wn` (a convex outline can be run round twice).
+static bool sub_holds_box(std::span<const Pt> sp, double X0, double Y0, double X1, double Y1, int *wn) {
+    if (sp.size() < 3 || sp.size() > 16) return false;
+    double M = std::max({std::fabs(X0), std::fabs(X1), std::fabs(Y0), std::fabs(Y1)});
+    for (const Pt &q : sp) {
+        if (!std::isfinite(q.x) || !std::isfinite(q.y)) return false;
+        M = std::max({M, std::fabs(q.x), std::fabs(q.y)});
+    }
+    const Pt box[4] = {{X0, Y0}, {X1, Y0}, {X0, Y1}, {X1, Y1}};
+    int sign = 0, edges = 0;
+    for (size_t i = 0; i < sp.size(); i++) {
+        const Pt A = sp[i], B = sp[i + 1 < sp.size() ? i + 1 : 0];
+        const double dx = B.x - A.x, dy = B.y - A.y, L = std::fabs(dx) + std::fabs(dy);
+        if (!(L > 0)) continue;
+        const double tol = 1e-9 * M * L, far = 2 * L + tol;
+        auto side = [&](const Pt &P) { return dx * (P.y - A.y) - dy * (P.x - A.x); };
+        double lo = 0, hi = 0;
+        for (const Pt &q : sp) { const double v = side(q); lo = std::min(lo, v); hi = std::max(hi, v); }
+        double blo = 1e308, bhi = -1e308;
+        for (const Pt &q : box) { const double v = side(q); blo = std::min(blo, v); bhi = std::max(bhi, v); }
+        int s = 0;
+        if (lo >= -tol && blo > far) s = 1;
+        else if (hi <= tol && bhi < -far) s = -1;
+        if (s == 0 || (sign != 0 && s != sign)) return false;
+        sign = s;
+        edges++;
+    }
+    if (edges < 3) return false;
+    // Winding round the box's centre (far from every edge): signed crossings of the ray towards +x.
+    const double cx = (X0 + X1) / 2, cy = (Y0 + Y1) / 2;
+    int w = 0;
+    for (size_t i = 0; i < sp.size(); i++) {
+        const Pt A = sp[i], B = sp[i + 1 < sp.size() ? i + 1 : 0];
+        if ((A.y <= cy) == (B.y <= cy)) continue;
+        const double x = A.x + (cy - A.y) * ((B.x - A.x) / (B.y - A.y));
+        if (x > cx) w += B.y > A.y ? 1 : -1;
+    }
+    if (w == 0) return false;
+    *wn = w;
+    return true;
+}
+
 }  // namespace
 
 SpanMask rasterize(const Polys &p, Rule rule, int W, int H) {
@@ -478,6 +552,29 @@ SpanMask rasterize(const Polys &p, Rule rule, int W, int H) {
     int y0 = std::max(0, int(std::floor(std::fmax(p.bbox.y0, -1.0))));
     int y1 = std::min(H, int(std::ceil(std::fmin(p.bbox.y1, double(H) + 1))));
     if (y1 <= y0) return m;
+    // Every subpath clear of the window: nothing to walk (a huge shape off the page still costs its rows; deep
+    // pattern zooms draw cells 1e20 px wide).
+    // Or all clear of it but one convex subpath that holds it: every pixel is covered (winding ±1, or any
+    // non-zero winding under the non-zero rule), one full span a row.
+    static const bool no_offbox = getenv("PARROCHA_NOOFFBOX") != nullptr;
+    if (!no_offbox && p.subpaths() <= 64 && W > 0 && (rule == Rule::NonZero || rule == Rule::EvenOdd)) {
+        int holds = 0, wn = 0;
+        bool ok = true;
+        for (size_t s = 0; s < p.subpaths() && ok; s++) {
+            if (sub_off_box(p.sub(s), 0, double(y0), double(W), double(y1))) continue;
+            ok = holds == 0 && sub_holds_box(p.sub(s), 0, double(y0), double(W), double(y1), &wn);
+            holds++;
+        }
+        const bool full = holds == 1 && (rule == Rule::NonZero || wn == 1 || wn == -1);
+        if (ok && (holds == 0 || full)) {  // the same rows and spans as the walk would give
+            m.y0 = y0;
+            m.h = y1 - y0;
+            m.row.resize(size_t(m.h) + 1);
+            for (int r = 0; r <= m.h; r++) m.row[size_t(r)] = full ? u32(r) : 0;
+            if (full) m.spans.assign(size_t(m.h), Span{0, W, 1.f});
+            return m;
+        }
+    }
     Acc acc{y0, y1 - y0, double(W), {}, {}, {}, 0};
     // Per-thread scratch reused across calls (abismo makes ~1M small rasterisations): no allocation per call.
     thread_local std::vector<u32> tl_row_of;
@@ -1000,7 +1097,7 @@ void Canvas::shade_row(int y, std::span<const Span> spans, const Shader &sh, flo
     }
 }
 
-void Canvas::paint_shader(const SpanMask &m0, const Shader &sh, float ga, const SpanMask *clip) {
+void Canvas::paint_shader(const SpanMask &m0, const Shader &sh, float ga, const SpanMask *clip, unsigned px_per_thread) {
     if (!q_.empty()) drain();
     if (m0.empty() || !(ga > 0.f)) return;
     SpanMask xm;
@@ -1008,15 +1105,17 @@ void Canvas::paint_shader(const SpanMask &m0, const Shader &sh, float ga, const 
     // Rows are independent (each touches only its own canvas row): large areas shade in parallel.
     u64 px = 0;
     for (const Span &sp : m.spans) px += u64(sp.x1 - sp.x0);
-    unsigned nt = std::max(1u, std::min({cpu_count(), 32u, unsigned(px / 16384 + 1), unsigned(m.h)}));
+    unsigned nt = std::max(1u, std::min({cpu_count(), 32u, unsigned(px / std::max(1u, px_per_thread) + 1), unsigned(m.h)}));
     if (nt == 1) {
         for (int r = 0; r < m.h; r++) shade_row(m.y0 + r, m.at_row(m.y0 + r), sh, ga);
         return;
     }
     std::atomic<int> next{0};
+    // Costly shaders take a row at a time: a last batch of slow rows on a slow core would hold up the rest.
+    const int batch = px_per_thread < 16384 ? 1 : 4;
     auto work = [&]() {
-        for (int r; (r = next.fetch_add(4)) < m.h;)
-            for (int k = r; k < std::min(m.h, r + 4); k++) shade_row(m.y0 + k, m.at_row(m.y0 + k), sh, ga);
+        for (int r; (r = next.fetch_add(batch)) < m.h;)
+            for (int k = r; k < std::min(m.h, r + batch); k++) shade_row(m.y0 + k, m.at_row(m.y0 + k), sh, ga);
     };
     Pool::get().parallel_for(int(nt), [&](int) { work(); });
 }
