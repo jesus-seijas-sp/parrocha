@@ -5877,46 +5877,76 @@ private:
         }
         if (x1 <= x0 || y1 <= y0) return true;
         int w = x1 - x0, h = y1 - y0;
-        std::vector<float, Canvas::NoInit<float>> img(size_t(w) * size_t(h) * 3);  // read only where valid: no zero fill
-        std::vector<u8> valid(size_t(w) * size_t(h));
+        // Each worker paints the rows it computed as it finishes them (paint_image_rows, the same per-row
+        // compositing paint_image runs, rows being independent), from a buffer of those rows that is still in
+        // its cache, instead of one image of the whole window painted afterwards. PARROCHA_NOROWPAINT=1: the
+        // whole image, then paint_image.
+        static const bool whole = getenv("PARROCHA_NOROWPAINT") != nullptr;
+        std::vector<float, Canvas::NoInit<float>> img(whole ? size_t(w) * size_t(h) * 3 : 0);  // read only where valid
+        std::vector<u8> valid(whole ? size_t(w) * size_t(h) : 0);
         std::atomic<int> next_row{0};
         const int batch = fn->batch_hint();
         const int rows_per = std::max(1, batch / std::max(1, w));  // a batch spans several rows
+        if (!whole) {
+            cv_.drain();
+            cv_.blend = g().bm;
+            cv_.img_alpha = g().fa;
+        }
         auto work = [&]() {
             constexpr int L = Type4::LANES;
             auto scratch = fn->make_scratch();
             std::vector<double> in(2 * L), out(size_t(ncomp) * L);
             std::vector<size_t> idx(L);
+            std::vector<float, Canvas::NoInit<float>> cimg(whole ? 0 : size_t(rows_per) * size_t(w) * 3);
+            std::vector<u8> cvalid(whole ? 0 : size_t(rows_per) * size_t(w));
+            float *im = whole ? img.data() : cimg.data();
+            u8 *va = whole ? valid.data() : cvalid.data();
             int n = 0;
             auto flush = [&]() {
                 if (!n) return;
                 fn->eval(in.data(), out.data(), n, *scratch);
+                if (ncomp == 3) {  // to_rgb's clamp inline: no round trip of each pixel through memory
+                    auto cl = [](double x) { return float(std::clamp(std::isfinite(x) ? x : 0.0, 0.0, 1.0)); };
+                    const double *o0 = out.data(), *o1 = o0 + L, *o2 = o1 + L;
+                    for (int i = 0; i < n; i++) {
+                        const size_t p = idx[size_t(i)];
+                        im[p * 3] = cl(o0[i]);
+                        im[p * 3 + 1] = cl(o1[i]);
+                        im[p * 3 + 2] = cl(o2[i]);
+                        va[p] = 1;
+                    }
+                    n = 0;
+                    return;
+                }
                 for (int i = 0; i < n; i++) {
                     double v[4];
                     for (int k = 0; k < ncomp; k++) v[k] = out[size_t(k) * L + i];
                     float rgb[3];
                     to_rgb(v, ncomp, rgb);
                     size_t p = idx[size_t(i)];
-                    img[p * 3] = rgb[0];
-                    img[p * 3 + 1] = rgb[1];
-                    img[p * 3 + 2] = rgb[2];
-                    valid[p] = 1;
+                    im[p * 3] = rgb[0];
+                    im[p * 3 + 1] = rgb[1];
+                    im[p * 3 + 2] = rgb[2];
+                    va[p] = 1;
                 }
                 n = 0;
             };
             for (int r0; (r0 = next_row.fetch_add(rows_per)) < h;) {
-                for (int r = r0; r < std::min(h, r0 + rows_per); r++) {
+                const int r1 = std::min(h, r0 + rows_per), rb = whole ? 0 : r0;  // rb: the buffer's first row
+                if (!whole) std::memset(va, 0, size_t(r1 - r0) * size_t(w));
+                for (int r = r0; r < r1; r++) {
                     int y = y0 + r;
                     for (int x = x0; x < x1; x++) {
                         Pt q = inv.apply({x + 0.5, y + 0.5});
                         if (!(q.x >= dom[0] && q.x <= dom[1] && q.y >= dom[2] && q.y <= dom[3])) continue;
                         in[size_t(n)] = q.x;
                         in[size_t(L) + size_t(n)] = q.y;
-                        idx[size_t(n)] = size_t(r) * size_t(w) + size_t(x - x0);
+                        idx[size_t(n)] = size_t(r - rb) * size_t(w) + size_t(x - x0);
                         if (++n == batch) flush();
                     }
                 }
                 flush();
+                if (!whole) cv_.paint_image_rows(x0, y0 + r0, w, r1 - r0, im, va, clip, 0, r1 - r0);
             }
         };
         // Threads only pay off for large areas: small shadings (often thousands per page) run inline.
@@ -5927,9 +5957,11 @@ private:
         const unsigned by_px = unsigned(px / 32768 + 1), by_work = unsigned(std::min(fwork / (32768.0 * 64.0), 1e6)) + 1;
         unsigned nt = std::max(1u, std::min({32u, cpu_count(), std::max(by_px, by_work), unsigned(h)}));
         Pool::get().parallel_for(int(nt), [&](int) { work(); });
-        cv_.blend = g().bm;
-        cv_.img_alpha = g().fa;
-        cv_.paint_image(x0, y0, w, h, img.data(), valid.data(), clip);
+        if (whole) {
+            cv_.blend = g().bm;
+            cv_.img_alpha = g().fa;
+            cv_.paint_image(x0, y0, w, h, img.data(), valid.data(), clip);
+        }
         cv_.blend = 0;
         cv_.img_alpha = 1;
         return true;
