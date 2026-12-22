@@ -50,6 +50,7 @@ public:
     ~Type4();
     size_t units() const;
     size_t programs() const;
+    size_t programs_used() const;  // distinct programs in the unit sequence (after the NaN-blind merge)
     // Lanes per eval() worth filling: branchy programs gain from wide batches (lanes freeze and compact);
     // straight-line code is cache-bound and prefers batches that stay in L1/L2.
     int batch_hint() const;

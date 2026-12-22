@@ -11,6 +11,8 @@
 #include <arm_neon.h>
 #define PARROCHA_NEON 1
 #endif
+#include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <memory>
@@ -19,6 +21,7 @@
 #include <cstring>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 
 namespace parrocha {
 namespace {
@@ -583,6 +586,9 @@ struct Type4::Impl {
 #if PARROCHA_X64_JIT
     std::vector<std::unique_ptr<X64Mem>> jit64;      // the same, on x86-64
 #endif
+    // The sequence before the NaN-blind merge (same programs, kernels owned above), or null: for batches with a
+    // NaN input, where the merge's proof (which starts from the Domain) does not hold.
+    std::unique_ptr<Impl> unmerged;
 };
 
 void plan_skip(Type4::Impl &I);     // fills Program::skip where `pre` qualifies
@@ -592,6 +598,12 @@ Type4::Type4() = default;
 Type4::~Type4() = default;
 size_t Type4::units() const { return impl->seq.size(); }
 size_t Type4::programs() const { return impl->programs.size(); }
+size_t Type4::programs_used() const {
+    std::vector<u8> used(impl->programs.size(), 0);
+    size_t n = 0;
+    for (u32 p : impl->seq) n += used[p] ? 0 : (used[p] = 1);
+    return n;
+}
 
 size_t Type4::cost_hint() const {
     size_t c = 1;
@@ -749,6 +761,472 @@ struct Gen {
     }
 };
 
+// ------------------------------------------------------------------------------------------ NaN-blind merge
+//
+// `a b gt` and `a b le not` (likewise lt / ge not, ge / lt not, le / gt not) differ only when a or b is NaN, so they
+// compile to different programs: Lt(b, a) against NotBool(Le(a, b)). When the spelling varies per iteration the
+// program sequence loses its period and Brent never runs. A forward abstract interpretation of the straight-line
+// unit sequence (an interval and a may-be-NaN flag per stack slot, from the Domain) proves which units never see a
+// NaN operand in any comparison; programs equal up to that rewrite then share one program in those units. Exact:
+// when no comparison operand is NaN every node of either program has the value of its rewritten image.
+
+struct UnitRoots {  // a program's graph roots: cond (has_if) and the outputs on true / false (straight: t only)
+    bool has_if = false;
+    u32 din = 0;
+    u32 cond = 0;
+    std::vector<u32> t, e;
+};
+
+struct AV {  // abstract value: a superset of the numbers in [lo, hi] (empty when lo > hi), and NaN if `nan`
+    double lo = -INFINITY, hi = INFINITY;
+    bool nan = true;
+};
+
+// Outward margins: wider than any rounding of one operation (relative 2^-52, absolute subnormal ulp), so bounds
+// computed in round-to-nearest stay bounds of the exact value. ±inf stay.
+inline double dn_(double x) { return std::isfinite(x) ? x - (std::fabs(x) * 0x1p-40 + 0x1p-1000) : x; }
+inline double up_(double x) { return std::isfinite(x) ? x + (std::fabs(x) * 0x1p-40 + 0x1p-1000) : x; }
+inline AV av_mk(double lo, double hi, bool nan) {
+    if (std::isnan(lo)) lo = -INFINITY;
+    if (std::isnan(hi)) hi = INFINITY;
+    return {dn_(lo), up_(hi), nan};
+}
+inline bool av_empty(const AV &v) { return !(v.lo <= v.hi); }
+inline AV av_join(const AV &a, const AV &b) {
+    if (av_empty(a)) return {b.lo, b.hi, a.nan || b.nan};
+    if (av_empty(b)) return {a.lo, a.hi, a.nan || b.nan};
+    return {std::min(a.lo, b.lo), std::max(a.hi, b.hi), a.nan || b.nan};
+}
+inline AV av_meet(const AV &a, const AV &b) { return {std::max(a.lo, b.lo), std::min(a.hi, b.hi), a.nan && b.nan}; }
+inline bool av_same(const AV &a, const AV &b) { return a.lo == b.lo && a.hi == b.hi && a.nan == b.nan; }
+inline bool av_const(const AV &v) { return !v.nan && v.lo == v.hi && std::isfinite(v.lo); }
+
+// One program as a local DAG (operands are indices of earlier nodes) for the abstract interpretation.
+struct AProg {
+    struct N { Op op; i32 a = 0, b = 0, c = 0; double k = 0; };
+    std::vector<N> n;
+    bool has_if = false;
+    i32 cond = -1;
+    std::vector<i32> t, e;
+    std::vector<i32> sites_pre, sites_then, sites_else;  // comparisons reachable from cond / t / e
+    bool unknown = false;                                 // an operator the analysis does not model
+};
+
+inline bool is_cmp(Op o) { return o == Op::Lt || o == Op::Le || o == Op::Gt || o == Op::Ge; }
+
+AProg build_aprog(const Graph &g, const UnitRoots &r) {
+    AProg A;
+    A.has_if = r.has_if;
+    std::vector<u32> all;
+    std::unordered_map<u32, i32> loc;
+    {
+        std::vector<u32> st;
+        std::unordered_map<u32, bool> seen;
+        auto push_roots = [&](u32 x) { st.push_back(x); };
+        if (r.has_if) push_roots(r.cond);
+        for (u32 x : r.t) push_roots(x);
+        for (u32 x : r.e) push_roots(x);
+        while (!st.empty()) {
+            u32 x = st.back();
+            st.pop_back();
+            if (!seen.emplace(x, true).second) continue;
+            all.push_back(x);
+            const Node &nd = g.nodes[x];
+            if (nd.op == Op::Const || nd.op == Op::Slot) continue;
+            int ar = nd.op == Op::Select ? 3 : (nd.op >= Op::Add ? 2 : 1);
+            st.push_back(nd.a);
+            if (ar >= 2) st.push_back(nd.b);
+            if (ar >= 3) st.push_back(nd.c);
+        }
+    }
+    std::sort(all.begin(), all.end());  // children have smaller ids than parents
+    for (u32 x : all) loc.emplace(x, i32(loc.size()));
+    for (u32 x : all) {
+        const Node &nd = g.nodes[x];
+        AProg::N m{nd.op};
+        m.k = nd.k;
+        if (nd.op != Op::Const && nd.op != Op::Slot) {
+            int ar = nd.op == Op::Select ? 3 : (nd.op >= Op::Add ? 2 : 1);
+            m.a = loc.at(nd.a);
+            if (ar >= 2) m.b = loc.at(nd.b);
+            if (ar >= 3) m.c = loc.at(nd.c);
+        }
+        if (nd.op > Op::Select) A.unknown = true;
+        A.n.push_back(m);
+    }
+    if (r.has_if) A.cond = loc.at(r.cond);
+    for (u32 x : r.t) A.t.push_back(loc.at(x));
+    for (u32 x : r.e) A.e.push_back(loc.at(x));
+    // reachability per root set, in reverse topological order
+    auto reach = [&](const std::vector<i32> &roots, std::vector<i32> &sites) {
+        std::vector<u8> m(A.n.size(), 0);
+        for (i32 x : roots) m[size_t(x)] = 1;
+        for (size_t i = A.n.size(); i-- > 0;) {
+            if (!m[i]) continue;
+            const AProg::N &q = A.n[i];
+            if (q.op == Op::Const || q.op == Op::Slot) continue;
+            int ar = q.op == Op::Select ? 3 : (q.op >= Op::Add ? 2 : 1);
+            m[size_t(q.a)] = 1;
+            if (ar >= 2) m[size_t(q.b)] = 1;
+            if (ar >= 3) m[size_t(q.c)] = 1;
+            if (is_cmp(q.op)) sites.push_back(i32(i));
+        }
+    };
+    if (r.has_if) reach({A.cond}, A.sites_pre);
+    reach(A.t, A.sites_then);
+    reach(A.e, A.sites_else);
+    return A;
+}
+
+// Forward transfer of node i of A over the values v of its operands.
+AV av_fwd(const AProg &A, size_t i, const std::vector<AV> &v) {
+    const AProg::N &q = A.n[i];
+    const AV top{};
+    const AV boolv{0, 1, false};
+    switch (q.op) {
+    case Op::Const:
+        if (std::isnan(q.k)) return {0, 0, true};
+        return {q.k, q.k, false};
+    case Op::Slot: return top;  // set by the caller
+    default: break;
+    }
+    const AV &a = v[size_t(q.a)];
+    const AV &b = q.op >= Op::Add ? v[size_t(q.b)] : a;
+    const bool numeric_empty = av_empty(a) || (q.op >= Op::Add && q.op != Op::Select && av_empty(b));
+    switch (q.op) {
+    case Op::Eq: case Op::Ne: case Op::AndBool: case Op::OrBool: case Op::XorBool: return boolv;
+    case Op::NotBool:
+        if (!a.nan && a.lo >= 1) return {0, 0, false};
+        if (!a.nan && a.hi <= 0 && a.lo >= 0) return {1, 1, false};
+        return boolv;
+    case Op::Lt: case Op::Le: case Op::Gt: case Op::Ge: {
+        if (a.nan || b.nan || numeric_empty) return boolv;
+        const AV &x = q.op == Op::Gt || q.op == Op::Ge ? b : a, &y = q.op == Op::Gt || q.op == Op::Ge ? a : b;
+        const bool strict = q.op == Op::Lt || q.op == Op::Gt;  // x < y, else x <= y
+        if (strict ? x.hi < y.lo : x.hi <= y.lo) return {1, 1, false};
+        if (strict ? x.lo >= y.hi : x.lo > y.hi) return {0, 0, false};
+        return boolv;
+    }
+    // integer results of finite truncations (to_i maps NaN and ±inf to 0): never NaN
+    case Op::Not: case Op::Idiv: case Op::Mod: case Op::And: case Op::Or: case Op::Xor: case Op::Shift:
+        return {-INFINITY, INFINITY, false};
+    case Op::Cvi: {
+        if (numeric_empty) return {0, 0, false};
+        double lo = std::isfinite(a.lo) ? std::trunc(a.lo) : -INFINITY, hi = std::isfinite(a.hi) ? std::trunc(a.hi) : INFINITY;
+        if (a.nan || std::isinf(a.lo) || std::isinf(a.hi)) lo = std::min(lo, 0.0), hi = std::max(hi, 0.0);
+        return {lo, hi, false};
+    }
+    case Op::Select: {
+        const AV &c = a, &x = v[size_t(q.b)], &y = v[size_t(q.c)];
+        if (!c.nan && !av_empty(c) && (c.lo > 0 || c.hi < 0)) return x;  // c != 0
+        if (!c.nan && c.lo == 0 && c.hi == 0) return y;
+        return av_join(x, y);
+    }
+    default: break;
+    }
+    if (numeric_empty) return top;
+    switch (q.op) {
+    case Op::Neg: return {-a.hi, -a.lo, a.nan};
+    case Op::Abs:
+        if (a.lo >= 0) return a;
+        if (a.hi <= 0) return {-a.hi, -a.lo, a.nan};
+        return {0, std::max(-a.lo, a.hi), a.nan};
+    case Op::Floor: return av_mk(std::floor(a.lo), std::floor(a.hi), a.nan);
+    case Op::Ceil: return av_mk(std::ceil(a.lo), std::ceil(a.hi), a.nan);
+    case Op::Trunc: return av_mk(std::trunc(a.lo), std::trunc(a.hi), a.nan);
+    case Op::Round: return av_mk(std::floor(a.lo + 0.5), std::floor(a.hi + 0.5), a.nan);
+    case Op::Sqrt: return av_mk(std::sqrt(std::max(a.lo, 0.0)), std::sqrt(std::max(a.hi, 0.0)), a.nan || a.lo < 0);
+    case Op::Sin: case Op::Cos:
+        // the lane kernels reduce exactly for |x| < 2^52 (then |result| <= 1 + 1 ulp); beyond, no claim
+        if (a.nan || !(a.lo > -0x1p50 && a.hi < 0x1p50)) return top;
+        return {-1.0 - 0x1p-30, 1.0 + 0x1p-30, false};
+    case Op::Ln: case Op::Log: {
+        double lo = a.lo > 0 ? std::log(a.lo) : -INFINITY, hi = a.hi > 0 ? std::log(a.hi) : -INFINITY;
+        if (q.op == Op::Log) lo = lo / std::log(10.0), hi = hi / std::log(10.0);
+        return av_mk(lo - 1e-9 * std::fabs(lo), hi + 1e-9 * std::fabs(hi), a.nan || a.lo < 0);
+    }
+    case Op::Atan: return {0 - 1e-9, 360 + 1e-9, a.nan || b.nan};
+    case Op::Add: case Op::Sub: {
+        AV y = q.op == Op::Sub ? AV{-b.hi, -b.lo, b.nan} : b;
+        bool nan = a.nan || y.nan || (a.hi == INFINITY && y.lo == -INFINITY) || (a.lo == -INFINITY && y.hi == INFINITY);
+        return av_mk(a.lo + y.lo, a.hi + y.hi, nan);
+    }
+    case Op::Mul: {
+        if (q.a == q.b) {  // a square
+            double l2 = a.lo * a.lo, h2 = a.hi * a.hi;
+            return av_mk(a.lo <= 0 && a.hi >= 0 ? 0.0 : std::min(l2, h2), std::max(l2, h2), a.nan);
+        }
+        auto has0 = [](const AV &x) { return x.lo <= 0 && x.hi >= 0; };
+        auto inf = [](const AV &x) { return std::isinf(x.lo) || std::isinf(x.hi); };
+        bool nan = a.nan || b.nan || (inf(a) && has0(b)) || (inf(b) && has0(a));
+        double c[4] = {a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi};
+        for (double x : c)
+            if (std::isnan(x)) return {-INFINITY, INFINITY, true};
+        return av_mk(std::min(std::min(c[0], c[1]), std::min(c[2], c[3])), std::max(std::max(c[0], c[1]), std::max(c[2], c[3])), nan);
+    }
+    case Op::Div: {
+        if (b.nan || (b.lo <= 0 && b.hi >= 0) || std::isinf(b.lo) || std::isinf(b.hi)) return top;
+        double c[4] = {a.lo / b.lo, a.lo / b.hi, a.hi / b.lo, a.hi / b.hi};
+        for (double x : c)
+            if (std::isnan(x)) return top;
+        return av_mk(std::min(std::min(c[0], c[1]), std::min(c[2], c[3])), std::max(std::max(c[0], c[1]), std::max(c[2], c[3])), a.nan);
+    }
+    default: return top;  // exp and anything else: no claim
+    }
+}
+
+// Narrows v (values of A's nodes) to the executions in which node i has a value in r, by backward propagation to
+// its operands. Sound at every step (each narrowing is implied by the constraint), so it may stop anywhere: a
+// budget bounds the work on shared subgraphs.
+struct Refiner {
+    const AProg &A;
+    std::vector<AV> &v;
+    int budget;
+    void narrow(i32 i, AV r, int depth = 0) {
+        if (--budget < 0 || depth > 64) return;
+        const AV old = v[size_t(i)];
+        const AV m = av_meet(old, r);
+        if (av_same(m, old)) return;
+        v[size_t(i)] = m;
+        if (av_empty(m) && !m.nan) return;  // infeasible: the caller notices
+        const AProg::N &q = A.n[size_t(i)];
+        const AV nonnan{-INFINITY, INFINITY, false};
+        const bool is_true = !m.nan && m.lo > 0, is_false = !m.nan && m.lo == 0 && m.hi == 0;
+        switch (q.op) {
+        case Op::NotBool:
+            if (is_true) narrow(q.a, {0, 0, false}, depth + 1);
+            else if (is_false) narrow(q.a, {1, 1, false}, depth + 1);
+            return;
+        case Op::AndBool:
+            if (is_true) narrow(q.a, {1, 1, false}, depth + 1), narrow(q.b, {1, 1, false}, depth + 1);
+            return;
+        case Op::OrBool:
+            if (is_false) narrow(q.a, {0, 0, false}, depth + 1), narrow(q.b, {0, 0, false}, depth + 1);
+            return;
+        case Op::Lt: case Op::Le: case Op::Gt: case Op::Ge: {
+            // x < y (or <=): true implies neither is NaN; false implies x >= y only when neither is NaN
+            const bool sw = q.op == Op::Gt || q.op == Op::Ge;
+            const i32 xi = sw ? q.b : q.a, yi = sw ? q.a : q.b;
+            const AV x = v[size_t(xi)], y = v[size_t(yi)];
+            if (is_true) {
+                narrow(xi, {-INFINITY, y.hi, false}, depth + 1);
+                narrow(yi, {x.lo, INFINITY, false}, depth + 1);
+            } else if (is_false && !x.nan && !y.nan) {
+                narrow(xi, {y.lo, INFINITY, false}, depth + 1);
+                narrow(yi, {-INFINITY, x.hi, false}, depth + 1);
+            }
+            return;
+        }
+        default: break;
+        }
+        if (m.nan) return;  // a NaN result says nothing about the operands
+        // Add, Sub, Mul, Div, Neg, Abs propagate NaN: a number result means number operands; a finite one (but for
+        // Div: x / inf = 0) means finite operands.
+        const bool fin = std::isfinite(m.lo) && std::isfinite(m.hi);
+        const AV opnd = fin ? AV{-DBL_MAX, DBL_MAX, false} : nonnan;
+        const AV s{dn_(m.lo), up_(m.hi), false};  // the exact value before rounding
+        auto bnd = [](double lo, double hi) { return av_mk(lo, hi, false); };
+        switch (q.op) {
+        case Op::Neg: narrow(q.a, av_meet(opnd, {-m.hi, -m.lo, false}), depth + 1); return;
+        case Op::Abs: narrow(q.a, av_meet(opnd, {-m.hi, m.hi, false}), depth + 1); return;
+        case Op::Add: {
+            const AV a = v[size_t(q.a)], b = v[size_t(q.b)];
+            narrow(q.a, av_meet(opnd, bnd(s.lo - b.hi, s.hi - b.lo)), depth + 1);
+            narrow(q.b, av_meet(opnd, bnd(s.lo - a.hi, s.hi - a.lo)), depth + 1);
+            return;
+        }
+        case Op::Sub: {
+            const AV a = v[size_t(q.a)], b = v[size_t(q.b)];
+            narrow(q.a, av_meet(opnd, bnd(s.lo + b.lo, s.hi + b.hi)), depth + 1);
+            narrow(q.b, av_meet(opnd, bnd(a.lo - s.hi, a.hi - s.lo)), depth + 1);
+            return;
+        }
+        case Op::Mul: {
+            if (q.a == q.b) {
+                AV r2 = opnd;
+                if (s.hi >= 0) {
+                    const double h = up_(std::sqrt(s.hi));
+                    r2 = av_meet(r2, {-h, h, false});
+                }
+                narrow(q.a, r2, depth + 1);
+                return;
+            }
+            const AV a = v[size_t(q.a)], b = v[size_t(q.b)];
+            auto by_const = [&](i32 xi, double k) {
+                double l = s.lo / k, h = s.hi / k;
+                if (k < 0) std::swap(l, h);
+                narrow(xi, av_meet(opnd, bnd(l, h)), depth + 1);
+            };
+            if (av_const(b) && b.lo != 0) by_const(q.a, b.lo);
+            else if (av_const(a) && a.lo != 0) by_const(q.b, a.lo);
+            else narrow(q.a, opnd, depth + 1), narrow(q.b, opnd, depth + 1);
+            return;
+        }
+        case Op::Div: {
+            const AV b = v[size_t(q.b)];
+            if (av_const(b) && b.lo != 0) {
+                double l = s.lo * b.lo, h = s.hi * b.lo;
+                if (b.lo < 0) std::swap(l, h);
+                narrow(q.a, av_meet(nonnan, bnd(l, h)), depth + 1);
+            } else {
+                narrow(q.a, nonnan, depth + 1), narrow(q.b, nonnan, depth + 1);
+            }
+            return;
+        }
+        default: return;
+        }
+    }
+};
+
+struct NanMergeStats { size_t classes = 0, merged = 0, remapped = 0, analysed = 0; bool ran = false; };
+
+// Rewrites seq in place: units whose program equals another up to the NaN-blind comparison forms, and that are
+// proven to never compare a NaN, take the class's first program. nin <= 8 slots start from the Domain.
+NanMergeStats nan_merge(Graph &g, const std::vector<UnitRoots> &roots, std::vector<u32> &seq, int nin,
+                        const double *domain) {
+    NanMergeStats S;
+    const size_t P = roots.size();
+    if (P < 2 || nin > 8) return S;
+    // NaN-blind images: NotBool(Le(a, b)) → Lt(b, a), NotBool(Lt(a, b)) → Le(b, a), Gt / Ge are never built.
+    std::unordered_map<u32, u32> img;
+    auto canon = [&](u32 root) {
+        std::vector<u32> order, st{root};
+        while (!st.empty()) {
+            u32 x = st.back();
+            st.pop_back();
+            if (img.count(x)) continue;
+            const Node &nd = g.nodes[x];
+            if (nd.op == Op::Const || nd.op == Op::Slot) { img[x] = x; continue; }
+            img[x] = ~0u;  // pending
+            order.push_back(x);
+            int ar = nd.op == Op::Select ? 3 : (nd.op >= Op::Add ? 2 : 1);
+            st.push_back(nd.a);
+            if (ar >= 2) st.push_back(nd.b);
+            if (ar >= 3) st.push_back(nd.c);
+        }
+        std::sort(order.begin(), order.end());
+        for (u32 x : order) {
+            const Node nd = g.nodes[x];
+            int ar = nd.op == Op::Select ? 3 : (nd.op >= Op::Add ? 2 : 1);
+            const u32 a = img.at(nd.a), b = ar >= 2 ? img.at(nd.b) : 0, c = ar >= 3 ? img.at(nd.c) : 0;
+            u32 r;
+            const Node &an = g.nodes[a];
+            if (nd.op == Op::NotBool && (an.op == Op::Le || an.op == Op::Lt))
+                r = g.add(an.op == Op::Le ? Op::Lt : Op::Le, Ty::Bool, an.b, an.a);
+            else if (a == nd.a && (ar < 2 || b == nd.b) && (ar < 3 || c == nd.c))
+                r = x;
+            else
+                r = g.add(nd.op, nd.ty, a, ar >= 2 ? b : 0, ar >= 3 ? c : 0, nd.k);
+            img[x] = r;
+        }
+        return img.at(root);
+    };
+    std::unordered_map<std::string, std::vector<u32>> cls;
+    for (size_t p = 0; p < P; p++) {
+        const UnitRoots &r = roots[p];
+        std::string sig;
+        auto put = [&](u32 v) { sig.append(reinterpret_cast<const char *>(&v), 4); };
+        put(r.din);
+        put(r.has_if);
+        put(r.has_if ? canon(r.cond) : 0);
+        put(u32(r.t.size()));
+        for (u32 v : r.t) put(canon(v));
+        put(u32(r.e.size()));
+        for (u32 v : r.e) put(canon(v));
+        cls[sig].push_back(u32(p));
+    }
+    std::vector<u32> rep(P);
+    std::vector<u8> cand(P, 0);
+    for (auto &[sig, mem] : cls) {
+        for (u32 p : mem) rep[p] = mem[0];
+        if (mem.size() < 2) continue;
+        S.classes++;
+        for (u32 p : mem) cand[p] = 1;
+    }
+    if (!S.classes) return S;
+    S.ran = true;
+    // The abstract run over the whole sequence (every unit moves the state).
+    std::vector<AProg> A(P);
+    for (size_t p = 0; p < P; p++) A[p] = build_aprog(g, roots[p]);
+    std::vector<u8> ok(P, 1);
+    size_t live = 0;
+    for (size_t p = 0; p < P; p++) live += cand[p];
+    std::vector<AV> st, nst, v0, vt, vf;
+    for (int k = 0; k < nin; k++) {
+        double lo = domain[2 * k], hi = domain[2 * k + 1];
+        // eval() clamps each input to its Domain (a NaN bound never comes out of std::clamp); a NaN input switches
+        // eval() to the unmerged sequence, so inputs are numbers here.
+        if (std::isnan(lo) || std::isnan(hi)) st.push_back({-INFINITY, INFINITY, false});
+        else st.push_back({std::min(lo, hi), std::max(lo, hi), false});
+    }
+    auto eval_all = [&](const AProg &a, std::vector<AV> &v, const std::vector<AV> &in) {
+        v.resize(a.n.size());
+        for (size_t i = 0; i < a.n.size(); i++) {
+            if (a.n[i].op == Op::Slot) {
+                const size_t s = size_t(a.n[i].k);
+                v[i] = s < in.size() ? in[s] : AV{};
+            } else {
+                v[i] = av_fwd(a, i, v);
+            }
+        }
+    };
+    // v narrowed to the executions where cond == truth; false: no such execution
+    auto branch = [&](const AProg &a, std::vector<AV> &v, bool truth) {
+        Refiner R{a, v, int(4 * a.n.size() + 64)};
+        R.narrow(a.cond, truth ? AV{1, 1, false} : AV{0, 0, false});
+        for (size_t i = 0; i < a.n.size(); i++) {
+            if (a.n[i].op != Op::Slot && a.n[i].op != Op::Const) v[i] = av_meet(av_fwd(a, i, v), v[i]);
+            if (av_empty(v[i]) && !v[i].nan) return false;
+        }
+        return true;
+    };
+    auto sites_ok = [&](const std::vector<i32> &sites, const AProg &a, const std::vector<AV> &v) {
+        for (i32 i : sites)
+            if (v[size_t(a.n[size_t(i)].a)].nan || v[size_t(a.n[size_t(i)].b)].nan) return false;
+        return true;
+    };
+    for (size_t u = 0; u < seq.size() && live; u++) {
+        const u32 p = seq[u];
+        const AProg &a = A[p];
+        S.analysed++;
+        if (a.unknown) {
+            if (ok[p] && cand[p]) live--;
+            ok[p] = 0;
+        }
+        eval_all(a, v0, st);
+        bool good = !a.unknown;
+        nst.clear();
+        if (!a.has_if) {
+            good = good && sites_ok(a.sites_then, a, v0);
+            for (i32 x : a.t) nst.push_back(v0[size_t(x)]);
+        } else {
+            good = good && sites_ok(a.sites_pre, a, v0);
+            vt = v0;
+            vf = v0;
+            const bool ft = branch(a, vt, true), ff = branch(a, vf, false);
+            if (ft) good = good && sites_ok(a.sites_then, a, vt);
+            if (ff) good = good && sites_ok(a.sites_else, a, vf);
+            for (size_t k = 0; k < a.t.size(); k++) {
+                if (ft && ff) nst.push_back(av_join(vt[size_t(a.t[k])], vf[size_t(a.e[k])]));
+                else if (ft) nst.push_back(vt[size_t(a.t[k])]);
+                else if (ff) nst.push_back(vf[size_t(a.e[k])]);
+                else nst.push_back(av_join(v0[size_t(a.t[k])], v0[size_t(a.e[k])]));  // (imprecision) both refuted
+            }
+        }
+        if (!good && ok[p]) {
+            ok[p] = 0;
+            if (cand[p]) live--;
+        }
+        st.swap(nst);
+    }
+    for (size_t p = 0; p < P; p++)
+        if (cand[p] && ok[p] && rep[p] != p) S.merged++;
+    if (!S.merged) return S;
+    for (u32 &p : seq)
+        if (cand[p] && ok[p] && rep[p] != p) p = rep[p], S.remapped++;
+    return S;
+}
+
 }  // namespace
 
 Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, const double *dom_in) {
@@ -793,6 +1271,7 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
     // Cut the top level into units ending at each if/ifelse.
     size_t depth = size_t(nin);
     std::unordered_map<std::string, u32> prog_of;  // signature → program
+    std::vector<UnitRoots> roots;                  // per program, for the NaN-blind merge
     std::unordered_map<u64, u16> pool;
     std::vector<double> pool_vals;
     // A unit's program and output depth depend only on its source text and the depth it starts at (node ids
@@ -931,6 +1410,13 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
                 gen.emit(outs, pr.then_, {});
                 for (u32 v : outs) pr.out_then.push_back(gen.reg(v));
             }
+            {
+                UnitRoots ur;
+                ur.din = u32(depth);
+                if (has_if && !g.is_const(cond)) ur.has_if = true, ur.cond = cond, ur.t = t, ur.e = e;
+                else ur.t = has_if ? (g.nodes[cond].k != 0 ? t : e) : t;
+                roots.push_back(std::move(ur));
+            }
             pr.nregs = gen.next;
             if (pr.nregs > 4000 || pool_vals.size() > 16000) return fail(Err::Budget, "type 4: too many registers");
             pid = u32(I.programs.size());
@@ -955,6 +1441,22 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
         if (!has_if) break;
     }
     if (depth != size_t(nout)) return fail(Err::Syntax, "type 4: wrong number of outputs");
+    // NaN-blind merge (see nan_merge): before run_end and everything that reads the sequence.
+    std::vector<u32> seq_unmerged;
+    {
+        static const bool no_merge = getenv("PARROCHA_NONANMERGE") != nullptr;
+        if (!no_merge) {
+            const auto t0 = std::chrono::steady_clock::now();
+            std::vector<u32> seq = I.seq;
+            const NanMergeStats ms = nan_merge(g, roots, seq, nin, domain);
+            if (ms.remapped) seq_unmerged = std::exchange(I.seq, std::move(seq));
+            if (getenv("PARROCHA_TRAZA") && ms.ran)
+                fprintf(stderr, "type4 nan-merge: %zu classes, %zu programs merged, %zu units remapped (%zu analysed), %.4fs\n",
+                        ms.classes, ms.merged, ms.remapped, ms.analysed,
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        }
+    }
+    roots = {};
     // Constant pool lives after the largest register file.
     // Only constants read as registers get a pool row (LANES doubles each): immediates (bimm, ModK) do not.
     std::vector<i32> pool_map(pool_vals.size(), -1);
@@ -1325,6 +1827,19 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
         for (size_t k = 0, lim = getenv("PARROCHA_TRAZA_RUNS") ? size_t(atoi(getenv("PARROCHA_TRAZA_RUNS"))) : 12; k < I.seq.size() && size_t(shown) < lim; k = I.run_end[k], shown++)
             fprintf(stderr, " [p%u x%zu]", I.seq[k], size_t(I.run_end[k] - k));
         fprintf(stderr, "\n");
+    }
+    if (!seq_unmerged.empty()) {
+        auto u = std::make_unique<Type4::Impl>();
+        u->programs = I.programs;  // kernels and chains stay owned by I
+        u->seq = std::move(seq_unmerged);
+        u->run_end.resize(u->seq.size());
+        for (size_t k = u->seq.size(); k-- > 0;)
+            u->run_end[k] = (k + 1 < u->seq.size() && u->seq[k + 1] == u->seq[k]) ? u->run_end[k + 1] : u32(k + 1);
+        u->max_regs = I.max_regs;
+        u->max_depth = I.max_depth;
+        u->consts = I.consts;
+        u->has_int = I.has_int;
+        I.unmerged = std::move(u);
     }
     return fn;
 }
@@ -2767,7 +3282,12 @@ void Type4::eval(const double *in, double *out, int n_total, Scratch &s) const {
     static const bool stats_on = getenv("PARROCHA_TRAZA") != nullptr;
     u64 units_exec = 0, lane_units = 0;
     s.cycles_found = 0;
-    const Impl &I = *impl;
+    const Impl *ip = impl.get();
+    if (ip->unmerged)  // a NaN input: the merged sequence is only proven for numbers
+        for (int k = 0; k < nin && ip == impl.get(); k++)
+            for (int i = 0; i < n; i++)
+                if (std::isnan(in[size_t(k) * LANES + i])) { ip = ip->unmerged.get(); break; }
+    const Impl &I = *ip;
     constexpr int L = LANES;
     double *cur = s.stack[0].data(), *nxt = s.stack[1].data();
     for (int k = 0; k < nin; k++) {
