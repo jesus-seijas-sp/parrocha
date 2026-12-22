@@ -173,7 +173,13 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   full value at once; exact, not an approximation (lanes at or near the boundary, such as c = 1/4 or −3/4, fail
   the bounds and iterate as before; `PARROCHA_NOMANDEL=1` turns it off, `PARROCHA_NOMANDELTRAP=1` only for runs
   with other tests);
-  shadings of types 1–7.
+  shadings of types 1–7. Lattice (type 5) meshes are point-sampled in row bands in reverse painter's order (a
+  set pixel is final). Coordinate fields of up to 16 bits are decoded through per-value tables of the same
+  products and sums (`PARROCHA_NOMESHTAB=1`); each row's chunk ranges are measured on the parallel inflater's
+  threads as the row is delivered (`PARROCHA_NOMESHFUSE=1` measures them afterwards); each band walks only the
+  chunks that reach it, skips a chunk whose 8x8 pixel tiles are all set, and drops triangles whose box holds no
+  pixel centre eight cells at a time before the per-triangle test (`PARROCHA_NOMESHCULL=1` walks every chunk,
+  `PARROCHA_NOMESHPRE=1` keeps every triangle of a chunk). The result is identical either way.
 - **Patterns**: coloured tiling patterns are sampled point by point through any depth of nesting, down to the
   level where a cell is smaller than a pixel, below which a cell contributes its exact average colour.
   When a pattern's step is a whole number of device pixels on both axes (no rotation or shear), one period of
