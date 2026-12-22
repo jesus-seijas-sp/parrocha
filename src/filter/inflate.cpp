@@ -5,8 +5,10 @@
 #include <sys/mman.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstring>
+#include <condition_variable>
 #include <thread>
 #include <mutex>
 #include <atomic>
@@ -662,6 +664,59 @@ bool probe_block(Bytes in, u64 bit) {
     return br.get(2) != 3;
 }
 
+// Kraft sum, in 128ths, of four 3-bit code lengths (galgo's table): a code-length code is complete exactly when
+// its lengths sum to 128, which is what complete_code(cl, 19, false) tests.
+const std::array<u16, 4096> &kraft4() {
+    static const std::array<u16, 4096> t = [] {
+        std::array<u16, 4096> k{};
+        static const u8 wt[8] = {0, 64, 32, 16, 8, 4, 2, 1};
+        for (u32 i = 0; i < 4096; i++) k[i] = u16(wt[i & 7] + wt[(i >> 3) & 7] + wt[(i >> 6) & 7] + wt[i >> 9]);
+        return k;
+    }();
+    return t;
+}
+
+// First bit in [b, lim) where probe_block holds, or ~0. Same answer as testing probe_quick && probe_block at
+// every bit, cheaper: the block type and HLIT/HDIST range tests run on 64 positions at once (one 128-bit
+// load), and the code-length code's completeness is a sum of five table lookups instead of probe_quick's
+// bit reader and complete_code (the scan visits ~15k candidates per zone; this cut the gigapixel probe ~4x).
+u64 find_block(Bytes in, u64 b, u64 lim) {
+    static const bool slow = getenv("PARROCHA_NOFASTPROBE") != nullptr;  // every bit through probe_quick
+    if (slow) {
+        for (; b < lim; b++)
+            if (probe_quick(in, b) && probe_block(in, b)) return b;
+        return ~u64(0);
+    }
+    const auto &kt = kraft4();
+    // Whole bytes with 16 readable bytes from the last candidate's byte (every load below stays inside `in`).
+    while (b < lim && (b & 7)) {
+        if (probe_quick(in, b) && probe_block(in, b)) return b;
+        b++;
+    }
+    for (; b < lim && b / 8 + 8 + 16 <= in.n; b += 64) {
+        const u8 *p = in.p + b / 8;
+        unsigned __int128 x;
+        std::memcpy(&x, p, 16);
+        auto at = [&](int k) { return u64(x >> k); };
+        // BFINAL = 0, BTYPE = 2 (bits 0, 0, 1); HLIT <= 29 (bits 4-7 not all set); HDIST <= 29 (bits 9-12).
+        u64 m = ~at(0) & ~at(1) & at(2) & ~(at(4) & at(5) & at(6) & at(7)) & ~(at(9) & at(10) & at(11) & at(12));
+        if (lim - b < 64) m &= (u64(1) << (lim - b)) - 1;
+        for (; m; m &= m - 1) {
+            const u64 c = b + u64(std::countr_zero(m));
+            unsigned __int128 y;
+            std::memcpy(&y, in.p + c / 8, 16);
+            y >>= (c & 7);
+            const u32 hclen = u32(y >> 13) & 15;
+            const u64 v = u64(y >> 17) & ((u64(1) << (3 * (hclen + 4))) - 1);
+            const u32 sum = u32(kt[v & 4095]) + kt[(v >> 12) & 4095] + kt[(v >> 24) & 4095] + kt[(v >> 36) & 4095] + kt[(v >> 48) & 4095];
+            if (sum == 128 && probe_block(in, c)) return c;
+        }
+    }
+    for (; b < lim; b++)  // near the end of the input: one bit at a time
+        if (probe_quick(in, b) && probe_block(in, b)) return b;
+    return ~u64(0);
+}
+
 // One zone's marker-form decoder as an explicit state machine, so a thread can advance two zones alternately
 // (galgo's interleave: the two dependency chains fill each other's pipeline bubbles).
 // Literal/length and distance tables with extra bits folded in (libdeflate's idea): one lookup yields a
@@ -1060,7 +1115,10 @@ struct Dec16 {
 
 bool inflate_parallel(Bytes in, unsigned nthreads, const std::function<void(u64, const u8 *, size_t)> &deliver,
                       const std::function<bool(u64, u64)> &want, bool release_input,
-                      const std::function<void()> *pace, size_t zone_max) {
+                      const std::function<void()> *pace, size_t zone_max,
+                      const std::function<void(u64, const u16 *, size_t, const u8 *)> *deliver16) {
+    static const bool no_raw = getenv("PARROCHA_NORAWDELIVER") != nullptr;
+    if (no_raw) deliver16 = nullptr;
     size_t start = 0;
     if (in.n >= 2) {
         u8 cmf = in.p[0], flg = in.p[1];
@@ -1075,12 +1133,25 @@ bool inflate_parallel(Bytes in, unsigned nthreads, const std::function<void(u64,
     const size_t zdef = std::max(size_t(2) << 20, (size_t(40) << 20) / std::max(1u, nthreads)) & ~((size_t(64) << 10) - 1);
     const size_t zmax = getenv("PARROCHA_ZONE_KB") ? size_t(std::max(256, atoi(getenv("PARROCHA_ZONE_KB")))) << 10 : zone_max ? std::max(zone_max, size_t(256) << 10) : zdef;
     const size_t ZONE = std::clamp(in.n / (size_t(std::max(1u, nthreads)) * 4), std::min(size_t(1) << 20, zmax), zmax);
-    const size_t NZ = in.n / ZONE;
-    if (NZ < 2 || nthreads < 2) return false;
+    if (in.n / ZONE < 2 || nthreads < 2) return false;
+    // Nominal zone starts: every ZONE bytes, but the last nthreads zones' worth in quarter zones. Zones are
+    // taken in order, so the last ones finish while other threads have nothing left to do: on gigapixel the last
+    // zone was taken ~40 ms before the end. (The old split also left the remainder to the last zone, up to 2x.)
+    std::vector<u64> zp;
+    {
+        static const bool no_tail = getenv("PARROCHA_NOTAILZONES") != nullptr;
+        const u64 tail = no_tail ? 0 : std::min<u64>(in.n / 2, u64(ZONE) * nthreads);
+        if (no_tail)
+            for (u64 z = 0; z < in.n / ZONE; z++) zp.push_back(z * ZONE);
+        else
+            for (u64 p = 0; p < in.n; p += p + tail < in.n ? ZONE : ZONE / 4) zp.push_back(p);
+        zp.push_back(in.n);
+    }
+    const size_t NZ = zp.size() - 1;
     auto clk = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     const bool tr = getenv("PARROCHA_TRAZA") != nullptr;
     double t0 = clk();
-    // Zone z covers [sb[z], sb[z+1]): sb[z] = first provable dynamic block at or after z * ZONE.
+    // Zone z covers [sb[z], sb[z+1]): sb[z] = first provable dynamic block at or after zp[z].
     std::vector<u64> sb(NZ + 1, 0);
     std::vector<char> found(NZ + 1, 1);
     sb[0] = u64(start) * 8;
@@ -1095,30 +1166,12 @@ bool inflate_parallel(Bytes in, unsigned nthreads, const std::function<void(u64,
         for (unsigned t = 0; t < std::min<size_t>(nprobe, NZ); t++)
             ts.emplace_back([&] {
                 for (size_t z; (z = nx.fetch_add(1)) < NZ;) {
-                    u64 b = u64(z) * ZONE * 8, lim = std::min<u64>(u64(in.n) * 8, b + (u64(ZONE) * 8));
-                    found[z] = 0;
-                    // 62 positions per step: a dynamic non-final block starts with bits 0, 0, 1 (LSB first).
-                    while (b < lim && found[z] == 0) {
-                        const size_t by = size_t(b >> 3);
-                        if (by + 9 > in.n) {  // near the end: one bit at a time
-                            if (probe_quick(in, b) && probe_block(in, b)) { sb[z] = b; found[z] = 1; }
-                            b++;
-                            continue;
-                        }
-                        u64 lo8, hi8 = in.p[by + 8];
-                        std::memcpy(&lo8, in.p + by, 8);
-                        const int sh = int(b & 7);
-                        const u64 w = sh ? (lo8 >> sh) | (hi8 << (64 - sh)) : lo8;
-                        u64 m = ~w & ~(w >> 1) & (w >> 2) & ((u64(1) << 62) - 1);
-                        if (lim - b < 62) m &= (u64(1) << (lim - b)) - 1;
-                        for (; m; m &= m - 1) {
-                            const u64 c = b + u64(std::countr_zero(m));
-                            if (probe_quick(in, c) && probe_block(in, c)) { sb[z] = c; found[z] = 1; break; }
-                        }
-                        b += 62;
-                    }
+                    u64 b = zp[z] * 8, lim = zp[z + 1] * 8;
+                    const u64 c = find_block(in, b, lim);
+                    found[z] = c != ~u64(0);
+                    if (found[z]) sb[z] = c;
                     if (release_input) {  // the probe decoded ahead to verify: give those pages back now
-                        u64 lo = u64(z) * ZONE, hi = std::min<u64>(in.n, lo + 2 * u64(ZONE));
+                        u64 lo = zp[z], hi = std::min<u64>(in.n, zp[z + 1] + u64(ZONE));
                         const uintptr_t pg = page_size();
                         uintptr_t q0 = (reinterpret_cast<uintptr_t>(in.p + lo) + pg - 1) & ~(pg - 1);
                         uintptr_t q1 = reinterpret_cast<uintptr_t>(in.p + hi) & ~(pg - 1);
@@ -1162,18 +1215,24 @@ bool inflate_parallel(Bytes in, unsigned nthreads, const std::function<void(u64,
     std::vector<V16> free16;
     std::vector<V8> free8;
     std::atomic<bool> fail{false};
-    std::atomic<size_t> nz{0};
+    size_t nz = 0;  // next zone to decode (under mu)
+    double t_last = 0;  // trace: when the last zone was taken
+    std::condition_variable cv;  // dq, ready, delivered or fail changed
     std::atomic<u64> n8{0};
     std::atomic<u64> us_dec{0}, us_wait{0}, us_del{0}, a_mark{0}, a_tot{0};
     if (const char *e = getenv("PARROCHA_PTHREADS")) nthreads = unsigned(std::max(1, atoi(e)));
     const bool interleave = getenv("PARROCHA_INTERLEAVE") != nullptr;  // no gain on x86 (measured)
     const size_t PIECE = size_t(64) << 10;
-    const size_t LOOKAHEAD = size_t(std::max(4, atoi(getenv("PARROCHA_LOOKAHEAD") ? getenv("PARROCHA_LOOKAHEAD") : "0") > 0 ? atoi(getenv("PARROCHA_LOOKAHEAD")) : int(nthreads)));
+    // Zones (of ZONE compressed bytes) decoded ahead of the published frontier, in-flight ones included. With
+    // nthreads, a zone on a slow thread (E-core, or sharing a core) stalled the others once the deliveries no
+    // longer kept them busy: 1.5x nthreads, gigapixel -3% for +65 MB peak.
+    const size_t LOOKAHEAD = size_t(std::max(4, atoi(getenv("PARROCHA_LOOKAHEAD") ? getenv("PARROCHA_LOOKAHEAD") : "0") > 0 ? atoi(getenv("PARROCHA_LOOKAHEAD")) : int(nthreads + nthreads / 2)));
     auto deliver_zone = [&](size_t z, std::vector<u8> &tmp) {
         Slot &sl = slots[z];
         const std::vector<u8> &w = win[z];
         tmp.resize(PIECE);
-        for (size_t q = 0; q < sl.len16; q += PIECE) {
+        if (deliver16 && sl.len16) (*deliver16)(off[z], sl.buf.data() + WIN, sl.len16, w.data());
+        for (size_t q = 0; !deliver16 && q < sl.len16; q += PIECE) {
             size_t n = std::min(PIECE, sl.len16 - q);
             u64 pos = off[z] + q;
             if (want && !want(pos, n)) continue;
@@ -1190,24 +1249,50 @@ bool inflate_parallel(Bytes in, unsigned nthreads, const std::function<void(u64,
         std::lock_guard<std::mutex> lk(mu);
         free16.push_back(std::move(sl.buf));
         if (!sl.b8.empty()) free8.push_back(std::move(sl.b8));
-        delivered++;
+        if (++delivered == N) cv.notify_all();
+    };
+    // Under the lock, so a worker between its check and cv.wait() cannot miss it.
+    auto set_fail = [&] {
+        std::lock_guard<std::mutex> lk(mu);
+        fail = true;
+        cv.notify_all();
     };
     auto worker = [&] {
         struct SlowAdd { ~SlowAdd() { g_slow_total += g_slow_codes; g_slow_codes = 0; a_lits += g_lits; a_matches += g_matches; a_mlen += g_mlen; a_short += g_short; a_blocks += g_blocks; g_blocks = 0; g_lits = g_matches = g_mlen = g_short = 0; } } slow_add;
         std::vector<u8> tmp;
         for (;;) {
-            if (fail) return;
-            // 1. Delivery work first (it frees buffers).
-            size_t dz = SIZE_MAX, frontier;
+            size_t dz = SIZE_MAX, z = SIZE_MAX, z2 = SIZE_MAX;
             V16 buf;
             V8 b8;
             {
-                std::lock_guard<std::mutex> lk(mu);
-                frontier = ready;
-                if (!dq.empty()) { dz = dq.back(); dq.pop_back(); }
-                else if (delivered == N) return;
-                if (dz == SIZE_MAX && !free16.empty()) { buf = std::move(free16.back()); free16.pop_back(); }
-                if (dz == SIZE_MAX && !free8.empty()) { b8 = std::move(free8.back()); free8.pop_back(); }
+                // Idle workers sleep on `cv` until there is something to do: spinning on yield() (2M yields on
+                // gigapixel) took cycles from the hyperthread siblings that were decoding.
+                std::unique_lock<std::mutex> lk(mu);
+                double tw = 0;
+                for (;;) {
+                    if (fail) return;
+                    // 1. Delivery work first (it frees buffers).
+                    if (!dq.empty()) { dz = dq.back(); dq.pop_back(); break; }
+                    if (delivered == N) return;
+                    // 2. Decode the next one or two zones (interleaved), if any are left. Bounded lookahead: zones
+                    // far past the published frontier (waiting on a slow predecessor) would each park ~2.4x their
+                    // input as u16. Counted in compressed bytes, as the tail zones are smaller.
+                    if (nz < N && (starts[nz] - starts[ready]) / 8 < LOOKAHEAD * ZONE) {
+                        if (!pace) {
+                            z = nz++;
+                            if (interleave && nz < N) z2 = nz++;
+                            if (tr && nz == N) t_last = clk();
+                        }
+                        break;
+                    }
+                    if (tr && !tw) tw = clk();
+                    cv.wait(lk);
+                }
+                if (tw) us_wait += u64((clk() - tw) * 1e6);
+                if (dz == SIZE_MAX && z != SIZE_MAX) {
+                    if (!free16.empty()) { buf = std::move(free16.back()); free16.pop_back(); }
+                    if (!free8.empty()) { b8 = std::move(free8.back()); free8.pop_back(); }
+                }
             }
             if (dz != SIZE_MAX) {
                 double tc = clk();
@@ -1215,32 +1300,14 @@ bool inflate_parallel(Bytes in, unsigned nthreads, const std::function<void(u64,
                 us_del += u64((clk() - tc) * 1e6);
                 continue;
             }
-            // 2. Decode the next one or two zones (interleaved), if any are left. Bounded lookahead: zones far past
-            // the published frontier (waiting on a slow predecessor) would each park ~2.4x their input as u16.
-            if (nz.load() >= frontier + LOOKAHEAD && nz.load() < N) {
-                if (buf.capacity()) { std::lock_guard<std::mutex> lk(mu); free16.push_back(std::move(buf)); }
-                if (b8.capacity()) { std::lock_guard<std::mutex> lk(mu); free8.push_back(std::move(b8)); }
-                std::this_thread::yield();
-                continue;
-            }
-            if (pace && nz.load() < N) {
-                if (buf.capacity()) { std::lock_guard<std::mutex> lk(mu); free16.push_back(std::move(buf)); }
-                if (b8.capacity()) { std::lock_guard<std::mutex> lk(mu); free8.push_back(std::move(b8)); }
+            if (z == SIZE_MAX) {  // pace: may block (backpressure), then claim a zone if one is still free
                 (*pace)();
                 std::lock_guard<std::mutex> lk(mu);
+                if (fail || nz >= N) continue;
+                z = nz++;
                 if (!free16.empty()) { buf = std::move(free16.back()); free16.pop_back(); }
                 if (!free8.empty()) { b8 = std::move(free8.back()); free8.pop_back(); }
             }
-            size_t z = nz.fetch_add(1);
-            if (z >= N) {
-                nz.fetch_sub(1);
-                double tw = clk();
-                std::this_thread::yield();
-                us_wait += u64((clk() - tw) * 1e6);
-                continue;
-            }
-            size_t z2 = interleave ? nz.fetch_add(1) : N;
-            if (z2 >= N) { if (interleave) nz.fetch_sub(1); z2 = SIZE_MAX; }
             V16 buf2;
             if (z2 != SIZE_MAX) {
                 std::lock_guard<std::mutex> lk(mu);
@@ -1265,7 +1332,7 @@ bool inflate_parallel(Bytes in, unsigned nthreads, const std::function<void(u64,
                 da.res = run_blocks(da.br, in.p, starts[z + 1], b8.data(), op8, room8);
                 n8 += op8 - WIN;
             }
-            if (z2 != SIZE_MAX && db.res == 4) { fail = true; return; }  // not supported with interleave
+            if (z2 != SIZE_MAX && db.res == 4) { set_fail(); return; }  // not supported with interleave
             if (release_input) {
                 // Drop this zone's compressed pages (whole pages strictly inside it: neighbours may share edges).
                 const size_t pg = page_size();
@@ -1277,7 +1344,7 @@ bool inflate_parallel(Bytes in, unsigned nthreads, const std::function<void(u64,
             us_dec += u64((clk() - ta) * 1e6);
             if (!op8 && !b8.empty()) { std::lock_guard<std::mutex> lk(mu); free8.push_back(std::move(b8)); }
             auto park = [&](size_t zz, Dec16 &d, V16 &bb, size_t o8) {
-                if ((zz + 1 == N) ? d.res != 1 : d.res != 2) { fail = true; return false; }
+                if ((zz + 1 == N) ? d.res != 1 : d.res != 2) { set_fail(); return false; }
                 Slot &sl = slots[zz];
                 sl.len16 = d.op - WIN;
                 sl.len8 = o8 ? o8 - WIN : 0;
@@ -1300,6 +1367,7 @@ bool inflate_parallel(Bytes in, unsigned nthreads, const std::function<void(u64,
             (void)sl;
 
             // Publish windows for every consecutive finished zone.
+            if (ready < N && slots[ready].done) cv.notify_all();  // deliveries queued, lookahead room
             while (ready < N && slots[ready].done) {
                 Slot &s2 = slots[ready];
                 const std::vector<u8> &w = win[ready];
@@ -1325,6 +1393,7 @@ bool inflate_parallel(Bytes in, unsigned nthreads, const std::function<void(u64,
                     (unsigned long long)a_lits.load(), (unsigned long long)a_matches.load(), double(a_mlen.load()) / double(std::max<u64>(1, a_matches.load())), (unsigned long long)a_short.load());
     if (tr) fprintf(stderr, "pinflate: %.2f%% of parked outputs are window markers\n", 100.0 * double(a_mark.load()) / double(std::max<u64>(1, a_tot.load())));
     if (tr) fprintf(stderr, "pinflate threads %u: thread-seconds decode %.2f wait %.2f deliver %.2f\n", nthreads, us_dec / 1e6, us_wait / 1e6, us_del / 1e6);
+    if (tr) fprintf(stderr, "pinflate: last zone taken %.3fs before the end\n", clk() - t_last);
     if (tr) fprintf(stderr, "pinflate: %zu zones, probe %.3fs, decode+deliver %.3fs, %.0f%% decoded as bytes%s\n", N, t1 - t0, clk() - t1, 100.0 * double(n8.load()) / double(std::max<u64>(1, off[N])), fail ? " FAILED" : "");
     return !fail;
 }

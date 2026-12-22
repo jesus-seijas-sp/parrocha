@@ -76,7 +76,13 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   a page is reached by a jump after a sequential check of the links.
 - **Filters**: an own inflate (table-driven, two interleaved decode chains, parallel decoding of large streams
   split at block boundaries, release of consumed pages), CCITT G3/G4, baseline and progressive JPEG, LZW,
-  ASCII85/hex, run-length, PNG/TIFF predictors. Not yet: JBIG2, JPEG 2000. Standard security handler with the
+  ASCII85/hex, run-length, PNG/TIFF predictors. In the parallel inflate, block boundaries are found with a
+  64-positions-at-a-time filter and a table Kraft sum before the full check (`PARROCHA_NOFASTPROBE=1` tests
+  every bit the old way), the last stretch of the stream is cut into quarter-size zones so all threads finish
+  together (`PARROCHA_NOTAILZONES=1`), and a huge image samples its few needed bytes straight from the
+  window-marker output instead of converting every row it touches to bytes (`PARROCHA_NORAWDELIVER=1`); the
+  image's per-pixel averaging runs in the row bands that bucketed its samples, in the same summation order
+  (`PARROCHA_NOPARAVG=1` runs the bands one after another). The result is identical either way. Not yet: JBIG2, JPEG 2000. Standard security handler with the
   empty user password (RC4 and AES-128, `/V` 1, 2 and 4).
 - **Content**: a pipelined lexer (chunks lexed in parallel, stitched in order; each run of numbers arrives with its
   operator as one token, already converted) feeds the interpreter, which
