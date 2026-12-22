@@ -2018,6 +2018,7 @@ struct PatternCtx {
         int child;
         u32 nrects;
         enum : u32 { RectOp, RectSet, Poly } kind;
+        Rect ub{0, 0, 0, 0};   // the union box of its rectangles (RectOp: b)
     };
     // A cell's exact integrals on an R×R grid, as prefix sums phi[(j·(R+1) + i)·4 + c] over [0, i) × [0, j) grid
     // cells (premultiplied RGBA × area in the node's units); `ok` false when the cell has ops the box filter
@@ -2065,6 +2066,7 @@ struct PatternCtx {
         Slot<SampFine> fine;  // and its fine table (Interp::fine_prepare), if any
     };
     std::unordered_map<u64, int> samp_idx;  // pattern stream → node (-1: outside the model)
+    std::unordered_map<u64, std::vector<u8>> samp_data;  // pattern stream → its data, decoded ahead (samp_prefetch)
     std::vector<SampNode> samp;
     std::mutex sat_mu;
     std::mutex fine_mu;
@@ -2963,7 +2965,110 @@ private:
     // patterns), with /BBox equal to its step, compiled for point sampling: each sample descends through the
     // nested patterns down to cells of about a pixel, below which a cell is its exact mean colour. Resampling
     // tiles of tiles instead blurs a little at every level. Returns -1 when the pattern is outside the model.
+    // The work a compile leaves for its end (samp_finish): the rectangle-set conversions of the paths it met,
+    // each distinct path once, and the nodes it made.
+    struct RsWork {
+        size_t first = 0;                                     // the first node made
+        std::vector<const std::string *> keys;                // the paths to convert (keys of pc_->rectsets)
+        std::unordered_map<std::string, int> key_idx;
+        struct Op { int node; u32 op; int key; };
+        std::vector<Op> ops;                                  // every op waiting for a conversion
+    };
+    RsWork *rs_work_ = nullptr;
     int samp_compile(const Obj &pat, int depth = 0) {
+        if (depth > 0 || rs_work_) return samp_compile_node(pat, depth);
+        if (!pat.is(Kind::Stream)) return -1;
+        if (auto it = pc_->samp_idx.find(pat.u); it != pc_->samp_idx.end()) return it->second;
+        samp_prefetch(pat);
+        RsWork w;
+        w.first = pc_->samp.size();
+        rs_work_ = &w;
+        const int r = samp_compile_node(pat, 0);
+        rs_work_ = nullptr;
+        samp_finish(w);
+        return r;
+    }
+    // The rectangles of a union whose boundary runs along its vertex coordinates (see samp_compile_node), or
+    // none.
+    static std::optional<std::vector<Rect>> rectset_of(const Polys &p, bool eo) {
+        std::vector<double> gx, gy;
+        for (const Pt &q : p.pts) { gx.push_back(q.x); gy.push_back(q.y); }
+        std::sort(gx.begin(), gx.end()); gx.erase(std::unique(gx.begin(), gx.end()), gx.end());
+        std::sort(gy.begin(), gy.end()); gy.erase(std::unique(gy.begin(), gy.end()), gy.end());
+        if (!(gx.size() <= 64 && gy.size() <= 64)) return std::nullopt;
+        std::vector<Rect> rs;
+        for (size_t j = 0; j + 1 < gy.size(); j++) {
+            int run = -1;  // start column of the current run of covered cells
+            for (size_t i = 0; i + 1 <= gx.size(); i++) {
+                bool in = false;
+                if (i + 1 < gx.size()) {
+                    double x0 = gx[i], x1 = gx[i + 1], y0 = gy[j], y1 = gy[j + 1];
+                    double ex = (x1 - x0) * 1e-3, ey = (y1 - y0) * 1e-3;
+                    const Pt t[5] = {{(x0 + x1) / 2, (y0 + y1) / 2}, {x0 + ex, y0 + ey}, {x1 - ex, y0 + ey},
+                                     {x0 + ex, y1 - ey}, {x1 - ex, y1 - ey}};
+                    int c = 0;
+                    for (const Pt &q : t) c += poly_inside(p, q.x, q.y, eo) ? 1 : 0;
+                    if (c != 0 && c != 5) return std::nullopt;
+                    in = c == 5;
+                }
+                if (in && run < 0) run = int(i);
+                if (!in && run >= 0) {
+                    rs.push_back(Rect{gx[size_t(run)], gy[j], gx[i], gy[j + 1]});
+                    run = -1;
+                }
+            }
+        }
+        if (!(rs.size() <= 64)) return std::nullopt;
+        return rs;
+    }
+    // The end of a compile: the pending conversions, on the workers (pure functions of each path), then the
+    // nodes' packed op lists.
+    void samp_finish(RsWork &w) {
+        struct Res { std::optional<std::vector<Rect>> rects; Rect hole{0, 0, 0, 0}; };
+        std::vector<Res> res(w.keys.size());
+        // Per key, its first op in a node that was made (a node that failed is not in the list).
+        std::vector<int> first(w.keys.size(), -1);
+        for (size_t i = 0; i < w.ops.size(); i++)
+            if (first[size_t(w.ops[i].key)] < 0) first[size_t(w.ops[i].key)] = int(i);
+        auto conv = [&](int k) {
+            if (first[size_t(k)] < 0) return;
+            const auto &fo = w.ops[size_t(first[size_t(k)])];
+            const auto &so = pc_->samp[size_t(fo.node)].ops[fo.op];
+            res[size_t(k)].rects = rectset_of(so.p, so.eo);
+            if (res[size_t(k)].rects) res[size_t(k)].hole = rectset_hole(*res[size_t(k)].rects, so.p.bbox);
+        };
+        if (res.size() >= 4 && Pool::get().idle()) Pool::get().parallel_for(int(res.size()), conv);
+        else for (int k = 0; k < int(res.size()); k++) conv(k);
+        for (size_t k = 0; k < res.size(); k++)
+            if (first[k] >= 0) pc_->rectsets[*w.keys[k]] = res[k].rects;
+        for (const auto &o : w.ops) {
+            const Res &r = res[size_t(o.key)];
+            if (!r.rects) continue;
+            auto &so = pc_->samp[size_t(o.node)].ops[o.op];
+            so.rectset = true;
+            so.rects = *r.rects;
+            const auto &fo = w.ops[size_t(first[size_t(o.key)])];
+            const auto &f = pc_->samp[size_t(fo.node)].ops[fo.op];
+            const bool same = f.p.bbox.x0 == so.p.bbox.x0 && f.p.bbox.y0 == so.p.bbox.y0 && f.p.bbox.x1 == so.p.bbox.x1 && f.p.bbox.y1 == so.p.bbox.y1;
+            so.hole = same ? r.hole : rectset_hole(so.rects, so.p.bbox);
+        }
+        for (size_t i = w.first; i < pc_->samp.size(); i++) {
+            auto &n = pc_->samp[i];
+            n.hot.reserve(n.ops.size());
+            for (const auto &so : n.ops)
+                n.hot.push_back({so.p.bbox, so.hole, so.rects.data(), &so, {so.col[0], so.col[1], so.col[2], 1.f}, so.child, u32(so.rects.size()),
+                                 so.rect ? PatternCtx::SampHot::RectOp : so.rectset ? PatternCtx::SampHot::RectSet : PatternCtx::SampHot::Poly});
+            for (auto &h : n.hot) {
+                h.ub = h.kind == PatternCtx::SampHot::RectSet ? Rect::none() : h.b;
+                if (h.kind == PatternCtx::SampHot::RectSet)
+                    for (u32 r = 0; r < h.nrects; r++) {
+                        h.ub.x0 = std::min(h.ub.x0, h.rects[r].x0); h.ub.y0 = std::min(h.ub.y0, h.rects[r].y0);
+                        h.ub.x1 = std::max(h.ub.x1, h.rects[r].x1); h.ub.y1 = std::max(h.ub.y1, h.rects[r].y1);
+                    }
+            }
+        }
+    }
+    int samp_compile_node(const Obj &pat, int depth) {
         if (!pat.is(Kind::Stream) || depth > 128) return -1;
         u64 key = pat.u;
         if (auto it = pc_->samp_idx.find(key); it != pc_->samp_idx.end()) return it->second;
@@ -2982,8 +3087,15 @@ private:
         }
         Mat inv;
         if (!pm.invert(&inv) || !(pm.expansion() > 0)) return -1;
-        auto data = doc_.stream_data(pi.obj);
-        if (!data) return -1;
+        std::vector<u8> bytes;
+        if (auto it = pc_->samp_data.find(pi.obj.u); it != pc_->samp_data.end()) {
+            bytes = std::move(it->second);
+            pc_->samp_data.erase(it);
+        } else {
+            auto data = doc_.stream_data(pi.obj);
+            if (!data) return -1;
+            bytes = std::move(*data);
+        }
         auto rr = doc_.resolve(pi.res);
         if (!rr) return -1;
         std::vector<RecOp> ops;
@@ -2991,7 +3103,7 @@ private:
             Interp sub(doc_, cv_, pc_, Mat{});
             sub.rec_ = &ops;
             sub.gs_.push_back(GState{});
-            auto r = sub.run(Bytes{data->data(), data->size()}, *rr, 1);
+            auto r = sub.run(Bytes{bytes.data(), bytes.size()}, *rr, 1);
             if (!r || sub.rec_bad_) return -1;
         }
         PatternCtx::SampNode n;
@@ -3003,6 +3115,7 @@ private:
         n.inv_ex = 1.0 / pm.expansion();
         n.ixs = 1.0 / n.xs;
         n.iys = 1.0 / n.ys;
+        std::vector<std::pair<u32, int>> pend;  // (op, key) left to samp_finish
         for (RecOp &o : ops) {
             PatternCtx::SampOp so;
             so.p = std::move(o.p);
@@ -3029,42 +3142,10 @@ private:
                     rs_key.clear();  // done
                 }
             }
-            if (!rs_key.empty()) {
-                pc_->rectsets[rs_key] = std::nullopt;
-                std::vector<double> gx, gy;
-                for (const Pt &q : so.p.pts) { gx.push_back(q.x); gy.push_back(q.y); }
-                std::sort(gx.begin(), gx.end()); gx.erase(std::unique(gx.begin(), gx.end()), gx.end());
-                std::sort(gy.begin(), gy.end()); gy.erase(std::unique(gy.begin(), gy.end()), gy.end());
-                if (gx.size() <= 64 && gy.size() <= 64) {
-                    bool ok = true;
-                    std::vector<Rect> rs;
-                    for (size_t j = 0; ok && j + 1 < gy.size(); j++) {
-                        int run = -1;  // start column of the current run of covered cells
-                        for (size_t i = 0; i + 1 <= gx.size(); i++) {
-                            bool in = false;
-                            if (i + 1 < gx.size()) {
-                                double x0 = gx[i], x1 = gx[i + 1], y0 = gy[j], y1 = gy[j + 1];
-                                double ex = (x1 - x0) * 1e-3, ey = (y1 - y0) * 1e-3;
-                                const Pt t[5] = {{(x0 + x1) / 2, (y0 + y1) / 2}, {x0 + ex, y0 + ey}, {x1 - ex, y0 + ey},
-                                                 {x0 + ex, y1 - ey}, {x1 - ex, y1 - ey}};
-                                int c = 0;
-                                for (const Pt &q : t) c += poly_inside(so.p, q.x, q.y, so.eo) ? 1 : 0;
-                                if (c != 0 && c != 5) { ok = false; break; }
-                                in = c == 5;
-                            }
-                            if (in && run < 0) run = int(i);
-                            if (!in && run >= 0) {
-                                rs.push_back(Rect{gx[size_t(run)], gy[j], gx[i], gy[j + 1]});
-                                run = -1;
-                            }
-                        }
-                    }
-                    if (ok && rs.size() <= 64) {
-                        so.rectset = true;
-                        so.rects = std::move(rs);
-                        pc_->rectsets[rs_key] = so.rects;
-                    }
-                }
+            if (!rs_key.empty()) {  // converted at the end of the compile (samp_finish)
+                auto [it, fresh] = rs_work_->key_idx.try_emplace(rs_key, int(rs_work_->keys.size()));
+                if (fresh) rs_work_->keys.push_back(&it->first);
+                pend.push_back({u32(n.ops.size()), it->second});
             }
             if (so.rectset) so.hole = rectset_hole(so.rects, so.p.bbox);
             // One axis-aligned rectangle: the bbox test alone is exact (half-open edges as poly_inside).
@@ -3083,14 +3164,66 @@ private:
             }
             n.ops.push_back(std::move(so));
         }
-        n.hot.reserve(n.ops.size());
-        for (const auto &so : n.ops)
-            n.hot.push_back({so.p.bbox, so.hole, so.rects.data(), &so, {so.col[0], so.col[1], so.col[2], 1.f}, so.child, u32(so.rects.size()),
-                             so.rect ? PatternCtx::SampHot::RectOp : so.rectset ? PatternCtx::SampHot::RectSet : PatternCtx::SampHot::Poly});
         int idx = int(pc_->samp.size());
         pc_->samp.push_back(std::move(n));
         pc_->samp_idx[key] = idx;
+        for (const auto &[oi, k] : pend) rs_work_->ops.push_back({idx, oi, k});
         return idx;
+    }
+    // Before compiling a pattern tree: the tiling patterns its cells name (Resources → Pattern, transitively) are
+    // decoded together on the workers instead of one after another as the compile reaches them (babel's zoom:
+    // 83 small streams, a few hundred µs). The same bytes stream_data gives (same filters and cap); not for
+    // encrypted files. Anything not found here is decoded by samp_compile as before. PARROCHA_NOPATPREFETCH=1: off.
+    void samp_prefetch(const Obj &root) {
+        static const bool off = getenv("PARROCHA_NOPATPREFETCH") != nullptr;
+        if (off || doc_.encrypted() || !Pool::get().idle()) return;
+        const u32 k_res = st_.intern("Resources"), k_pat = st_.intern("Pattern"), k_pt = st_.intern("PatternType");
+        std::vector<Obj> todo{root}, found;
+        std::unordered_set<u64> seen{root.u};
+        u64 raw_total = 0;
+        while (!todo.empty() && found.size() < 4096) {
+            const Obj p = todo.back();
+            todo.pop_back();
+            if (!pc_->samp_idx.count(p.u) && !pc_->samp_data.count(p.u)) {
+                raw_total += st_.stream(p).length;
+                found.push_back(p);
+            }
+            auto res = doc_.get(p, k_res);
+            if (!res || !res->is(Kind::Dict)) continue;
+            auto pd = doc_.get(*res, k_pat);
+            if (!pd || !pd->is(Kind::Dict)) continue;
+            for (const DictEntry &e : st_.dict(*pd)) {
+                auto v = doc_.resolve(e.val);
+                if (!v || !v->is(Kind::Stream) || seen.count(v->u)) continue;
+                auto pt = doc_.get(*v, k_pt);
+                if (!pt || !pt->is(Kind::Int) || pt->i != 1) continue;
+                seen.insert(v->u);
+                todo.push_back(*v);
+            }
+        }
+        if (found.size() < 4 || raw_total > (u64(16) << 20)) return;
+        struct Item { Bytes raw; std::vector<FilterSpec> specs; std::optional<std::vector<u8>> out; };
+        std::vector<Item> items(found.size());
+        for (size_t i = 0; i < found.size(); i++) {
+            auto sp = doc_.filter_specs(found[i]);
+            if (!sp) { items[i].raw = Bytes{nullptr, 0}; continue; }
+            const StreamInfo &si = st_.stream(found[i]);
+            items[i].raw = doc_.file().sub(size_t(si.offset), size_t(si.length));
+            items[i].specs = std::move(*sp);
+        }
+        const u64 cap = doc_.max_stream_bytes();
+        Pool::get().parallel_for(int(items.size()), [&](int i) {
+            Item &it = items[size_t(i)];
+            if (!it.raw.p) return;
+            // Inflated into this worker's buffer (its pages stay mapped from one stream to the next), then copied.
+            thread_local std::vector<u8> buf;
+            auto r = decode_filters(it.raw, it.specs, cap, false, &buf);
+            if (!r) return;
+            it.out.emplace(r->begin(), r->end());
+            if (r->capacity() <= (size_t(1) << 22)) buf = std::move(*r);
+        });
+        for (size_t i = 0; i < found.size(); i++)
+            if (items[i].out) pc_->samp_data.emplace(found[i].u, std::move(*items[i].out));
     }
     // The largest cell of the grid of the rectangles' edges (within `bb`) that no rectangle covers: every rectangle
     // edge is a grid line, so each cell is wholly in one rectangle or in none, and a point or box inside the hole
@@ -4160,31 +4293,56 @@ private:
         const double ky0 = std::floor((pb.y0 - N.by0) / N.ys), ky1 = std::floor((pb.y1 - N.by0) / N.ys);
         if (!((kx1 - kx0 + 1) * (ky1 - ky0 + 1) <= 64)) return false;
         const double cell_area = N.xs * N.ys;
-        APoly bufa[16], bufb[16];
+        // Pieces live in a pool of slots and move between the lists by index, each with its box (found once).
+        // The same pieces, cuts and order as cutting copies of them: the same sums.
+        constexpr int NS = 40;  // the lists hold at most 16 each, plus one piece being cut
+        struct Box { double x0, y0, x1, y1; };  // (left uninitialised, unlike Rect)
+        APoly pool[NS];
+        Box pbx[NS];
+        int fl[NS], nfl;
+        int lista[16], listb[16];
+        APoly cq[2];
         for (double ky = ky0; ky <= ky1; ky++)
             for (double kx = kx0; kx <= kx1; kx++) {
-                // The polygon in this cell's frame, clipped to it.
-                APoly q = P, t;
+                // The polygon in this cell's frame, clipped to it (a side the polygon lies wholly within leaves it
+                // as it is: aclip would return the same corners in the same order).
+                APoly *q = &cq[0], *t = &cq[1];
+                *q = P;
                 const double sx = kx * N.xs, sy = ky * N.ys;
-                for (int i = 0; i < q.n; i++) { q.x[i] -= sx; q.y[i] -= sy; }
-                aclip(q, 0, N.bx0, true, &t); aclip(t, 0, N.bx0 + N.xs, false, &q);
-                aclip(q, 1, N.by0, true, &t); aclip(t, 1, N.by0 + N.ys, false, &q);
-                if (q.n == 0) continue;
-                const double qa = q.area();
+                for (int i = 0; i < q->n; i++) { q->x[i] -= sx; q->y[i] -= sy; }
+                auto clip = [&](int axis, double v, bool ge) {
+                    if (q->n >= 3) {
+                        const double *c = axis ? q->y : q->x;
+                        int i = 0;
+                        while (i < q->n && (ge ? c[i] >= v : c[i] <= v)) i++;
+                        if (i == q->n) return;
+                    }
+                    aclip(*q, axis, v, ge, t);
+                    std::swap(q, t);
+                };
+                clip(0, N.bx0, true); clip(0, N.bx0 + N.xs, false);
+                clip(1, N.by0, true); clip(1, N.by0 + N.ys, false);
+                if (q->n == 0) continue;
+                const double qa = q->area();
                 if (!(qa > 0)) continue;
                 if (qa >= cell_area * (1 - 1e-9)) {  // the whole cell: its exact mean
                     for (int c = 0; c < 4; c++) acc[c] += double(N.avg[size_t(c)]) * qa;
                     continue;
                 }
                 // Pieces not yet covered by an op above.
-                APoly *rest = bufa, *next = bufb;
+                nfl = NS;
+                for (int i = 0; i < NS; i++) fl[i] = NS - 1 - i;
+                int *rest = lista, *next = listb;
                 int nr = 1;
-                rest[0] = q;
+                rest[0] = fl[--nfl];
+                pool[rest[0]] = *q;
+                const Rect b0 = q->box();
+                pbx[rest[0]] = {b0.x0, b0.y0, b0.x1, b0.y1};
                 for (size_t k = N.hot.size(); k-- > 0 && nr > 0;) {
                     const auto &o = N.hot[k];
                     if (o.kind == PatternCtx::SampHot::Poly) {
                         for (int r = 0; r < nr; r++) {
-                            const Rect rb = rest[r].box();
+                            const Box rb = pbx[rest[r]];
                             if (!(rb.x1 < o.b.x0 || rb.x0 > o.b.x1 || rb.y1 < o.b.y0 || rb.y0 > o.b.y1)) return false;
                         }
                         continue;
@@ -4193,6 +4351,15 @@ private:
                     const u32 nrs = o.kind == PatternCtx::SampHot::RectSet ? o.nrects : 1;
                     const PatternCtx::SampNode *C = o.child >= 0 ? &pc_->samp[size_t(o.child)] : nullptr;
                     if (C && C->avg[3] < 0.99999f) return false;  // see-through child: the ops below show
+                    {
+                        // No piece meets the box of the op's rectangles: every rectangle passes them all on.
+                        bool meet = false;
+                        for (int r = 0; r < nr && !meet; r++) {
+                            const Box rb = pbx[rest[r]];
+                            meet = !(rb.x1 <= o.ub.x0 || rb.x0 >= o.ub.x1 || rb.y1 <= o.ub.y0 || rb.y0 >= o.ub.y1);
+                        }
+                        if (!meet) continue;
+                    }
                     // The piece inside rectangle R of this op: colour, mean, or the child over it.
                     auto take = [&](const APoly &in, double ia) -> bool {
                         if (!C) {
@@ -4222,44 +4389,49 @@ private:
                         const Rect &R = rs[ri];
                         int nn = 0;
                         for (int r = 0; r < nr; r++) {
-                            const Rect rb = rest[r].box();
+                            const int sl = rest[r];
+                            const Box rb = pbx[sl];
                             if (rb.x1 <= R.x0 || rb.x0 >= R.x1 || rb.y1 <= R.y0 || rb.y0 >= R.y1) {
                                 if (nn == 16) return false;
-                                next[nn++] = rest[r];
+                                next[nn++] = sl;
                                 continue;
                             }
                             if (--budget < 0) return false;
                             if (rb.x0 >= R.x0 && rb.x1 <= R.x1 && rb.y0 >= R.y0 && rb.y1 <= R.y1) {  // wholly inside
-                                const double ia = rest[r].area();
-                                if (ia > 0 && !take(rest[r], ia)) return false;
+                                const double ia = pool[sl].area();
+                                if (ia > 0 && !take(pool[sl], ia)) return false;
+                                fl[nfl++] = sl;
                                 continue;
                             }
                             // Outside pieces (left, right, then below and above within [x0, x1]), only across
                             // the sides of R that cut the piece; the rest is inside.
-                            APoly m1 = rest[r], a, m2;
-                            if (rb.x0 < R.x0) {
-                                aclip(m1, 0, R.x0, false, &a);
-                                if (a.n) { if (nn == 16) return false; next[nn++] = a; }
-                                aclip(m1, 0, R.x0, true, &m2); m1 = m2;
-                            }
-                            if (rb.x1 > R.x1) {
-                                aclip(m1, 0, R.x1, true, &a);
-                                if (a.n) { if (nn == 16) return false; next[nn++] = a; }
-                                aclip(m1, 0, R.x1, false, &m2); m1 = m2;
-                            }
-                            if (rb.y0 < R.y0) {
-                                aclip(m1, 1, R.y0, false, &a);
-                                if (a.n) { if (nn == 16) return false; next[nn++] = a; }
-                                aclip(m1, 1, R.y0, true, &m2); m1 = m2;
-                            }
-                            if (rb.y1 > R.y1) {
-                                aclip(m1, 1, R.y1, true, &a);
-                                if (a.n) { if (nn == 16) return false; next[nn++] = a; }
-                                aclip(m1, 1, R.y1, false, &m2); m1 = m2;
-                            }
-                            if (!m1.n) continue;
-                            const double ia = m1.area();
-                            if (ia > 0 && !take(m1, ia)) return false;
+                            const APoly *m1 = &pool[sl];
+                            APoly mt[2];
+                            int mi = 0;
+                            auto cut = [&](int axis, double v, bool out_ge) -> bool {
+                                const int a = fl[--nfl];
+                                aclip(*m1, axis, v, out_ge, &pool[a]);
+                                if (pool[a].n) {
+                                    if (nn == 16) return false;
+                                    const Rect ba = pool[a].box();
+                                    pbx[a] = {ba.x0, ba.y0, ba.x1, ba.y1};
+                                    next[nn++] = a;
+                                } else {
+                                    fl[nfl++] = a;
+                                }
+                                aclip(*m1, axis, v, !out_ge, &mt[mi]);
+                                m1 = &mt[mi];
+                                mi ^= 1;
+                                return true;
+                            };
+                            if (rb.x0 < R.x0 && !cut(0, R.x0, false)) return false;
+                            if (rb.x1 > R.x1 && !cut(0, R.x1, true)) return false;
+                            if (rb.y0 < R.y0 && !cut(1, R.y0, false)) return false;
+                            if (rb.y1 > R.y1 && !cut(1, R.y1, true)) return false;
+                            fl[nfl++] = sl;
+                            if (!m1->n) continue;
+                            const double ia = m1->area();
+                            if (ia > 0 && !take(*m1, ia)) return false;
                         }
                         nr = nn;
                         std::swap(rest, next);
