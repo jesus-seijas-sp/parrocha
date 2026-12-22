@@ -1978,6 +1978,8 @@ struct PatternCtx {
     struct FormTex { int S; std::vector<float, Canvas::NoInit<float>> rgba; };       // premultiplied, S×S, row 0 at the BBox top
     std::unordered_map<u64, std::shared_ptr<FormTex>> form_tex;
     std::unordered_set<u64> active;  // patterns being rendered (cycle guard)
+    double tex_scale = 1;            // texels per device pixel of the group texture being built (1 on the page)
+    int dev_tex = 0;                 // page-level groups textured in the device frame (at most 8 a page)
     // Rectangle-set conversions (samp_compile) by the exact bytes of the path (points, subpath starts, rule):
     // the same stroked shape recurs across pattern cells. Empty optional: not a rectangle set.
     std::unordered_map<std::string, std::optional<std::vector<Rect>>> rectsets;
@@ -8292,16 +8294,36 @@ private:
         if (pc_->active.count(id)) return false;
         const GState &G = g();
         int S = 8;
-        double need = 0;
+        double need = 0, dev_need = 0, lvl_os = 1;
         int qstep = 0;
         auto qsize = [](int k) { return (int(std::ceil(64.0 * std::exp2(k / 4.0))) + 7) & ~7; };
-        if (big) {
+        // A page-level group (depth 0) is rendered in the device frame instead: its texture is the device box,
+        // painted 1:1. Resampling a texture rotated by an arbitrary angle, or a quarter-octave size not equal to
+        // the device size, at ~1 texel per pixel blurs and aliases every edge (a second filter on top of the
+        // rendering's own antialiasing); its children are textured as before (rotated inside it). A page-level
+        // group is rarely drawn twice at one place, so little reuse is lost (PARROCHA_TEXDEV=1: rotated only).
+        static const int tex_dev = [] { const char *e = getenv("PARROCHA_TEXDEV"); return e ? std::atoi(e) : 2; }();
+        const bool axis = (std::fabs(G.ctm.b) < 1e-9 && std::fabs(G.ctm.c) < 1e-9) || (std::fabs(G.ctm.a) < 1e-9 && std::fabs(G.ctm.d) < 1e-9);
+        const bool dev = big && pc_->depth == 0 && pc_->dev_tex < 8 && (tex_dev >= 2 || (tex_dev == 1 && !axis));
+        double dox = 0, doy = 0;
+        if (dev) {
+            dox = std::floor(dr.x0);
+            doy = std::floor(dr.y0);
+            S = (int(std::ceil(std::fmax(dr.x1 - dox, dr.y1 - doy))) + 7) & ~7;
+            if (S > 2048) return false;
+        } else if (big) {
             // Size from the form's own scale (not the rotated device box), in quarter-octave steps.
             double sxn = std::hypot(G.ctm.a, G.ctm.b) * std::fabs(v[2] - v[0]), syn = std::hypot(G.ctm.c, G.ctm.d) * std::fabs(v[3] - v[1]);
-            need = std::fmax(64.0, std::fmax(sxn, syn));
+            static const double tex_os = [] { const char *e = getenv("PARROCHA_TEXOS"); return e ? std::atof(e) : 1.0; }();
+            static const int tex_osmin = [] { const char *e = getenv("PARROCHA_TEXOSMIN"); return e ? std::atoi(e) : 1; }();
+            // Inside a texture built `tex_scale` times finer than the device, sizes are in device pixels again.
+            dev_need = std::fmax(sxn, syn) / pc_->tex_scale;
+            static const double tex_osmax = [] { const char *e = getenv("PARROCHA_TEXOSMAX"); return e ? std::atof(e) : 1e9; }();
+            lvl_os = pc_->depth >= tex_osmin && dev_need * tex_os <= tex_osmax ? tex_os : 1.0;
+            need = std::fmax(64.0, dev_need * lvl_os);
             qstep = int(std::ceil(4.0 * std::log2(need / 64.0)));
             S = qsize(qstep);
-            if (S > 2048) return false;
+            if (S > (tex_os > 1 ? 8192 : 2048)) return false;
         } else {
             while (S < ext) S *= 2;
         }
@@ -8311,6 +8333,12 @@ private:
             for (float f : {G.fill[0], G.fill[1], G.fill[2], G.stroke[0], G.stroke[1], G.stroke[2], big ? 1.f : G.fa, big ? 1.f : G.sa})
                 k = (k ^ hf(f)) * 0x100000001B3ull;
             if (big) k = (k ^ 0xB16) * 0x100000001B3ull;
+            if (dev)
+                for (double f : {G.ctm.a, G.ctm.b, G.ctm.c, G.ctm.d, G.ctm.e - dox, G.ctm.f - doy}) {
+                    u64 u;
+                    std::memcpy(&u, &f, 8);
+                    k = (k ^ u ^ 0xDE7) * 0x100000001B3ull;
+                }
             if (knock) k = (k ^ 0x4B0) * 0x100000001B3ull;
             return k;
         };
@@ -8320,9 +8348,9 @@ private:
         // whole nested chain at both sizes. A cached neighbour is used instead when it is larger (sampled finer
         // than needed) or at most 3% short of the needed size.
         static const bool no_near = getenv("PARROCHA_NONEARTEX") != nullptr;
-        if (big && !no_near && !pc_->form_tex.count(key)) {
+        if (big && !dev && !no_near && !pc_->form_tex.count(key)) {
             const int up = qsize(qstep + 1), dn = qstep > 0 ? qsize(qstep - 1) : 0;
-            if (up <= 2048) {
+            if (up <= 8192) {
                 if (auto it = pc_->form_tex.find(key_of(up)); it != pc_->form_tex.end() && it->second->S == up) { S = up; key = key_of(up); }
             }
             if (!pc_->form_tex.count(key) && dn >= 64 && dn >= 0.97 * need) {
@@ -8336,17 +8364,21 @@ private:
         if (auto it = pc_->form_tex.find(key); it != pc_->form_tex.end()) tex = it->second;
         else {
             n_build++;
+            if (dev) pc_->dev_tex++;
             Canvas tc(S, S, true);
             tc.knockout = knock;
             double x0 = std::fmin(v[0], v[2]), x1 = std::fmax(v[0], v[2]);
             double y0 = std::fmin(v[1], v[3]), y1 = std::fmax(v[1], v[3]);
             double sx = S / (x1 - x0), sy = S / (y1 - y0);
-            Mat m{sx, 0, 0, -sy, -x0 * sx, y1 * sy};
+            Mat m = dev ? G.ctm.then(Mat{1, 0, 0, 1, -dox, -doy}) : Mat{sx, 0, 0, -sy, -x0 * sx, y1 * sy};
             auto data = doc_.stream_data_shared(xo);  // decoded once: a form is often textured at several sizes or colours
             auto fres = doc_.get(xo, st_.intern("Resources"));
             if (data) {
                 pc_->active.insert(id);
                 pc_->depth++;
+                const double ts0 = pc_->tex_scale;
+                if (dev) pc_->tex_scale = 1;
+                else if (big) pc_->tex_scale = lvl_os;
                 Interp sub(doc_, tc, pc_, m);
                 double bb[4] = {x0, y0, x1, y1};
                 GState base = G;
@@ -8354,6 +8386,7 @@ private:
                 if (big) { base.fa = base.sa = 1; base.bm = 0; }
                 (void)sub.run_tile(Bytes{data->data(), data->size()}, fres && fres->is(Kind::Dict) ? *fres : parent_res, m, bb,
                                    nullptr, &base);
+                pc_->tex_scale = ts0;
                 pc_->depth--;
                 pc_->active.erase(id);
             }
@@ -8394,7 +8427,7 @@ private:
         double x0 = std::fmin(v[0], v[2]), x1 = std::fmax(v[0], v[2]);
         double y0 = std::fmin(v[1], v[3]), y1 = std::fmax(v[1], v[3]);
         double sx = S / (x1 - x0), sy = S / (y1 - y0);
-        Mat d2t = inv.then(Mat{sx, 0, 0, -sy, -x0 * sx, y1 * sy});
+        Mat d2t = dev ? Mat{1, 0, 0, 1, -dox, -doy} : inv.then(Mat{sx, 0, 0, -sy, -x0 * sx, y1 * sy});
         path_.clear();
         path_.move({v[0], v[1]});
         path_.line({v[2], v[1]});
@@ -8405,7 +8438,41 @@ private:
         path_.clear();
         SpanMask mk = rasterize(scratch_, Rule::NonZero, cv_.w, cv_.h);
         const PatternCtx::FormTex &T = *tex;
+        static const int tex_ns = [] { const char *e = getenv("PARROCHA_TEXNS"); return e ? std::atoi(e) : 2; }();
+        static const bool tex_bil = getenv("PARROCHA_TEXBIL") != nullptr;
+        auto shader_n = [&](int y, int xa, int xb, float *out) {
+            const int n = tex_ns;
+            const int S1 = T.S - 1;
+            const double S1d = double(S1);
+            auto ix = [S1d](double v) { return int(v > 0 ? (v < S1d ? v : S1d) : 0.0); };
+            for (int x = xa; x < xb; x++, out += 4) {
+                float a[4] = {0, 0, 0, 0};
+                for (int j = 0; j < n; j++)
+                    for (int i = 0; i < n; i++) {
+                        Pt q = d2t.apply({x + (i + 0.5) / n, y + (j + 0.5) / n});
+                        if (tex_bil) {
+                            double u = q.x - 0.5, v = q.y - 0.5;
+                            double fu = std::floor(u), fv = std::floor(v);
+                            int u0 = int(fu), v0 = int(fv);
+                            float wu = float(u - fu), wv = float(v - fv);
+                            for (int dj = 0; dj < 2; dj++)
+                                for (int di = 0; di < 2; di++) {
+                                    int uu = u0 + di, vv = v0 + dj;
+                                    if (uu < 0 || vv < 0 || uu > S1 || vv > S1) continue;
+                                    float w = (di ? wu : 1 - wu) * (dj ? wv : 1 - wv);
+                                    const float *p = T.rgba.data() + (size_t(vv) * size_t(T.S) + size_t(uu)) * 4;
+                                    for (int k = 0; k < 4; k++) a[k] += p[k] * w;
+                                }
+                            continue;
+                        }
+                        const float *p = T.rgba.data() + (size_t(ix(q.y)) * size_t(T.S) + size_t(ix(q.x))) * 4;
+                        for (int k = 0; k < 4; k++) a[k] += p[k];
+                    }
+                for (int k = 0; k < 4; k++) out[k] = a[k] / float(n * n);
+            }
+        };
         auto shader = [&](int y, int xa, int xb, float *out) {
+            if (tex_ns != 2) return shader_n(y, xa, xb, out);
             // The 4 sample positions of pixel xa, stepped by the matrix's x column for each next pixel.
             Pt q[4];
             for (int j = 0; j < 2; j++)
@@ -8645,6 +8712,250 @@ private:
         const bool trc = getenv("PARROCHA_TRAZA") != nullptr;
         auto clk = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
         double ti0 = clk();
+        // Exact box filter for large axis-aligned downscaled device images (gray or RGB, 8-bit, streamed): every
+        // decoded byte goes into the device pixel(s) its sample overlaps, weighted by the overlapped fraction of the
+        // sample (16-bit fixed point, so sums are integers: exact and independent of delivery order). Each sample
+        // overlaps at most 2 pixels a way. Accumulated per output row under striped locks, from per-delivery
+        // partial sums; no buffer of the source. Opt-in (PARROCHA_IMGBOX=1): on pdf-arena's gigapixel it costs
+        // ~0.2 s of 1.5 s (resolving every window marker of the parallel inflate, ~15% of its output), for a
+        // difference to the reference of 0.000 instead of 1.47 (the 4×4 point sampler below: moiré).
+        static const bool img_box = getenv("PARROCHA_IMGBOX") != nullptr;
+        if (img_box && direct && (nc == 1 || nc == 3) && u64(IW) * u64(nc) * u64(IH) > (u64(256) << 20) &&
+            g().ctm.b == 0 && g().ctm.c == 0 && std::fabs(g().ctm.a) * 2 <= double(IW) && std::fabs(g().ctm.d) * 2 <= double(IH)) {
+            auto sp = doc_.filter_specs(xo);
+            const StreamInfo &si = st_.stream(xo);
+            Bytes f = doc_.file();
+            if (sp && sp->size() == 1 && (*sp)[0].name == st_.intern("FlateDecode") && (*sp)[0].predictor <= 1 && si.offset < f.n) {
+                const Mat &M = g().ctm;
+                // Per source column (row): first device pixel (relative to the window, -1 / w when outside) and
+                // the share (of 65536) of the sample in it; the rest goes to the next pixel.
+                struct Cut { i32 p; u32 q; };
+                auto cuts = [](i64 n, double scale, double off, int lo, int len) {
+                    std::vector<Cut> v(static_cast<size_t>(n));
+                    for (i64 i = 0; i < n; i++) {
+                        double a = scale * double(i) / double(n) + off, b = scale * double(i + 1) / double(n) + off;
+                        if (a > b) std::swap(a, b);
+                        a -= lo; b -= lo;
+                        double fp = std::floor(a);
+                        u32 q = 65536;
+                        if (fp + 1 < b) q = u32(std::lround((fp + 1 - a) / (b - a) * 65536.0));
+                        i32 p = i32(std::clamp(fp, -2.0, double(len) + 1));
+                        v[size_t(i)] = {p, q};
+                    }
+                    return v;
+                };
+                // Columns: u.x = c / IW → x = a·u.x + e. Rows: source row r spans u.y ∈ [1 − (r+1)/IH, 1 − r/IH].
+                std::vector<Cut> cc = cuts(IW, M.a, M.e, x0, w);
+                std::vector<Cut> rc = cuts(IH, -M.d, M.d + M.f, y0, h);
+                // Weight sums per device column / row (for the average and the coverage).
+                std::vector<u64> wx(size_t(w), 0), wy(size_t(h), 0);
+                auto addw = [](std::vector<u64> &W, const Cut &k, int len) {
+                    if (k.p >= 0 && k.p < len) W[size_t(k.p)] += k.q;
+                    if (k.q < 65536 && k.p + 1 >= 0 && k.p + 1 < len) W[size_t(k.p + 1)] += 65536 - k.q;
+                };
+                for (const Cut &k : cc) addw(wx, k, w);
+                for (const Cut &k : rc) addw(wy, k, h);
+                std::vector<u64> accb(size_t(w) * size_t(h) * size_t(nc), 0);
+                constexpr int NL = 256;
+                std::vector<std::mutex> locks(NL);
+                const size_t rowbytes = size_t(IW) * size_t(nc);
+                // One source row's bytes [o0, o1) (offsets in the row): column sums into the pixels they touch.
+                auto do_seg = [&](const Cut rk, size_t o0, size_t o1, auto &&get, std::vector<u64> &X) {
+                    const bool in0 = rk.p >= 0 && rk.p < h, in1 = rk.q < 65536 && rk.p + 1 >= 0 && rk.p + 1 < h;
+                    if (!in0 && !in1) return;
+                    const i64 c0 = i64(o0 / size_t(nc)), c1 = i64((o1 - 1) / size_t(nc));
+                    const int pa = std::max(0, std::min(cc[size_t(c0)].p, cc[size_t(c1)].p)), pb = std::min(w - 1, std::max(cc[size_t(c0)].p, cc[size_t(c1)].p) + 1);
+                    if (pb < pa) return;
+                    X.assign(size_t(pb - pa + 1) * size_t(nc), 0);
+                    size_t o = o0;
+                    while (o < o1) {
+                        const i64 c = i64(o / size_t(nc));
+                        const Cut k = cc[size_t(c)];
+                        if (k.q == 65536) {
+                            // A run of whole columns in pixel k.p: plain sums.
+                            i64 ce = c + 1;
+                            while (ce < IW && ce * nc < i64(o1) && cc[size_t(ce)].p == k.p && cc[size_t(ce)].q == 65536) ce++;
+                            const size_t oe = std::min(o1, size_t(ce) * size_t(nc));
+                            if (k.p >= pa && k.p <= pb) {
+                                u64 *x = X.data() + size_t(k.p - pa) * size_t(nc);
+                                if (nc == 1) {
+                                    u64 s = 0;
+                                    for (size_t j = o; j < oe; j++) s += get(j);
+                                    x[0] += s << 16;
+                                } else {
+                                    u64 s[3] = {0, 0, 0};
+                                    size_t j = o;
+                                    int ch = int(j % 3);
+                                    for (; j < oe && ch != 0; j++, ch = ch == 2 ? 0 : ch + 1) s[ch] += get(j);
+                                    for (; j + 3 <= oe; j += 3) { s[0] += get(j); s[1] += get(j + 1); s[2] += get(j + 2); }
+                                    for (; j < oe; j++, ch++) s[ch] += get(j);
+                                    for (int q = 0; q < 3; q++) x[q] += s[q] << 16;
+                                }
+                            }
+                            o = oe;
+                        } else {
+                            const size_t oe = std::min(o1, size_t(c + 1) * size_t(nc));
+                            for (; o < oe; o++) {
+                                const int ch = int(o % size_t(nc));
+                                const u64 v = get(o);
+                                if (k.p >= pa && k.p <= pb) X[size_t(k.p - pa) * size_t(nc) + size_t(ch)] += v * k.q;
+                                if (k.p + 1 >= pa && k.p + 1 <= pb) X[size_t(k.p + 1 - pa) * size_t(nc) + size_t(ch)] += v * (65536 - k.q);
+                            }
+                        }
+                    }
+                    auto add_row = [&](int py, u64 wq) {
+                        std::lock_guard<std::mutex> lk(locks[size_t(py) % NL]);
+                        u64 *a = accb.data() + (size_t(py) * size_t(w) + size_t(pa)) * size_t(nc);
+                        for (size_t i = 0; i < X.size(); i++) a[i] += X[i] * wq >> 16;
+                    };
+                    if (in0) add_row(rk.p, rk.q);
+                    if (in1) add_row(rk.p + 1, 65536 - rk.q);
+                };
+                // Whole source rows (the rest of a band's rows, ~all of them) are summed column-wise per thread
+                // into a row of u32 for the output row they fall in (vectorised: no per-byte bookkeeping), and
+                // that row is reduced to pixels only when the thread moves to another output row, or at the end.
+                struct BandAcc { int band = -1; size_t lo = SIZE_MAX, hi = 0; std::vector<u32> buf; std::vector<u64> X; };
+                std::vector<std::unique_ptr<BandAcc>> bands;
+                std::mutex bands_mu;
+                static std::atomic<u64> box_gen{0};
+                const u64 gen = ++box_gen;
+                auto mine = [&]() -> BandAcc & {
+                    static thread_local BandAcc *a = nullptr;
+                    static thread_local u64 a_gen = 0;
+                    if (a_gen != gen) {
+                        auto n = std::make_unique<BandAcc>();
+                        n->buf.assign(rowbytes, 0);
+                        a = n.get();
+                        a_gen = gen;
+                        std::lock_guard<std::mutex> lk(bands_mu);
+                        bands.push_back(std::move(n));
+                    }
+                    return *a;
+                };
+                auto flush = [&](BandAcc &A) {
+                    if (A.band >= 0 && A.lo < A.hi) {
+                        const u32 *b = A.buf.data();
+                        do_seg(Cut{A.band, 65536}, A.lo, A.hi, [b](size_t o) -> u32 { return b[o]; }, A.X);
+                        std::memset(A.buf.data() + A.lo, 0, (A.hi - A.lo) * sizeof(u32));
+                    }
+                    A.lo = SIZE_MAX;
+                    A.hi = 0;
+                };
+                auto put = [&](u64 pos, size_t n, auto &&get, auto &&vadd) {
+                    static thread_local std::vector<u64> X;
+                    u64 end = pos + n;
+                    for (i64 r = i64(pos / rowbytes); r < IH && u64(r) * rowbytes < end; r++) {
+                        const u64 rb = u64(r) * rowbytes;
+                        const size_t o0 = size_t(std::max(pos, rb) - rb), o1 = size_t(std::min<u64>(end, rb + rowbytes) - rb);
+                        if (o1 <= o0) continue;
+                        const Cut rk = rc[size_t(r)];
+                        if (rk.q == 65536) {
+                            if (rk.p < 0 || rk.p >= h) continue;
+                            BandAcc &A = mine();
+                            if (A.band != rk.p) { flush(A); A.band = rk.p; }
+                            vadd(A.buf.data() + o0, size_t(rb + o0 - pos), o1 - o0);
+                            A.lo = std::min(A.lo, o0);
+                            A.hi = std::max(A.hi, o1);
+                        } else {
+                            do_seg(rk, o0, o1, [&](size_t o) -> u32 { return get(rb + o - pos); }, X);
+                        }
+                    }
+                };
+                std::function<void(u64, const u8 *, size_t)> deliver_b = [&](u64 pos, const u8 *p, size_t n) {
+                    put(pos, n, [p](u64 k) -> u32 { return p[k]; }, [p](u32 *d, size_t at, size_t m) {
+                        const u8 *q = p + at;
+                        for (size_t i = 0; i < m; i++) d[i] += q[i];
+                    });
+                };
+                std::function<void(u64, const u16 *, size_t, const u8 *)> deliver_b16 = [&](u64 pos, const u16 *p, size_t n, const u8 *win) {
+#if defined(__AVX2__)
+                    // The window, padded for 4-byte gathers (markers index at most 32767 bytes into it).
+                    static thread_local std::vector<u8> wpad;
+                    wpad.resize(32768 + 4);
+                    std::memcpy(wpad.data(), win, 32768);
+                    const int *wp = reinterpret_cast<const int *>(wpad.data());
+#endif
+                    put(pos, n, [p, win](u64 k) -> u32 { const u16 v = p[k]; return v < 256 ? v : win[v - 256]; }, [&, p, win](u32 *d, size_t at, size_t m) {
+                        const u16 *q = p + at;
+                        size_t i = 0;
+#if defined(__AVX2__)
+                        const __m256i hi8 = _mm256_set1_epi16(short(0xFF00)), c255 = _mm256_set1_epi32(255), c256 = _mm256_set1_epi32(256),
+                                      cff = _mm256_set1_epi32(0xFF);
+                        auto resolve = [&](__m256i v32) {  // markers (≥ 256) to their window byte
+                            const __m256i mk = _mm256_cmpgt_epi32(v32, c255);
+                            const __m256i idx = _mm256_and_si256(_mm256_sub_epi32(v32, c256), mk);
+                            const __m256i gb = _mm256_and_si256(_mm256_i32gather_epi32(wp, idx, 1), cff);
+                            return _mm256_blendv_epi8(v32, gb, mk);
+                        };
+                        for (; i + 16 <= m; i += 16) {
+                            const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(q + i));
+                            __m256i lo = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(v)), hi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(v, 1));
+                            if (!_mm256_testz_si256(v, hi8)) {  // a window reference among them
+                                lo = resolve(lo);
+                                hi = resolve(hi);
+                            }
+                            __m256i *o = reinterpret_cast<__m256i *>(d + i);
+                            _mm256_storeu_si256(o, _mm256_add_epi32(_mm256_loadu_si256(o), lo));
+                            _mm256_storeu_si256(o + 1, _mm256_add_epi32(_mm256_loadu_si256(o + 1), hi));
+                        }
+#endif
+                        for (; i < m; i++) d[i] += q[i] < 256 ? q[i] : win[q[i] - 256];
+                    });
+                };
+                Bytes raw = f.sub(size_t(si.offset), size_t(std::min<u64>(si.length, f.n - si.offset)));
+                unsigned nt = std::max(1u, std::min(64u, cpu_count()));
+                bool ok = !getenv("PARROCHA_NOPINFLATE") && inflate_parallel(raw, nt, deliver_b, nullptr, true, nullptr, 0, &deliver_b16);
+                if (!ok) {
+                    for (auto &a : bands) { a->band = -1; a->lo = SIZE_MAX; a->hi = 0; std::fill(a->buf.begin(), a->buf.end(), 0); }
+                    std::fill(accb.begin(), accb.end(), 0);
+                    u64 pos = 0;
+                    std::function<void(const u8 *, size_t)> sink = [&](const u8 *p, size_t n) { deliver_b(pos, p, n); pos += n; };
+                    inflate(raw, 0, 0, &sink);
+                }
+                for (auto &a : bands) flush(*a);
+                if (trc) fprintf(stderr, "image %lldx%lld: box-filtered (parallel %d) at %.3fs\n", (long long)IW, (long long)IH, int(ok), clk() - ti0);
+                // Average, Decode, to RGB. Pixels the image covers whole are drawn as an image; the ones on its
+                // edge, as a mask with their coverage (so they mix with what is under them, like the box filter).
+                const double fx = double(IW) / std::fabs(M.a) * 65536.0, fy = double(IH) / std::fabs(M.d) * 65536.0;
+                std::vector<float> img(size_t(w) * size_t(h) * 3);
+                std::vector<u8> valid(size_t(w) * size_t(h));
+                SpanMask edge;
+                edge.y0 = y0;
+                edge.h = h;
+                edge.row.resize(size_t(h) + 1);
+                for (int py = 0; py < h; py++) {
+                    edge.row[size_t(py)] = u32(edge.spans.size());
+                    for (int px = 0; px < w; px++) {
+                        const size_t i = size_t(py) * size_t(w) + size_t(px);
+                        const double W = double(wx[size_t(px)]) * double(wy[size_t(py)]);
+                        const double cov = W / (fx * fy);
+                        valid[i] = cov > 0.9999;
+                        if (cov <= 1e-6) continue;
+                        if (!valid[i]) edge.spans.push_back({x0 + px, x0 + px + 1, float(cov)});
+                        float v[3];
+                        for (int k = 0; k < nc; k++) v[k] = dlo[k] + dsc[k] * float(double(accb[i * size_t(nc) + size_t(k)]) * 65536.0 / W / 255.0);
+                        if (nc == 1) v[1] = v[2] = v[0];
+                        for (int k = 0; k < 3; k++) img[i * 3 + size_t(k)] = v[k];
+                    }
+                }
+                edge.row[size_t(h)] = u32(edge.spans.size());
+                cv_.blend = g().bm;
+                cv_.img_alpha = g().fa;
+                cv_.paint_image(x0, y0, w, h, img.data(), valid.data(), clip);
+                if (!edge.spans.empty()) {
+                    auto shader = [&](int y, int xa, int xb, float *out) {
+                        for (int x = xa; x < xb; x++, out += 4) {
+                            const float *c = img.data() + (size_t(y - y0) * size_t(w) + size_t(x - x0)) * 3;
+                            out[0] = c[0]; out[1] = c[1]; out[2] = c[2]; out[3] = 1;
+                        }
+                    };
+                    cv_.paint_shader(edge, shader, g().fa, clip);
+                }
+                cv_.blend = 0;
+                cv_.img_alpha = 1;
+                return true;
+            }
+        }
         // Samples: source (row, col) for each of the 16 sub-positions of every pixel, bucketed by row.
         const size_t npx = size_t(w) * size_t(h);
         std::vector<u32> cnt(size_t(IH) + 1, 0);
