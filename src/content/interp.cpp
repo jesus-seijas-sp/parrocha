@@ -1765,7 +1765,7 @@ public:
             return;
         }
         if (r.kind == 5) {
-            paint_polys_rest(b.fpolys[r.a], Rule(c.rule), c.col, c.alpha, b.clips[c.clip]);
+            paint_polys_rest(b.fpolys[r.a], Rule(c.rule), c.col, c.alpha, b.clips[c.clip], &b.fpolys[r.a]);  // used once
             return;
         }
         if (r.kind == 2) {
@@ -1792,9 +1792,20 @@ public:
             const PCmd &c = b.cmds[i];
             PBatch::Prep &r = b.prep[i];
             if (c.kind == PCmd::PathFill) {
-                tpath.verbs.assign(b.verbs.begin() + c.s0, b.verbs.begin() + c.s0 + c.ns);
-                tpath.pts.assign(b.pts.begin() + c.a, b.pts.begin() + c.a + c.n);
+                // A path that is the whole batch is flattened in place (borrowed, then given back): no copy.
+                const bool whole = c.a == 0 && c.n == b.pts.size() && c.s0 == 0 && c.ns == b.verbs.size();
+                if (whole) {
+                    tpath.verbs.swap(b.verbs);
+                    tpath.pts.swap(b.pts);
+                } else {
+                    tpath.verbs.assign(b.verbs.begin() + c.s0, b.verbs.begin() + c.s0 + c.ns);
+                    tpath.pts.assign(b.pts.begin() + c.a, b.pts.begin() + c.a + c.n);
+                }
                 flatten(tpath, c.m, tol(), tmp);
+                if (whole) {
+                    tpath.verbs.swap(b.verbs);
+                    tpath.pts.swap(b.pts);
+                }
             } else if (c.kind == PCmd::Fill) {
                 tmp.pts.assign(b.pts.begin() + c.a, b.pts.begin() + c.a + c.n);
                 tmp.starts.assign(b.starts.begin() + c.s0, b.starts.begin() + c.s0 + c.ns);
@@ -4575,7 +4586,8 @@ private:
         }
         return false;
     }
-    void paint_polys_rest(const Polys &p, Rule rule, const float col[3], float alpha, const std::shared_ptr<SpanMask> &clip) {
+    // take: p itself, which the canvas may keep (moved) instead of copying it.
+    void paint_polys_rest(const Polys &p, Rule rule, const float col[3], float alpha, const std::shared_ptr<SpanMask> &clip, Polys *take = nullptr) {
         if (rect_mask(p, small_m_)) {
             if (op_prof_) rect_hits_++;
             // A rectangle continuing a run of its colour goes with the run (abutting edges join without a seam).
@@ -4591,7 +4603,8 @@ private:
         if (op_prof_ && p.subpaths() == 1 && p.sub(0).size() <= 5 && rect_miss_print_++ < 2) {
             for (const Pt &q : p.sub(0)) fprintf(stderr, "  miss pt %.17g %.17g\n", q.x, q.y);
         }
-        cv_.fill(p, rule, col, alpha, clip);
+        if (take) cv_.fill(std::move(*take), rule, col, alpha, clip);
+        else cv_.fill(p, rule, col, alpha, clip);
     }
 
     // One axis-aligned rectangle (4 or 5 points): exact area coverage without scan conversion.

@@ -2,6 +2,7 @@
 #include "../base/pool.hpp"
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <thread>
 
 #include <algorithm>
@@ -15,6 +16,9 @@
 
 namespace parrocha {
 namespace {
+
+// PARROCHA_NOSTEEP4=1: the walk's batched steep runs off (Acc::queue).
+const bool no_steep4 = getenv("PARROCHA_NOSTEEP4") != nullptr;
 
 struct Cell {
     i32 x;
@@ -77,8 +81,137 @@ struct Acc {
             double t0 = ts[k], t1 = ts[k + 1];
             double px = std::clamp(ax + (bx - ax) * t0, 0.0, W), py = ay + (by - ay) * t0;
             double qx = std::clamp(ax + (bx - ax) * t1, 0.0, W), qy = ay + (by - ay) * t1;
+            if (nt == 2 && queue(px, py, qx, qy, dir)) return;
+            flush();
             seg(px, py, qx, qy, dir);
         }
+    }
+
+    // Steep runs, four edges at a time. A long steep edge spends its time in the dense loop of seg(), one row after
+    // another, each row's x waiting on the last (add, then clamp). Four consecutive edges that share rows instead
+    // step together, row by row in path order, so their chains overlap and their arithmetic vectorises. Every cell
+    // still takes its additions in the order of the path: an edge adds to a cell once per row, and at each row the
+    // four edges add in their order; rows outside the shared ones run edge by edge, as in seg(). Only edges whose
+    // x stays a pixel or two inside the canvas qualify (no clamp to drop), so each value is computed exactly as
+    // seg() computes it: the same image.
+    struct Run {
+        double px, py, qx, qy, dir, dxdy, x;
+        int ystart, yend, ya, yb;
+    };
+    Run q_[4];
+    int nq_ = 0;
+    bool batch = false;  // set by the walk for big dense paths
+
+    bool queue(double px, double py, double qx, double qy, double dir) {
+        if (!batch || !stride) return false;
+        if (qy <= py) return true;  // adds nothing (as seg())
+        Run r{px, py, qx, qy, dir, (qx - px) / (qy - py), px, std::max(0, int(std::floor(py))), std::min(h, int(std::ceil(qy))), 0, 0};
+        r.ya = std::max(0, int(std::ceil(py)));
+        r.yb = std::min(r.yend, int(std::floor(qy)));
+        if (!(std::fabs(r.dxdy) < 1) || r.yb - r.ya < 8 || !(std::fmin(px, qx) >= 1) || !(std::fmax(px, qx) <= W - 2)) return false;
+        q_[nq_++] = r;
+        if (nq_ == 4) run4();
+        return true;
+    }
+
+    // The queued edges, in order (before any edge that does not queue).
+    void flush() {
+        for (int k = 0; k < nq_; k++) seg(q_[k].px, q_[k].py, q_[k].qx, q_[k].qy, q_[k].dir);
+        nq_ = 0;
+    }
+
+    void run4() {
+        nq_ = 0;
+        int Y0 = 0, Y1 = h;
+        for (const Run &r : q_) Y0 = std::max(Y0, r.ya), Y1 = std::min(Y1, r.yb);
+        if (Y1 - Y0 < 4) {
+            for (const Run &r : q_) seg(r.px, r.py, r.qx, r.qy, r.dir);
+            return;
+        }
+        for (Run &r : q_) seg_rows(r, r.ystart, Y0);
+        double x[4], dd[4], dir[4];
+        for (int k = 0; k < 4; k++) x[k] = q_[k].x, dd[k] = q_[k].dxdy, dir[k] = q_[k].dir;
+        for (int y = Y0; y < Y1; y++) {
+            float *rb = dp + size_t(y) * stride;
+            float v0[4], v1[4], v2[4];
+            int xi[4];
+            for (int k = 0; k < 4; k++) {  // seg()'s dense steep row, both cases computed, one kept
+                double xnext = x[k] + dd[k];  // stays in [1, W - 2]: the clamp is a no-op
+                double x0 = std::min(x[k], xnext), x1 = std::max(x[k], xnext);
+                double x0f = std::floor(x0);
+                double xmf = 0.5 * (x[k] + xnext) - x0f;
+                double s = 1.0 / (x1 - x0);
+                double x0fr = x0 - x0f;
+                double a0 = 0.5 * s * (1 - x0fr) * (1 - x0fr);
+                double c1 = std::ceil(x1);
+                double x1f = x1 - c1 + 1;
+                double am = 0.5 * s * x1f * x1f;
+                const bool two = c1 <= x0f + 1;
+                v0[k] = two ? float(dir[k] - dir[k] * xmf) : float(dir[k] * a0);
+                v1[k] = two ? float(dir[k] * xmf) : float(dir[k] * (1 - a0 - am));
+                v2[k] = two ? 0.f : float(dir[k] * am);  // + 0 leaves a cell as it is (a cell is never -0)
+                xi[k] = int(x0f);
+                x[k] = xnext;
+            }
+            // The four edges mostly share their cells (a needle's two sides, its neighbour's): adding them one after
+            // the other in memory chains each cell's load on the last store. Within a 4-cell window their sums are
+            // taken in registers, in the same order (+ 0 where an edge adds nothing), and stored once.
+            const int base = std::min(std::min(xi[0], xi[1]), std::min(xi[2], xi[3]));
+            if (std::max(std::max(xi[0], xi[1]), std::max(xi[2], xi[3])) - base <= 1) {
+                float *row = rb + base;
+                float w0 = row[0], w1 = row[1], w2 = row[2], w3 = row[3];
+                for (int k = 0; k < 4; k++) {
+                    const bool o = xi[k] != base;
+                    w0 += o ? 0.f : v0[k];
+                    w1 += o ? v0[k] : v1[k];
+                    w2 += o ? v1[k] : v2[k];
+                    w3 += o ? v2[k] : 0.f;
+                }
+                row[0] = w0, row[1] = w1, row[2] = w2, row[3] = w3;
+            } else {
+                for (int k = 0; k < 4; k++) {
+                    float *row = rb + xi[k];
+                    row[0] += v0[k];
+                    row[1] += v1[k];
+                    row[2] += v2[k];
+                }
+            }
+        }
+        for (int k = 0; k < 4; k++) q_[k].x = x[k];
+        for (Run &r : q_) seg_rows(r, Y1, r.yend);
+    }
+
+    // seg()'s rows [ya, yb) of a queued edge, continuing its x.
+    void seg_rows(Run &r, int ya, int yb) {
+        double x = r.x;
+        const double dxdy = r.dxdy, py = r.py, qy = r.qy, dir = r.dir;
+        for (int y = std::max(ya, r.ystart); y < yb; y++) {
+            if (y < r.ya || y >= r.yb) {
+                step(y, x, dxdy, py, qy, dir);
+                continue;
+            }
+            double xnext = std::clamp(x + dxdy, 0.0, W);
+            double x0 = std::min(x, xnext), x1 = std::max(x, xnext);
+            double x0f = std::floor(x0);
+            int x0i = int(x0f);
+            float *row = dp + size_t(y) * stride + size_t(x0i);
+            if (int(std::ceil(x1)) <= x0i + 1) {
+                double xmf = 0.5 * (x + xnext) - x0f;
+                row[0] += float(dir - dir * xmf);
+                row[1] += float(dir * xmf);
+            } else {
+                double s = 1.0 / (x1 - x0);
+                double x0fr = x0 - x0f;
+                double a0 = 0.5 * s * (1 - x0fr) * (1 - x0fr);
+                double x1f = x1 - std::ceil(x1) + 1;
+                double am = 0.5 * s * x1f * x1f;
+                row[0] += float(dir * a0);
+                row[1] += float(dir * (1 - a0 - am));
+                row[2] += float(dir * am);
+            }
+            x = xnext;
+        }
+        r.x = x;
     }
 
     void seg(double px, double py, double qx, double qy, double dir) {
@@ -87,50 +220,12 @@ struct Acc {
         double x = px;
         int yend = std::min(h, int(std::ceil(qy)));
         int ystart = std::max(0, int(std::floor(py)));
-        auto step = [&](int y) {
-            double dy = std::min(double(y + 1), qy) - std::max(double(y), py);
-            double xnext = std::clamp(x + dxdy * dy, 0.0, W);
-            double d = dy * dir;
-            double x0 = std::min(x, xnext), x1 = std::max(x, xnext);
-            double x0f = std::floor(x0);
-            int x0i = int(x0f);
-            int x1i = int(std::ceil(x1));
-            if (x1i <= x0i + 1) {
-                double xmf = 0.5 * (x + xnext) - x0f;
-                put(y, x0i, d - d * xmf);
-                put(y, x0i + 1, d * xmf);
-            } else {
-                double s = 1.0 / (x1 - x0);
-                double x0fr = x0 - x0f;
-                double a0 = 0.5 * s * (1 - x0fr) * (1 - x0fr);
-                double x1f = x1 - std::ceil(x1) + 1;
-                double am = 0.5 * s * x1f * x1f;
-                put(y, x0i, d * a0);
-                if (x1i == x0i + 2) {
-                    put(y, x0i + 1, d * (1 - a0 - am));
-                } else {
-                    double a1 = s * (1.5 - x0fr);
-                    put(y, x0i + 1, d * (a1 - a0));
-                    if (ddp && x1i - x0i > 10) {
-                        float *dr = ddp + size_t(y) * stride;
-                        dr[x0i + 2] += float(d * s);
-                        dr[x1i - 1] -= float(d * s);
-                    } else {
-                        for (int xi = x0i + 2; xi < x1i - 1; xi++) put(y, xi, d * s);
-                    }
-                    double a2 = a1 + double(x1i - x0i - 3) * s;
-                    put(y, x1i - 1, d * (1 - a2 - am));
-                }
-                put(y, x1i, d * am);
-            }
-            x = xnext;
-        };
         int y = ystart;
         // Dense steep runs: whole rows (dy = 1) whose x moves less than one pixel put two or three cells; the same
         // arithmetic as step(), without its per-row branches.
         if (stride && std::fabs(dxdy) < 1) {
             int ya = std::max(0, int(std::ceil(py))), yb = std::min(yend, int(std::floor(qy)));
-            for (; y < ya && y < yend; y++) step(y);
+            for (; y < ya && y < yend; y++) step(y, x, dxdy, py, qy, dir);
             for (; y < yb; y++) {
                 double xnext = std::clamp(x + dxdy, 0.0, W);
                 double x0 = std::min(x, xnext), x1 = std::max(x, xnext);
@@ -154,7 +249,47 @@ struct Acc {
                 x = xnext;
             }
         }
-        for (; y < yend; y++) step(y);
+        for (; y < yend; y++) step(y, x, dxdy, py, qy, dir);
+    }
+
+    // One row of an edge (y in [py, qy)), from x on; x moves on to the row's end.
+    inline void step(int y, double &x, double dxdy, double py, double qy, double dir) {
+        double dy = std::min(double(y + 1), qy) - std::max(double(y), py);
+        double xnext = std::clamp(x + dxdy * dy, 0.0, W);
+        double d = dy * dir;
+        double x0 = std::min(x, xnext), x1 = std::max(x, xnext);
+        double x0f = std::floor(x0);
+        int x0i = int(x0f);
+        int x1i = int(std::ceil(x1));
+        if (x1i <= x0i + 1) {
+            double xmf = 0.5 * (x + xnext) - x0f;
+            put(y, x0i, d - d * xmf);
+            put(y, x0i + 1, d * xmf);
+        } else {
+            double s = 1.0 / (x1 - x0);
+            double x0fr = x0 - x0f;
+            double a0 = 0.5 * s * (1 - x0fr) * (1 - x0fr);
+            double x1f = x1 - std::ceil(x1) + 1;
+            double am = 0.5 * s * x1f * x1f;
+            put(y, x0i, d * a0);
+            if (x1i == x0i + 2) {
+                put(y, x0i + 1, d * (1 - a0 - am));
+            } else {
+                double a1 = s * (1.5 - x0fr);
+                put(y, x0i + 1, d * (a1 - a0));
+                if (ddp && x1i - x0i > 10) {
+                    float *dr = ddp + size_t(y) * stride;
+                    dr[x0i + 2] += float(d * s);
+                    dr[x1i - 1] -= float(d * s);
+                } else {
+                    for (int xi = x0i + 2; xi < x1i - 1; xi++) put(y, xi, d * s);
+                }
+                double a2 = a1 + double(x1i - x0i - 3) * s;
+                put(y, x1i - 1, d * (1 - a2 - am));
+            }
+            put(y, x1i, d * am);
+        }
+        x = xnext;
     }
 };
 
@@ -170,16 +305,10 @@ struct Acc {
 // directions: a sliver lying along one direction, which its lines may miss, is crossed by those of the other.
 //
 // Over the canvas rows [y0, y0 + H) of width W; writes GU and GS, averaged over the lines, to gu_out/gs_out (H rows
-// of W, the rows' share then the columns').
-void union_lines(const Polys &p, int y0, int H, int W, float *gu_out, float *gs_out) {
-    static const int L = [] {
-        const char *e = getenv("PARROCHA_UNIONLINES");
-        int l = 1;  // a power of two up to 16 (a band is 16 lines)
-        while (e && l < 16 && 2 * l <= atoi(e)) l *= 2;
-        return l;
-    }();
-    const size_t NP = p.pts.size();
-    if (NP < 2 || p.starts.empty()) return;
+// of W, zeroed: the rows' share, then finish() adds the columns'). In tasks, so that it can share one parallel loop
+// with other work (the walk, in rasterize): task(k) for every k < tasks(), each once, on any thread, taken in order
+// of k; then finish(). union_lines() runs them on their own.
+struct UnionLines {
     struct E {
         double x;   // x at line lf
         float dxl;  // its change per line (x is off by at most 1e-7 of the edge's run)
@@ -198,102 +327,12 @@ void union_lines(const Polys &p, int y0, int H, int W, float *gu_out, float *gs_
         std::vector<i32> ends;  // sorted[i].ll, compact for the bands' scans
         std::vector<u32> first;  // per line: the first edge in sorted that starts there
         bool lanes32;
+        std::vector<std::vector<E>> part;  // the preparation's chunks: their edges, their counts per first line
+        std::vector<std::vector<u32>> cnt;
     };
-    constexpr int BL = 16, TS = 6, TW = 1 << TS;  // a band is 16 lines; a tile, 64 px
-    const int C = int(std::min<size_t>(64, NP / 8192 + 1));
-    auto prep = [&](Dir &D, bool tr) {
-        D.tr = tr;
-        D.n = tr ? W : H;
-        D.w = tr ? H : W;
-        D.oy = tr ? 0.0 : double(y0);
-        D.ox = tr ? double(y0) : 0.0;
-        D.NL = i64(D.n) * L;
-        // Crossings in cells of 1/2^fb px.
-        int wb = 1;
-        while ((i64(1) << wb) < i64(D.w)) wb++;
-        D.fb = std::max(2, std::min(8, 19 - wb));
-        D.fx = std::ldexp(1.0, D.fb);
-        D.T = (D.w + TW - 1) >> TS;
-        D.nb = (D.n + BL / L - 1) / (BL / L);
-        // The edges that cross a line, in parallel chunks of the point list, each with its count per first line;
-        // then sorted by first line (counting sort, in parallel by chunk: the same order as one pass).
-        const i64 NL = D.NL;
-        const double oy = D.oy, ox = D.ox;
-        std::vector<std::vector<E>> part(static_cast<size_t>(C));
-        std::vector<std::vector<u32>> cnt(static_cast<size_t>(C));
-        std::atomic<int> nc{0};
-        Pool::get().parallel_for(int(std::min<unsigned>(cpu_count(), unsigned(C))), [&](int) {
-            for (int c; (c = nc.fetch_add(1)) < C;) {
-                const size_t i0 = NP * size_t(c) / size_t(C), i1 = NP * size_t(c + 1) / size_t(C);
-                std::vector<E> &v = part[size_t(c)];
-                std::vector<u32> &h = cnt[size_t(c)];
-                h.assign(size_t(NL), 0);
-                size_t s = size_t(std::upper_bound(p.starts.begin(), p.starts.end(), u32(i0)) - p.starts.begin());
-                s = s ? s - 1 : 0;
-                for (size_t i = i0; i < i1; i++) {
-                    while (s + 1 < p.starts.size() && p.starts[s + 1] <= i) s++;
-                    const size_t sb = p.starts[s], se = s + 1 < p.starts.size() ? p.starts[s + 1] : NP;
-                    if (i < sb || se - sb < 2) continue;
-                    const Pt &A0 = p.pts[i], &B0 = p.pts[i + 1 < se ? i + 1 : sb];  // implicit close
-                    const Pt A = tr ? Pt{A0.y - ox, A0.x} : A0, B = tr ? Pt{B0.y - ox, B0.x} : B0;
-                    if (!(std::isfinite(A.x) && std::isfinite(A.y) && std::isfinite(B.x) && std::isfinite(B.y)) || A.y == B.y)
-                        continue;
-                    const Pt &lo = A.y < B.y ? A : B, &hi = A.y < B.y ? B : A;
-                    // Lines with lo.y <= y < hi.y: a vertex shared by two edges is crossed once.
-                    double lf = std::ceil((lo.y - oy) * L - 0.5), ll = std::ceil((hi.y - oy) * L - 0.5);
-                    lf = std::max(lf, 0.0);
-                    ll = std::min(ll, double(NL));
-                    if (!(lf < ll)) continue;
-                    const double dxdy = (hi.x - lo.x) / (hi.y - lo.y), y = oy + (lf + 0.5) / L;
-                    // Swapping x and y reverses the orientation: undone, so both directions count windings alike.
-                    v.push_back({lo.x + (y - lo.y) * dxdy, float(dxdy / L), i32(lf), i32(ll), (A.y < B.y) != tr ? 1u : 0u});
-                    h[size_t(lf)]++;
-                }
-            }
-        });
-        D.first.assign(size_t(NL) + 1, 0);
-        u32 at = 0;
-        for (i64 l = 0; l < NL; l++) {  // each chunk's offset per line, in place of its count
-            D.first[size_t(l)] = at;
-            for (int c = 0; c < C; c++) {
-                const u32 k = cnt[size_t(c)][size_t(l)];
-                cnt[size_t(c)][size_t(l)] = at;
-                at += k;
-            }
-        }
-        D.first[size_t(NL)] = at;
-        D.sorted.resize(at);
-        D.ends.resize(at);
-        D.lanes32 = at < (u32(1) << 23);  // windings below 2^23: a pixel's 2^fb cells sum below 2^31
-        nc = 0;
-        Pool::get().parallel_for(int(std::min<unsigned>(cpu_count(), unsigned(C))), [&](int) {
-            for (int c; (c = nc.fetch_add(1)) < C;) {
-                std::vector<u32> &h = cnt[size_t(c)];
-                for (const E &e : part[size_t(c)]) {
-                    const u32 k = h[size_t(e.lf)]++;
-                    D.sorted[k] = e;
-                    D.ends[k] = e.ll;
-                }
-                std::vector<E>().swap(part[size_t(c)]);
-                std::vector<u32>().swap(h);
-            }
-        });
-    };
-    static const bool trace = getenv("PARROCHA_TRAZA") != nullptr;
-    auto t0 = std::chrono::steady_clock::now();
-    Dir dirs[2];
-    prep(dirs[0], false);
-    prep(dirs[1], true);
-    auto t1 = std::chrono::steady_clock::now();
-    // The columns' share, apart: rows and columns run at once, and the sum keeps the order rows + columns.
-    std::vector<float> vu(size_t(H) * size_t(W)), vs(size_t(H) * size_t(W));
-    // Bands of 16 lines (16/L rows or columns), both directions, in parallel; each band in tiles of 64 px from left
-    // to right. A band's edges are listed per tile their crossings fall in (x is monotone along an edge); then each
-    // tile's crossings go straight into the cells of the band's 16 lines (64 px: 1 MiB, in cache), which are summed
-    // from the left, each line's winding number carried into the next tile.
-    const int nt = dirs[0].nb + dirs[1].nb;
-    std::atomic<int> next{0};
-    Pool::get().parallel_for(int(std::min(cpu_count(), 32u)), [&](int) {
+    static constexpr int BL = 16, TS = 6, TW = 1 << TS;  // a band is 16 lines; a tile, 64 px
+    // A thread's buffers, reused over the bands it runs.
+    struct Scratch {
         // Per tile: the band's edges crossing in it, as indices into sorted (4 bytes a visit: a copy of the edge
         // would take hundreds of MB over the threads).
         std::vector<std::vector<u32>> tl;
@@ -304,11 +343,178 @@ void union_lines(const Polys &p, int y0, int H, int W, float *gu_out, float *gs_
         std::vector<i32> grid;
         u32 spare = 0;
         std::vector<i64> gu, gs;
+    };
+
+    const Polys &p;
+    const int y0, H, W;
+    float *gu_out, *gs_out;
+    int L = 1, C = 1, nt = 0, m2 = 0;
+    Dir dirs[2];
+    std::vector<float> vu, vs;  // the columns' share, apart: the sum keeps the order rows + columns
+    std::chrono::steady_clock::time_point t0;
+    // Progress of the preparation: stage-1 chunks left per direction, stage-2 chunks left; state: which stages
+    // are done (MID0, MID1: a direction's offsets; S2: all of stage 2) or CANCEL. Waits sleep on state.
+    std::atomic<int> s1left[2], s2left{0};
+    enum : u32 { MID0 = 1, MID1 = 2, S2 = 4, CANCEL = 8 };
+    std::atomic<u32> state{0};
+    void set(u32 bit) {
+        state.fetch_or(bit, std::memory_order_acq_rel);
+        state.notify_all();
+    }
+    bool wait(u32 bit) {  // false if cancelled first
+        for (u32 st = state.load(std::memory_order_acquire); !(st & bit); st = state.load(std::memory_order_acquire)) {
+            if (st & CANCEL) return false;
+            state.wait(st, std::memory_order_acquire);
+        }
+        return true;
+    }
+
+    UnionLines(const Polys &p_, int y0_, int H_, int W_, float *gu_out_, float *gs_out_)
+        : p(p_), y0(y0_), H(H_), W(W_), gu_out(gu_out_), gs_out(gs_out_) {
+        static const int Lc = [] {
+            const char *e = getenv("PARROCHA_UNIONLINES");
+            int l = 1;  // a power of two up to 16 (a band is 16 lines)
+            while (e && l < 16 && 2 * l <= atoi(e)) l *= 2;
+            return l;
+        }();
+        L = Lc;
+        t0 = std::chrono::steady_clock::now();
+        for (int di = 0; di < 2; di++) s1left[di] = 0;
+        const size_t NP = p.pts.size();
+        if (NP < 2 || p.starts.empty()) return;
+        C = int(std::min<size_t>(64, NP / 8192 + 1));
+        for (int di = 0; di < 2; di++) {
+            Dir &D = dirs[di];
+            const bool tr = di == 1;
+            D.tr = tr;
+            D.n = tr ? W : H;
+            D.w = tr ? H : W;
+            D.oy = tr ? 0.0 : double(y0);
+            D.ox = tr ? double(y0) : 0.0;
+            D.NL = i64(D.n) * L;
+            // Crossings in cells of 1/2^fb px.
+            int wb = 1;
+            while ((i64(1) << wb) < i64(D.w)) wb++;
+            D.fb = std::max(2, std::min(8, 19 - wb));
+            D.fx = std::ldexp(1.0, D.fb);
+            D.T = (D.w + TW - 1) >> TS;
+            D.nb = (D.n + BL / L - 1) / (BL / L);
+            D.part.resize(size_t(C));
+            D.cnt.resize(size_t(C));
+            s1left[di] = C;
+        }
+        s2left = 2 * C;
+        nt = dirs[0].nb + dirs[1].nb;
+        m2 = 2 * std::min(dirs[0].nb, dirs[1].nb);
+    }
+    // The preparation's chunks (stage 1, then 2, per direction), then the bands: task(k) for k < tasks(), taken
+    // in order (a task waits for the earlier ones it needs, which are under way). tasks_prep() of them prepare.
+    int tasks() const { return nt ? 4 * C + nt : 0; }
+    int tasks_prep() const { return nt ? 4 * C : 0; }
+    void cancel() { set(CANCEL); }
+    // False if it stopped waiting because of cancel() (the task is then not done). sc: for the bands.
+    bool task(Scratch *sc, int k) {
+        // Rows, then columns: each direction's stage-1 chunks, then its stage-2 chunks (which free the first's
+        // edge lists: the two directions' lists are not held at once).
+        if (k < 4 * C) {
+            const int di = k / (2 * C), c = k % (2 * C);
+            if (c < C) {
+                stage1(dirs[di], c);
+                if (s1left[di].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    offsets(dirs[di]);
+                    set(di ? MID1 : MID0);
+                }
+                return true;
+            }
+            if (!wait(di ? MID1 : MID0)) return false;
+            stage2(dirs[di], c - C);
+            if (s2left.fetch_sub(1, std::memory_order_acq_rel) == 1) set(S2);
+            return true;
+        }
+        if (!wait(S2)) return false;
+        run_band(*sc, k - 4 * C);
+        return true;
+    }
+
+    // The edges that cross a line, in parallel chunks of the point list, each with its count per first line
+    // (stage 1); then sorted by first line (counting sort, in parallel by chunk: the same order as one pass).
+    void stage1(Dir &D, int c) {
+        const size_t NP = p.pts.size();
+        const bool tr = D.tr;
+        const i64 NL = D.NL;
+        const double oy = D.oy, ox = D.ox;
+        const size_t i0 = NP * size_t(c) / size_t(C), i1 = NP * size_t(c + 1) / size_t(C);
+        std::vector<E> &v = D.part[size_t(c)];
+        std::vector<u32> &h = D.cnt[size_t(c)];
+        h.assign(size_t(NL), 0);
+        size_t s = size_t(std::upper_bound(p.starts.begin(), p.starts.end(), u32(i0)) - p.starts.begin());
+        s = s ? s - 1 : 0;
+        for (size_t i = i0; i < i1; i++) {
+            while (s + 1 < p.starts.size() && p.starts[s + 1] <= i) s++;
+            const size_t sb = p.starts[s], se = s + 1 < p.starts.size() ? p.starts[s + 1] : NP;
+            if (i < sb || se - sb < 2) continue;
+            const Pt &A0 = p.pts[i], &B0 = p.pts[i + 1 < se ? i + 1 : sb];  // implicit close
+            const Pt A = tr ? Pt{A0.y - ox, A0.x} : A0, B = tr ? Pt{B0.y - ox, B0.x} : B0;
+            if (!(std::isfinite(A.x) && std::isfinite(A.y) && std::isfinite(B.x) && std::isfinite(B.y)) || A.y == B.y)
+                continue;
+            const Pt &lo = A.y < B.y ? A : B, &hi = A.y < B.y ? B : A;
+            // Lines with lo.y <= y < hi.y: a vertex shared by two edges is crossed once.
+            double lf = std::ceil((lo.y - oy) * L - 0.5), ll = std::ceil((hi.y - oy) * L - 0.5);
+            lf = std::max(lf, 0.0);
+            ll = std::min(ll, double(NL));
+            if (!(lf < ll)) continue;
+            const double dxdy = (hi.x - lo.x) / (hi.y - lo.y), y = oy + (lf + 0.5) / L;
+            // Swapping x and y reverses the orientation: undone, so both directions count windings alike.
+            v.push_back({lo.x + (y - lo.y) * dxdy, float(dxdy / L), i32(lf), i32(ll), (A.y < B.y) != tr ? 1u : 0u});
+            h[size_t(lf)]++;
+        }
+    }
+    void offsets(Dir &D) {
+        const i64 NL = D.NL;
+        D.first.assign(size_t(NL) + 1, 0);
+        u32 at = 0;
+        for (i64 l = 0; l < NL; l++) {  // each chunk's offset per line, in place of its count
+            D.first[size_t(l)] = at;
+            for (int c = 0; c < C; c++) {
+                const u32 k = D.cnt[size_t(c)][size_t(l)];
+                D.cnt[size_t(c)][size_t(l)] = at;
+                at += k;
+            }
+        }
+        D.first[size_t(NL)] = at;
+        D.sorted.resize(at);
+        D.ends.resize(at);
+        D.lanes32 = at < (u32(1) << 23);  // windings below 2^23: a pixel's 2^fb cells sum below 2^31
+        if (D.tr) {
+            vu.assign(size_t(H) * size_t(W), 0.f);
+            vs.assign(size_t(H) * size_t(W), 0.f);
+        }
+    }
+    void stage2(Dir &D, int c) {
+        std::vector<u32> &h = D.cnt[size_t(c)];
+        for (const E &e : D.part[size_t(c)]) {
+            const u32 k = h[size_t(e.lf)]++;
+            D.sorted[k] = e;
+            D.ends[k] = e.ll;
+        }
+        std::vector<E>().swap(D.part[size_t(c)]);
+        std::vector<u32>().swap(h);
+    }
+
+    // Bands of 16 lines (16/L rows or columns), both directions; each band in tiles of 64 px from left to right. A
+    // band's edges are listed per tile their crossings fall in (x is monotone along an edge); then each tile's
+    // crossings go straight into the cells of the band's 16 lines (64 px: 1 MiB, in cache), which are summed from
+    // the left, each line's winding number carried into the next tile.
+    void run_band(Scratch &sc_, int k) {
+        auto &tl = sc_.tl;
+        auto &grid = sc_.grid;
+        auto &spare = sc_.spare;
+        auto &gu = sc_.gu;
+        auto &gs = sc_.gs;
         alignas(32) i32 wc[BL];  // per line: the winding number at the tile's left edge
         i64 wcl[BL];             // the same, without the 2^23 bound
         size_t ro[BL];           // per line: its row's offset in gu/gs
-        const int m2 = 2 * std::min(dirs[0].nb, dirs[1].nb);
-        for (int k; (k = next.fetch_add(1)) < nt;) {
+        {
             // The directions alternate, so both finish together.
             const int di = k < m2 ? (k & 1) : (dirs[0].nb > dirs[1].nb ? 0 : 1), band = k < m2 ? k >> 1 : (k - m2) / 1 + m2 / 2;
             const Dir &D = dirs[di];
@@ -436,14 +642,41 @@ void union_lines(const Polys &p, int y0, int H, int W, float *gu_out, float *gs_
                     os[o] = float(double(gs[q]) * sc);
                 }
         }
-    });
-    for (size_t i = 0; i < size_t(H) * size_t(W); i++) {
-        gu_out[i] += vu[i];
-        gs_out[i] += vs[i];
     }
-    if (trace)
-        fprintf(stderr, "union lines: %zu + %zu edges, prepared in %.4fs, bands %.4fs\n", dirs[0].sorted.size(), dirs[1].sorted.size(),
-                std::chrono::duration<double>(t1 - t0).count(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count());
+
+    void finish() {
+        if (!nt) return;
+        if (!(state.load() & S2)) return;  // cancelled before its bands
+        for (size_t i = 0; i < size_t(H) * size_t(W); i++) {
+            gu_out[i] += vu[i];
+            gs_out[i] += vs[i];
+        }
+        static const bool trace = getenv("PARROCHA_TRAZA") != nullptr;
+        if (trace)
+            fprintf(stderr, "union lines: %zu + %zu edges, %d chunks, %d bands, %.4fs\n", dirs[0].sorted.size(), dirs[1].sorted.size(),
+                    C, nt, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
+};
+
+void union_lines(const Polys &p, int y0, int H, int W, float *gu_out, float *gs_out) {
+    UnionLines u(p, y0, H, W, gu_out, gs_out);
+    // Stage by stage (each loop ends when its tasks are done: none waits).
+    const int C = u.C;
+    const int ends[] = {C, 2 * C, 3 * C, 4 * C, u.tasks()};
+    int k0 = 0;
+    for (int e : ends) {
+        if (e <= k0) continue;
+        std::atomic<int> next{k0};
+        Pool::get().parallel_for(int(std::min<unsigned>(cpu_count(), std::min(32u, unsigned(e - k0)))), [&](int) {
+            std::unique_ptr<UnionLines::Scratch> sc;
+            for (int k; (k = next.fetch_add(1)) < e;) {
+                if (k >= u.tasks_prep() && !sc) sc = std::make_unique<UnionLines::Scratch>();
+                u.task(sc.get(), k);
+            }
+        });
+        k0 = e;
+    }
+    u.finish();
 }
 
 // The union's coverage from the exact signed area S and the line samples GU, GS (union_lines). Where the lines
@@ -590,10 +823,10 @@ SpanMask rasterize(const Polys &p, Rule rule, int W, int H) {
     } give_back{acc};
     // Estimate the cells this path produces; above a fraction of the window area, dense accumulation wins.
     double est = 0, abs_area = 0;
-    for (size_t s = 0; s < p.subpaths(); s++) {
+    // Edges [i0, i1) of subpath s: their signed area (twice) and estimate, added to sa and est.
+    auto part_est = [&](size_t s, size_t i0, size_t i1, double &sa, double &est) {
         auto sp = p.sub(s);
-        double sa = 0;
-        for (size_t i = 0; i < sp.size(); i++) {
+        for (size_t i = i0; i < i1; i++) {
             const Pt &A = sp[i], &B = sp[i + 1 < sp.size() ? i + 1 : 0];
             sa += A.x * B.y - B.x * A.y;
             // Cells come only from the part of the edge within the window's rows, with x pinned to [0, W]
@@ -613,7 +846,36 @@ SpanMask rasterize(const Polys &p, Rule rule, int W, int H) {
             double dx = std::fabs(std::clamp(bx, 0.0, double(W)) - std::clamp(ax, 0.0, double(W)));
             if (std::isfinite(dx) && std::isfinite(dy)) est += 2 * (dx + dy) + 2;
         }
-        if (std::isfinite(sa)) abs_area += std::fabs(sa) / 2;
+    };
+    // A big path: pieces of 64k edges (within a subpath) in parallel, their sums added in order. Both sums only
+    // meet thresholds (and the trace), where regrouping their additions changes nothing. PARROCHA_NOPAREST=1: one
+    // pass.
+    static const bool no_par_est = getenv("PARROCHA_NOPAREST") != nullptr;
+    if (!no_par_est && p.pts.size() >= (size_t(1) << 18) && cpu_count() > 1) {
+        struct Piece { size_t s, i0, i1; double sa = 0, est = 0; };
+        std::vector<Piece> pcs;
+        constexpr size_t PS = size_t(1) << 16;
+        for (size_t s = 0; s < p.subpaths(); s++)
+            for (size_t i = 0, n = p.sub(s).size(); i < n; i += PS) pcs.push_back({s, i, std::min(n, i + PS)});
+        std::atomic<size_t> nxt{0};
+        Pool::get().parallel_for(int(std::min<size_t>({cpu_count(), 32u, pcs.size()})), [&](int) {
+            for (size_t k; (k = nxt.fetch_add(1)) < pcs.size();) part_est(pcs[k].s, pcs[k].i0, pcs[k].i1, pcs[k].sa, pcs[k].est);
+        });
+        double sa = 0;
+        for (size_t k = 0; k < pcs.size(); k++) {
+            est += pcs[k].est;
+            sa += pcs[k].sa;
+            if (k + 1 == pcs.size() || pcs[k + 1].s != pcs[k].s) {
+                if (std::isfinite(sa)) abs_area += std::fabs(sa) / 2;
+                sa = 0;
+            }
+        }
+    } else {
+        for (size_t s = 0; s < p.subpaths(); s++) {
+            double sa = 0;
+            part_est(s, 0, p.sub(s).size(), sa, est);
+            if (std::isfinite(sa)) abs_area += std::fabs(sa) / 2;
+        }
     }
     // LOD "dust" candidate: ≥ 10k edges enclosing ≤ 1 px² per edge (hair, needles, dust). Decided after
     // accumulation (dense mode only), see below.
@@ -654,6 +916,7 @@ SpanMask rasterize(const Polys &p, Rule rule, int W, int H) {
                     a.line(A.x, A.y, B.x, B.y);
             }
         }
+        a.flush();
     };
     // Big dense paths: row bands accumulate in parallel, each into its own rows of the buffer (every edge is
     // clipped to the band by line(); the band edge only re-derives x at its first row).
@@ -667,33 +930,14 @@ SpanMask rasterize(const Polys &p, Rule rule, int W, int H) {
         ~RT() { if (on) fprintf(stderr, "rasterize big: %s %.4fs\n", what, std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count()); }
     };
     const bool big_trace = trace && est > 2e6;
-    if (acc.stride && !noband && est > 2e6 && y1 - y0 >= 64) {  // one core too: the bands set the image
-        // A fixed band count: a band re-derives x at its first row, so the bands, not the threads, set the
-        // result; the same image whatever the core count. 16 keeps a 20-thread x86 as fast as its old 40 bands
-        // (ovillo: 8 bands +24%) and still splits evenly over 4-10 Apple cores.
-        const int nb = std::min(y1 - y0, 16);
-        std::atomic<int> next{0};
-        Pool::get().parallel_for(int(std::min(hw, 32u)), [&](int) {
-            for (int k; (k = next.fetch_add(1)) < nb;) {
-                int ya = int(i64(y1 - y0) * k / nb), yb = int(i64(y1 - y0) * (k + 1) / nb);
-                Acc b{y0 + ya, yb - ya, double(W), {}, {}, {}, acc.stride, acc.dense.data() + size_t(ya) * acc.stride};
-                if (acc.ddp) b.ddp = acc.ddp + size_t(ya) * acc.stride;
-                walk(b);
-            }
-        });
-    } else {
-        walk(acc);
-    }
-    if (big_trace) fprintf(stderr, "rasterize big: %zu edges, est %.0f cells, walk %.4fs\n", edges, est, std::chrono::duration<double>(std::chrono::steady_clock::now() - rt0).count());
-    RT rt_rest{std::chrono::steady_clock::now(), "dust check + spans", big_trace};
-    int h = acc.h;
-    std::vector<float> ugu, ugs;  // Rule::Dust: per pixel, GU and GS of union_lines
-    if (acc.stride && dust_candidate) {
-        // Dust: pieces overlap below pixel scale, so many pixels sum areas S above one layer, and min(1, |S|) would
-        // count their shared ink twice. Such a path (overlaps in at least 1 pixel in 20 it covers) gets its union
-        // followed on sample lines (union_lines); a path whose pieces only touch keeps the plain sum.
-        u64 covered = 0, unit = 0, over = 0;
-        for (int r = 0; r < h; r++) {
+    // Dust: pieces overlap below pixel scale, so many pixels sum areas S above one layer, and min(1, |S|) would
+    // count their shared ink twice. Such a path (overlaps in at least 1 pixel in 20 it covers) gets its union
+    // followed on sample lines (UnionLines); a path whose pieces only touch keeps the plain sum. The pixels are
+    // counted per row range, once its accumulation is done.
+    std::atomic<u64> covered{0}, unit{0}, over{0};
+    auto count_rows = [&](int ra, int rb) {
+        u64 c = 0, un = 0, ov = 0;
+        for (int r = ra; r < rb; r++) {
             const float *row = acc.dense.data() + size_t(r) * acc.stride;
             const float *rr = acc.ddp ? acc.ddp + size_t(r) * acc.stride : nullptr;
             double sum = 0, run = 0;
@@ -702,43 +946,144 @@ SpanMask rasterize(const Polys &p, Rule rule, int W, int H) {
                 sum += row[x] + run;
                 double a = std::fabs(sum);
                 if (a < 0.01) continue;
-                covered++;
-                if (std::fabs(a - 1) < 1e-3) unit++;
-                else if (a > 1.01) over++;
+                c++;
+                if (std::fabs(a - 1) < 1e-3) un++;
+                else if (a > 1.01) ov++;
             }
         }
-        if (covered && over * 20 > covered) {
-            rule = Rule::Dust;
+        covered += c, unit += un, over += ov;
+    };
+    auto is_dust = [&] { return covered.load() && over.load() * 20 > covered.load(); };
+    int h = acc.h;
+    std::vector<float> ugu, ugs;  // Rule::Dust: per pixel, GU and GS of union_lines
+    bool counted = false, unioned = false;
+    double union_s = 0;
+    if (acc.stride && !noband && est > 2e6 && y1 - y0 >= 64) {  // one core too: the bands set the image
+        // A fixed band count: a band re-derives x at its first row, so the bands, not the threads, set the
+        // result; the same image whatever the core count. 16 keeps a 20-thread x86 as fast as its old 40 bands
+        // (ovillo: 8 bands +24%) and still splits evenly over 4-10 Apple cores.
+        const int nb = std::min(y1 - y0, 16);
+        // A dust candidate's union (UnionLines: its preparation, then its bands) runs in the same loop, after the
+        // walk's bands: threads with no walk band left (the bands are few, and cores differ) start on it before it
+        // is known whether the path is dust; once the last walk band is counted and it is not, the rest is
+        // skipped. PARROCHA_NOUNIONOVERLAP=1: after the walk, only for dust.
+        static const bool no_overlap = getenv("PARROCHA_NOUNIONOVERLAP") != nullptr;
+        std::unique_ptr<UnionLines> un;
+        if (dust_candidate && !no_overlap) {
             auto t0 = std::chrono::steady_clock::now();
             ugu.assign(size_t(h) * size_t(W), 0.f);
             ugs.assign(size_t(h) * size_t(W), 0.f);
-            union_lines(p, y0, h, W, ugu.data(), ugs.data());
+            un = std::make_unique<UnionLines>(p, y0, h, W, ugu.data(), ugs.data());
+            union_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            counted = true;
+        }
+        const int nu = un ? un->tasks() : 0;
+        std::atomic<int> next{0}, walked{0};
+        std::atomic<int> verdict{0};  // 0 open, 1 dust, -1 not
+        Pool::get().parallel_for(int(std::min(hw, 32u)), [&](int) {
+            std::unique_ptr<UnionLines::Scratch> sc;
+            for (int k; (k = next.fetch_add(1)) < nb + nu;) {
+                if (k >= nb) {
+                    if (verdict.load(std::memory_order_acquire) < 0) break;
+                    if (k - nb >= un->tasks_prep() && !sc) sc = std::make_unique<UnionLines::Scratch>();
+                    if (!un->task(sc.get(), k - nb)) break;
+                    continue;
+                }
+                int ya = int(i64(y1 - y0) * k / nb), yb = int(i64(y1 - y0) * (k + 1) / nb);
+                Acc b{y0 + ya, yb - ya, double(W), {}, {}, {}, acc.stride, acc.dense.data() + size_t(ya) * acc.stride};
+                if (acc.ddp) b.ddp = acc.ddp + size_t(ya) * acc.stride;
+                b.batch = !no_steep4;
+                walk(b);
+                if (un) {
+                    count_rows(ya, yb);
+                    if (walked.fetch_add(1, std::memory_order_acq_rel) + 1 == nb) {
+                        const bool d = is_dust();
+                        verdict.store(d ? 1 : -1, std::memory_order_release);
+                        if (!d) un->cancel();
+                    }
+                }
+            }
+        });
+        if (un && is_dust()) {
+            un->finish();
+            unioned = true;
+        } else if (un) {
+            un.reset();
+            std::vector<float>().swap(ugu);
+            std::vector<float>().swap(ugs);
+        }
+    } else {
+        walk(acc);
+    }
+    if (big_trace) fprintf(stderr, "rasterize big: %zu edges, est %.0f cells, walk%s %.4fs\n", edges, est, counted ? " + union bands" : "",
+                           std::chrono::duration<double>(std::chrono::steady_clock::now() - rt0).count());
+    RT rt_rest{std::chrono::steady_clock::now(), "dust check + spans", big_trace};
+    if (acc.stride && dust_candidate) {
+        auto t0 = std::chrono::steady_clock::now();
+        if (!counted) count_rows(0, h);
+        if (is_dust()) {
+            rule = Rule::Dust;
+            if (!unioned) {
+                ugu.assign(size_t(h) * size_t(W), 0.f);
+                ugs.assign(size_t(h) * size_t(W), 0.f);
+                union_lines(p, y0, h, W, ugu.data(), ugs.data());
+            }
             if (trace)
-                fprintf(stderr, "dust path: %zu edges, %.1f px², %llu covered, %llu unit, %llu over; union lines %.4fs\n",
-                        edges, abs_area, (unsigned long long)covered, (unsigned long long)unit, (unsigned long long)over,
-                        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+                fprintf(stderr, "dust path: %zu edges, %.1f px², %llu covered, %llu unit, %llu over; union lines %.4fs%s\n",
+                        edges, abs_area, (unsigned long long)covered.load(), (unsigned long long)unit.load(), (unsigned long long)over.load(),
+                        union_s + std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+                        unioned ? " (with the walk: set-up only)" : "");
+        } else if (trace) {
+            fprintf(stderr, "dust candidate, not dust: %zu edges, %llu covered, %llu over%s\n", edges,
+                    (unsigned long long)covered.load(), (unsigned long long)over.load(), counted ? " (union prepared in vain)" : "");
         }
     }
     if (acc.stride) {
         m.y0 = y0;
         m.h = h;
         m.row.resize(size_t(h) + 1);
-        for (int r = 0; r < h; r++) {
-            u32 first = u32(m.spans.size());
-            m.row[size_t(r)] = first;
-            const float *row = acc.dense.data() + size_t(r) * acc.stride;
-            const float *rr = acc.ddp ? acc.ddp + size_t(r) * acc.stride : nullptr;
-            const float *cu = ugu.empty() ? nullptr : ugu.data() + size_t(r) * size_t(W);
-            const float *cs = cu ? ugs.data() + size_t(r) * size_t(W) : nullptr;
-            double sum = 0, run = 0;
-            for (i32 x = 0; x < W; x++) {
-                if (rr) run += rr[x];
-                sum += row[x] + run;
-                float a = apply_rule(cu ? union_cover(sum, cu[x], cs[x]) : sum, rule);
-                if (a <= 0.f) continue;
-                if (m.spans.size() > first && m.spans.back().x1 == x && m.spans.back().a == a) m.spans.back().x1 = x + 1;
-                else m.spans.push_back({x, x + 1, a});
+        // Rows [ra, rb) into spans (row[r]: offsets in spans, from 0).
+        auto rows_to_spans = [&](int ra, int rb, std::vector<Span> &spans, u32 *rowo) {
+            for (int r = ra; r < rb; r++) {
+                u32 first = u32(spans.size());
+                rowo[r - ra] = first;
+                const float *row = acc.dense.data() + size_t(r) * acc.stride;
+                const float *rr = acc.ddp ? acc.ddp + size_t(r) * acc.stride : nullptr;
+                const float *cu = ugu.empty() ? nullptr : ugu.data() + size_t(r) * size_t(W);
+                const float *cs = cu ? ugs.data() + size_t(r) * size_t(W) : nullptr;
+                double sum = 0, run = 0;
+                for (i32 x = 0; x < W; x++) {
+                    if (rr) run += rr[x];
+                    sum += row[x] + run;
+                    float a = apply_rule(cu ? union_cover(sum, cu[x], cs[x]) : sum, rule);
+                    if (a <= 0.f) continue;
+                    if (spans.size() > first && spans.back().x1 == x && spans.back().a == a) spans.back().x1 = x + 1;
+                    else spans.push_back({x, x + 1, a});
+                }
             }
+        };
+        // A big path: bands of rows in parallel, joined in order (rows never share a span).
+        if (est > 2e6 && h >= 64 && cpu_count() > 1 && !noband) {
+            const int nk = std::min(h / 16, 32);
+            std::vector<std::vector<Span>> sp(static_cast<size_t>(nk));
+            std::atomic<int> nxt{0};
+            Pool::get().parallel_for(int(std::min(hw, 32u)), [&](int) {
+                for (int k; (k = nxt.fetch_add(1)) < nk;) {
+                    const int ra = int(i64(h) * k / nk), rb = int(i64(h) * (k + 1) / nk);
+                    rows_to_spans(ra, rb, sp[size_t(k)], m.row.data() + ra);
+                }
+            });
+            size_t tot = 0;
+            for (const auto &v : sp) tot += v.size();
+            m.spans.reserve(tot);
+            for (int k = 0; k < nk; k++) {
+                const int ra = int(i64(h) * k / nk), rb = int(i64(h) * (k + 1) / nk);
+                const u32 base = u32(m.spans.size());
+                for (int r = ra; r < rb; r++) m.row[size_t(r)] += base;
+                m.spans.insert(m.spans.end(), sp[size_t(k)].begin(), sp[size_t(k)].end());
+            }
+        } else {
+            rows_to_spans(0, h, m.spans, m.row.data());
         }
         m.row[size_t(h)] = u32(m.spans.size());
         return m;
@@ -1192,6 +1537,13 @@ void Canvas::paint_image_rows(int x0, int y0, int iw, int ih, const float *src, 
 }
 
 void Canvas::fill(const Polys &p, Rule rule, const float color[3], float alpha, const std::shared_ptr<SpanMask> &clip) {
+    fill_(p, rule, color, alpha, clip);
+}
+void Canvas::fill(Polys &&p, Rule rule, const float color[3], float alpha, const std::shared_ptr<SpanMask> &clip) {
+    fill_(std::move(p), rule, color, alpha, clip);
+}
+template <class P>
+void Canvas::fill_(P &&p, Rule rule, const float color[3], float alpha, const std::shared_ptr<SpanMask> &clip) {
     if (!(alpha > 0.f)) return;
     // Only fills tall enough to be worth a task are queued; the rest paint now (after the queue, keeping order).
     static const bool off = getenv("PARROCHA_NOQUEUE") != nullptr;
@@ -1206,8 +1558,9 @@ void Canvas::fill(const Polys &p, Rule rule, const float color[3], float alpha, 
         paint(m, color, alpha, clip.get());
         return;
     }
-    q_.push_back(QFill{p, rule, {color[0], color[1], color[2]}, alpha, clip});
-    q_pts_ += p.pts.size();
+    const size_t np = p.pts.size();
+    q_.push_back(QFill{std::forward<P>(p), rule, {color[0], color[1], color[2]}, alpha, clip});
+    q_pts_ += np;
     if (q_.size() >= 1024 || q_pts_ >= (size_t(1) << 22)) drain();
 }
 
