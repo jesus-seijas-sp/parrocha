@@ -9,6 +9,8 @@
 // one of a later chunk's token starts, and continues from there: the output is always the sequential stream.
 // Inline images (BI) break the stateless rule: the interpreter stops the pipe there and lexes the rest itself.
 //
+// A pipe may start at a later place `start` (it is then s_0, and the cuts are at start + k*C).
+//
 // Workers stay at most `window` chunks ahead of the consumer: memory is bounded (about 56 B per token).
 #pragma once
 #include <algorithm>
@@ -30,8 +32,8 @@ public:
     // final (less than upto only when the input is complete and shorter).
     using Avail = std::function<u64(u64 upto)>;
 
-    TokenPipe(Bytes buf, Avail avail, unsigned nthreads, size_t chunk = size_t(512) << 10)
-        : buf_(buf), avail_(std::move(avail)), C_(chunk) {
+    TokenPipe(Bytes buf, Avail avail, unsigned nthreads, size_t chunk = size_t(512) << 10, u64 start = 0)
+        : buf_(buf), avail_(std::move(avail)), C_(chunk), base_(start), pos_(start) {
         window_ = std::max<size_t>(4, size_t(nthreads) * 2);
         slots_.resize(window_);
         for (auto &s : slots_) s = std::make_unique<Slot>();
@@ -111,6 +113,7 @@ private:
     Bytes buf_;
     Avail avail_;
     size_t C_, window_;
+    u64 base_ = 0;  // s_0
     std::vector<std::unique_ptr<Slot>> slots_;
     std::vector<std::thread> ths_;
     std::mutex mu_;
@@ -188,8 +191,8 @@ private:
     }
     // s_k (see the header comment) given that bytes [0, n) are final.
     u64 cut(u64 k, u64 n) const {
-        if (k == 0) return 0;
-        u64 a = k * C_;
+        if (k == 0) return std::min(base_, n);
+        u64 a = base_ + k * C_;
         if (a >= n) return n;
         u64 b = std::min<u64>(n, a + C_);
         const void *q = std::memchr(buf_.p + a, '\n', size_t(b - a));
@@ -205,7 +208,7 @@ private:
                 k = next_k_++;
             }
             // Through the next cut, plus slack for a token that crosses it.
-            const u64 want = (k + 2) * C_ + (u64(64) << 10);
+            const u64 want = base_ + (k + 2) * C_ + (u64(64) << 10);
             const u64 n = avail_(want);
             const bool complete = n < want;
             const u64 s0 = cut(k, n), s1 = cut(k + 1, n);

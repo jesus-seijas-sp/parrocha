@@ -22,6 +22,7 @@
 #include <optional>
 #include "../filter/inflate.hpp"
 #include "tokpipe.hpp"
+#include "dotpipe.hpp"
 #include <functional>
 #include <sys/mman.h>
 #include <mutex>
@@ -474,6 +475,39 @@ inline u32 opcode_rt(std::string_view s) {
     u32 v = u32(s.size()) << 24;
     for (size_t i = 0; i < s.size() && i < 3; i++) v |= u32(u8(s[i])) << (8 * i);
     return v;
+}
+
+// Parallel inflate's marker form to bytes: dst[k] = src[k] if below 256, else win[src[k] - 256] (win: 32 KiB).
+// 32 at a time: packed when none is a marker, else the markers gathered from a padded copy of the window.
+static void resolve_markers(u8 *dst, const u16 *src, size_t n, const u8 *win) {
+    size_t k = 0;
+#ifdef __AVX2__
+    const __m256i hi = _mm256_set1_epi16(short(0xFF00));
+    std::unique_ptr<u8[]> pad;  // the window and 4 bytes more: a gather reads 4 bytes at each index
+    auto res16 = [&](__m256i a) {  // 16 markers or bytes to 16 bytes (as u16)
+        const __m256i lim = _mm256_set1_epi32(255), off = _mm256_set1_epi32(256), lo8 = _mm256_set1_epi32(0xFF);
+        __m256i v0 = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(a));
+        __m256i v1 = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(a, 1));
+        const int *base = reinterpret_cast<const int *>(pad.get());
+        v0 = _mm256_and_si256(_mm256_mask_i32gather_epi32(v0, base, _mm256_sub_epi32(v0, off), _mm256_cmpgt_epi32(v0, lim), 1), lo8);
+        v1 = _mm256_and_si256(_mm256_mask_i32gather_epi32(v1, base, _mm256_sub_epi32(v1, off), _mm256_cmpgt_epi32(v1, lim), 1), lo8);
+        return _mm256_permute4x64_epi64(_mm256_packus_epi32(v0, v1), 0xD8);
+    };
+    for (; k + 32 <= n; k += 32) {
+        __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + k));
+        __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + k + 16));
+        if (!_mm256_testz_si256(_mm256_or_si256(a, b), hi)) {
+            if (!pad) {
+                pad.reset(new u8[32768 + 4]());
+                std::memcpy(pad.get(), win, 32768);
+            }
+            a = res16(a);
+            b = res16(b);
+        }
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + k), _mm256_permute4x64_epi64(_mm256_packus_epi16(a, b), 0xD8));
+    }
+#endif
+    for (; k < n; k++) dst[k] = src[k] < 256 ? u8(src[k]) : win[src[k] - 256];
 }
 
 void cmyk_rgb(const double *c, float out[3]) {
@@ -2538,6 +2572,10 @@ public:
         u64 consumed = 0;   // run()'s position, refreshed every few MB (for the inflater's backpressure)
         bool cancel = false;
         u64 seen = 0;       // run()'s cached copy of avail (UINT64_MAX once done)
+        // Set by the dot scan (dots_stream), whose many readers keep up with more inflate threads and a longer
+        // lead: the threads for parts not started yet (0: the default) and the lead over run()'s position.
+        std::atomic<unsigned> threads_hint{0};
+        std::atomic<u64> window{u64(64) << 20};
         void publish(u64 lo, u64 hi) {  // caller holds mu
             if (lo > avail) { pend[lo] = std::max(pend[lo], hi); return; }
             avail = std::max(avail, hi);
@@ -2631,10 +2669,9 @@ public:
             size_t base = 0;
             // A few threads outrun the interpreter; more would only park decoded zones in memory.
             unsigned nt = std::max(2u, std::min<unsigned>(getenv("PARROCHA_STREAM_THREADS") ? unsigned(atoi(getenv("PARROCHA_STREAM_THREADS"))) : 6u, cpu_count()));
-            const u64 WINDOW = u64(64) << 20;
             std::function<void()> pace = [fd] {
                 std::unique_lock<std::mutex> lk(fd->mu);
-                fd->cv.wait(lk, [&] { return fd->cancel || fd->avail < fd->consumed + WINDOW; });
+                fd->cv.wait(lk, [&] { return fd->cancel || fd->avail < fd->consumed + fd->window.load(); });
             };
             for (size_t i = 0; i < raws.size(); i++) {
                 if (!is_stream[i]) continue;
@@ -2650,7 +2687,24 @@ public:
                         std::lock_guard<std::mutex> lk(fd->mu);
                         fd->publish(base + pos, base + e);
                     };
-                    bool okp = inflate_parallel(raws[i], nt, deliver, nullptr, true, &pace, size_t(512) << 10);
+                    // Ranges still in marker form are resolved straight into place, a piece at a time (one pass,
+                    // vectorised, instead of a scalar pass into a scratch piece and a copy). PARROCHA_NOFEED16=1: off.
+                    std::function<void(u64, const u16 *, size_t, const u8 *)> deliver16 = [&](u64 pos, const u16 *src, size_t n, const u8 *win) {
+                        if (pos + n > room) { over = true; return; }
+                        constexpr size_t PIECE = size_t(256) << 10;
+                        for (size_t q = 0; q < n; q += PIECE) {
+                            const size_t m = std::min(PIECE, n - q);
+                            resolve_markers(B + base + pos + q, src + q, m, win);
+                            u64 e = pos + q + m, h = hi.load();
+                            while (e > h && !hi.compare_exchange_weak(h, e)) {}
+                            std::lock_guard<std::mutex> lk(fd->mu);
+                            fd->publish(base + pos + q, base + e);
+                        }
+                    };
+                    static const bool no16 = getenv("PARROCHA_NOFEED16") != nullptr;
+                    const unsigned hint = fd->threads_hint.load();
+                    bool okp = inflate_parallel(raws[i], hint ? hint : nt, deliver, nullptr, true, &pace, size_t(512) << 10,
+                                                no16 ? nullptr : &deliver16);
                     if (tr) fprintf(stderr, "streamed content part %zu: raw %zu, parallel %d, over %d, out %llu\n", i, raws[i].n, int(okp), int(over.load()), (unsigned long long)hi.load());
                     if (!okp || over) {
                         // Ranges already published are correct; the rest is not. Re-inflate sequentially over
@@ -5475,6 +5529,363 @@ private:
             cv_.paint(mk, db_.col, db_.alpha, clip.get());
         }
     }
+    // ---- stray dots in parallel (dotpipe.hpp): a streamed page that is mostly dot strokes is scanned by workers,
+    // and the dots of each batch (as above: same colour, alpha and clip) are counted per pixel instead of summed.
+    // A batch's dots all have the same ink area a (or the scan stops), so a pixel's sum is a added c times in a
+    // row from 0: the same float whatever the order the dots came in, which is what lets them be counted on any
+    // thread. Each batch is painted, in order, once its counting is done; the batch still open when the scan stops
+    // becomes db_ with exactly the sums dot_stroke would have, and run() goes on. PARROCHA_NODOTPIPE=1: off.
+    const bool no_dotpipe_ = getenv("PARROCHA_NODOTPIPE") != nullptr;
+    struct DotLayer {
+        float col[3] = {0, 0, 0};
+        float alpha = 1;
+        float area = 0;
+        std::shared_ptr<SpanMask> clip;
+        u32 *cnt = nullptr;  // W·H counts (fresh zero pages)
+        size_t bytes = 0;
+        std::atomic<u32> lo{~u32(0)}, hi{0};  // touched index range
+        std::atomic<int> pending{0};          // deposit jobs not done
+        // The touched indices (with repeats) while they are few: a layer of a few dots is then read back from
+        // them, not by scanning its whole range. Past W·H/32 of them the layer is dense and they are dropped.
+        std::mutex mu;
+        std::vector<u32> list;
+        bool dense = false;
+        ~DotLayer() { if (cnt) munmap(cnt, bytes); }
+    };
+    static bool dot_op_ok(u32 op) {
+        switch (op) {
+        case opcode("q"): case opcode("Q"): case opcode("cm"): case opcode("m"): case opcode("l"): case opcode("c"):
+        case opcode("v"): case opcode("y"): case opcode("h"): case opcode("re"): case opcode("n"): case opcode("W"):
+        case opcode("W*"): case opcode("w"): case opcode("J"): case opcode("j"): case opcode("M"): case opcode("i"):
+        case opcode("g"): case opcode("G"): case opcode("rg"): case opcode("RG"): case opcode("k"): case opcode("K"):
+        case opcode("cs"): case opcode("CS"): case opcode("sc"): case opcode("scn"): case opcode("SC"): case opcode("SCN"):
+            return true;
+        default: return false;
+        }
+    }
+    // One of dot_op_ok's operators, exactly as run() applies it (with no name: cs and CS with one are applied
+    // by the caller).
+    void dot_exec(u32 op, const double *num, int nn, size_t q_base) {
+        auto arg = [&](int i, int count) { return num[nn - count + i]; };
+        switch (op) {
+        case opcode("q"): if (gs_.size() < 4096) gs_.push_back(g()); break;
+        case opcode("Q"): if (gs_.size() > q_base) gs_.pop_back(); break;
+        case opcode("m"): if (nn >= 2) path_.move({arg(0, 2), arg(1, 2)}); break;
+        case opcode("l"): if (nn >= 2) path_.line({arg(0, 2), arg(1, 2)}); break;
+        case opcode("c"):
+            if (nn >= 6) path_.cubic({arg(0, 6), arg(1, 6)}, {arg(2, 6), arg(3, 6)}, {arg(4, 6), arg(5, 6)});
+            break;
+        case opcode("v"): if (nn >= 4) path_.cubic(path_.cur, {arg(0, 4), arg(1, 4)}, {arg(2, 4), arg(3, 4)}); break;
+        case opcode("y"):
+            if (nn >= 4) path_.cubic({arg(0, 4), arg(1, 4)}, {arg(2, 4), arg(3, 4)}, {arg(2, 4), arg(3, 4)});
+            break;
+        case opcode("h"): path_.close(); break;
+        case opcode("n"): end_path(); break;
+        case opcode("W"): pending_clip_ = 0; break;
+        case opcode("W*"): pending_clip_ = 1; break;
+        case opcode("w"): if (nn >= 1) g().ss.width = std::fabs(arg(0, 1)); break;
+        case opcode("J"): if (nn >= 1) g().ss.cap = std::clamp(int(arg(0, 1)), 0, 2); break;
+        case opcode("j"): if (nn >= 1) g().ss.join = std::clamp(int(arg(0, 1)), 0, 2); break;
+        case opcode("M"): if (nn >= 1) g().ss.miter = arg(0, 1); break;
+        case opcode("i"): break;
+        case opcode("g"): if (nn >= 1) device_color(false, 1, num, nn); break;
+        case opcode("G"): if (nn >= 1) device_color(true, 1, num, nn); break;
+        case opcode("rg"): if (nn >= 3) device_color(false, 3, num, nn); break;
+        case opcode("RG"): if (nn >= 3) device_color(true, 3, num, nn); break;
+        case opcode("k"): if (nn >= 4) device_color(false, 4, num, nn); break;
+        case opcode("K"): if (nn >= 4) device_color(true, 4, num, nn); break;
+        case opcode("sc"): case opcode("scn"): if (nn > 0) set_color(false, num, nn); break;
+        case opcode("SC"): case opcode("SCN"): if (nn > 0) set_color(true, num, nn); break;
+        case opcode("re"):
+            if (nn >= 4) {
+                double x = arg(0, 4), y = arg(1, 4), w = arg(2, 4), h = arg(3, 4);
+                path_.move({x, y});
+                path_.line({x + w, y});
+                path_.line({x + w, y + h});
+                path_.line({x, y + h});
+                path_.close();
+            }
+            break;
+        case opcode("cm"):
+            if (nn >= 6) {
+                Mat m{arg(0, 6), arg(1, 6), arg(2, 6), arg(3, 6), arg(4, 6), arg(5, 6)};
+                Mat r = m.then(g().ctm);
+                if (r.finite()) g().ctm = r;
+            }
+            break;
+        default: break;
+        }
+    }
+    // a added c times to base, in float, as dot_stroke's sums do (past 1 the sum only matters as "at least 1").
+    static float dot_sum(float base, float a, u32 c) {
+        if (!(a > 0)) return c && a != 0 ? base + a : base;  // a is never NaN or negative here; 0 adds nothing
+        float s = base;
+        for (u32 i = 0; i < c && s < 1.f; i++) s += a;
+        return s;
+    }
+    // Counts n dots (user-space points P) of a layer, through m (the dots' CTM); any thread, with others.
+    static void dot_deposit(const Mat &m, DotLayer &L, const double *P, u32 n, int W, int H, size_t dense_at,
+                            std::vector<u32> &seen) {
+        u32 *cnt = L.cnt;
+        u32 lo = ~u32(0), hi = 0, run_i = ~u32(0), run_n = 0;
+        seen.clear();
+        for (u32 i = 0; i < n; i++) {
+            // As dot_stroke places a dot.
+            const Pt q = m.apply({P[2 * i], P[2 * i + 1]});
+            if (!(q.x >= 0 && q.x < W && q.y >= 0 && q.y < H)) continue;
+            const u32 idx = u32(std::min(H - 1, int(q.y))) * u32(W) + u32(std::min(W - 1, int(q.x)));
+            if (idx == run_i) { run_n++; continue; }  // neighbouring dots share a pixel
+            if (run_n) std::atomic_ref<u32>(cnt[run_i]).fetch_add(run_n, std::memory_order_relaxed);
+            run_i = idx;
+            run_n = 1;
+            lo = std::min(lo, idx);
+            hi = std::max(hi, idx);
+            if (seen.size() <= dense_at) seen.push_back(idx);
+        }
+        if (run_n) std::atomic_ref<u32>(cnt[run_i]).fetch_add(run_n, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(L.mu);
+            if (!L.dense && L.list.size() + seen.size() > dense_at) {
+                L.dense = true;
+                std::vector<u32>().swap(L.list);
+            }
+            if (!L.dense) L.list.insert(L.list.end(), seen.begin(), seen.end());
+        }
+        if (lo <= hi) {
+            u32 v = L.lo.load();
+            while (lo < v && !L.lo.compare_exchange_weak(v, lo)) {}
+            v = L.hi.load();
+            while (hi > v && !L.hi.compare_exchange_weak(v, hi)) {}
+        }
+    }
+    // Moves a layer's counts into hair_acc_ (zero there) as sums, leaving its counts zero; returns the touched
+    // pixels in order.
+    std::vector<u32> dot_layer_sums(DotLayer &L) {
+        std::vector<u32> touch;
+        auto take = [&](u32 i) {
+            const u32 c = L.cnt[i];
+            touch.push_back(i);
+            hair_acc_[i] = dot_sum(hair_acc_[i], L.area, c);
+            L.cnt[i] = 0;
+        };
+        if (!L.dense) {
+            std::sort(L.list.begin(), L.list.end());
+            L.list.erase(std::unique(L.list.begin(), L.list.end()), L.list.end());
+            for (u32 i : L.list) take(i);
+            L.list.clear();
+        } else {
+            const u32 lo = L.lo.load(), hi = L.hi.load();
+            for (u32 i = lo; i <= hi && lo <= hi; i++)
+                if (L.cnt[i]) take(i);
+        }
+        return touch;
+    }
+    // The layer as dot_stroke's open batch (db_ inactive before).
+    void dot_layer_to_batch(DotLayer &L) {
+        db_.active = true;
+        std::copy_n(L.col, 3, db_.col);
+        db_.alpha = L.alpha;
+        db_.clip = L.clip;
+        db_.touch = dot_layer_sums(L);
+    }
+    // Where run() goes on: 0 when the page is not one for the scan (nothing done), else the place the scan
+    // stopped at (the content's end when it got there), with every dot before it painted or in db_.
+    u64 dots_stream(Bytes content, const Obj &res, size_t q_base) {
+        Feed *f = feed_.get();
+        if (no_dotpipe_ || no_dots_ || no_hair_ || nested_ || rec_ || db_.active || tb_.active || oc_hidden_ ||
+            !path_.verbs.empty() || pending_clip_ >= 0 || cv_.w <= 0 || cv_.h <= 0 ||
+            size_t(cv_.w) * size_t(cv_.h) > (size_t(16) << 20))
+            return 0;
+        const bool tr = getenv("PARROCHA_TRAZA") != nullptr;
+        const auto t0 = std::chrono::steady_clock::now();
+        auto since = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+        TokenPipe::Avail av = [f](u64 upto) -> u64 {
+            std::unique_lock<std::mutex> lk(f->mu);
+            f->cv.wait(lk, [&] { return f->done || f->avail >= upto || f->cancel; });
+            return f->done ? f->final_n : f->avail;
+        };
+        // Only if the first 64 KiB are nothing but numbers, names and the scan's operators, a quarter of them S.
+        {
+            const u64 PROBE = u64(64) << 10;
+            const u64 n = av(PROBE), m = std::min(n, PROBE);
+            Lexer lx(Bytes{content.p, size_t(m)});
+            u64 kws = 0, ss = 0;
+            for (;;) {
+                Token t = lx.next();
+                if (t.t == Tok::End || (lx.pos() >= m && n > m)) break;  // the end, or a token maybe cut short
+                if (t.t == Tok::Int || t.t == Tok::Real || t.t == Tok::Name) continue;
+                if (t.t != Tok::Keyword) return 0;
+                const auto k = t.text.sv();
+                const u32 op = k.size() <= 3 ? opcode_rt(k) : 0xFFFFFFFFu;
+                kws++;
+                if (op == opcode("S")) ss++;
+                else if (!dot_op_ok(op)) return 0;
+            }
+            if (kws < 256 || ss * 4 < kws) return 0;
+        }
+        static const unsigned nth = getenv("PARROCHA_DOT_THREADS") ? unsigned(std::max(1, atoi(getenv("PARROCHA_DOT_THREADS"))))
+                                                                    : std::clamp(cpu_count(), 2u, 12u);
+        static const unsigned nin = getenv("PARROCHA_DOT_INFLATE") ? unsigned(std::max(1, atoi(getenv("PARROCHA_DOT_INFLATE"))))
+                                                                    : std::clamp(cpu_count() / 2, 2u, 8u);
+        const size_t C = size_t(2) << 20, window = size_t(nth) * 3;
+        f->threads_hint = nin;
+        f->window = u64(window + 8) * C + (u64(32) << 20);
+        f->cv.notify_all();
+        const int W = cv_.w, H = cv_.h;
+        if (hair_acc_.size() != size_t(W) * size_t(H)) hair_acc_.assign(size_t(W) * size_t(H), 0.f);
+        // Batches are painted on the painter thread, as run() would (it keeps it for the rest of the page).
+        if (!painter_ && !getenv("PARROCHA_NOPIPE") && !getenv("PARROCHA_NOPAINTER")) start_painter();
+        const size_t cnt_bytes = size_t(W) * size_t(H) * sizeof(u32);
+        const size_t dense_at = size_t(W) * size_t(H) / 32;
+        // Count buffers come back zeroed when their layer is painted, and are reused.
+        std::vector<u32 *> pool;
+        struct PoolFree {
+            std::vector<u32 *> &p;
+            size_t bytes;
+            ~PoolFree() { for (u32 *b : p) munmap(b, bytes); }
+        } pool_free{pool, cnt_bytes};
+        DotPipe pipe(content, av, dot_op_ok, nth, C, window);
+        std::deque<std::unique_ptr<DotLayer>> closed;  // in paint order
+        std::unique_ptr<DotLayer> cur;
+        auto paint_front = [&] {  // the oldest closed layer, once its counts are in
+            DotLayer &L = *closed.front();
+            pipe.wait([&] { return L.pending.load() == 0; });
+            dot_layer_to_batch(L);
+            flush_dots();
+            pool.push_back(L.cnt);
+            L.cnt = nullptr;
+            closed.pop_front();
+        };
+        struct Dep { Mat m; DotLayer *L; u32 a, n; };
+        constexpr u32 INLINE_DOTS = 512;  // runs this short are counted here: a job for them costs more
+        std::vector<u32> seen_here;
+        u64 at = 0, nchunks = 0, ndots = 0;
+        for (u64 k = 0;; k++) {
+            DotChunk *c = pipe.get(k);
+            if (!c) break;  // (never: the pipe is not stopped before)
+            nchunks++;
+            u64 stop = c->stop;
+            std::vector<Dep> deps;
+            // The chunk's slot is released when the interpreter and every deposit job of it are done with it.
+            auto left = std::make_shared<std::atomic<int>>(1);
+            // Hands the deposits gathered so far to the workers: before any wait on a layer's counts (they may be
+            // among them) and at the end of the chunk.
+            auto post_deps = [&] {
+                if (deps.empty()) return;
+                left->fetch_add(1, std::memory_order_relaxed);
+                pipe.post([&pipe, c, k, W, H, dense_at, left, deps = std::move(deps)] {
+                    std::vector<u32> seen;
+                    for (const Dep &d : deps) dot_deposit(d.m, *d.L, c->pts.data() + 2 * size_t(d.a), d.n, W, H, dense_at, seen);
+                    for (const Dep &d : deps) d.L->pending.fetch_sub(1, std::memory_order_acq_rel);
+                    if (left->fetch_sub(1, std::memory_order_acq_rel) == 1) pipe.release(k);
+                    pipe.notify();  // the interpreter may wait on these layers
+                });
+                deps.clear();
+            };
+            // Ends the open batch. At most 16 wait to be painted (each holds a W·H count buffer).
+            auto close_cur = [&] {
+                if (cur) closed.push_back(std::move(cur));
+                if (closed.size() > 16) {
+                    post_deps();
+                    while (closed.size() > 16) paint_front();
+                }
+            };
+            for (const DotChunk::Item &it : c->items) {
+                if (it.kind == DotChunk::Op) {
+                    if (it.has_name) {
+                        // A device space (set_colorspace looks nothing up for these); others go on in run().
+                        const Bytes nm{content.p + it.name, it.name_n};
+                        const auto v = nm.sv();
+                        if (v != "DeviceRGB" && v != "DeviceGray" && v != "DeviceCMYK" && v != "RGB" && v != "G" && v != "CMYK") {
+                            stop = it.pos;
+                            break;
+                        }
+                        (void)set_colorspace(it.op == opcode("CS"), nm, res);
+                    } else {
+                        dot_exec(it.op, c->nums.data() + it.a, it.nn, q_base);
+                    }
+                    stats.ops++;
+                    continue;
+                }
+                // A run of dots: dot_stroke's conditions, the same for all of them (nothing changes in between).
+                const GState &G = g();
+                const Mat &m = G.ctm;
+                const double ex = m.expansion();
+                const double w = G.ss.width > 0 ? G.ss.width : 1.0 / ex;
+                if (oc_hidden_ || !path_.verbs.empty() || pending_clip_ >= 0 || G.stroke_pattern || !G.ss.dash.empty() ||
+                    !(ex > 0) || !std::isfinite(ex) || !(w * ex < 0.25) || (G.ss.cap == 1 && G.bm)) {
+                    stop = it.pos;
+                    break;
+                }
+                const Pt last{c->pts[2 * (it.a + it.n - 1)], c->pts[2 * (it.a + it.n - 1) + 1]};
+                if (G.ss.cap != 1) {
+                    // Square or butt caps: a stroke of no length paints nothing (stroke() takes it as a hairline
+                    // with no segments), but it ends the batch before it (flush_text).
+                    close_cur();
+                    stats.ops += it.ops;
+                    stats.strokes += it.n;
+                    path_.cur = path_.start = last;
+                    continue;
+                }
+                const float area = float(PI * (w / 2) * (w / 2) * std::fabs(m.det()));
+                const bool same = cur && cur->alpha == G.sa && cur->clip == G.clip && cur->col[0] == G.stroke[0] &&
+                                  cur->col[1] == G.stroke[1] && cur->col[2] == G.stroke[2];
+                if (same && cur->area != area) {  // one batch, two sizes of dot: the sums need their order
+                    stop = it.pos;
+                    break;
+                }
+                if (!same) {
+                    close_cur();
+                    cur = std::make_unique<DotLayer>();
+                    std::copy_n(G.stroke, 3, cur->col);
+                    cur->alpha = G.sa;
+                    cur->clip = G.clip;
+                    cur->area = area;
+                    if (!pool.empty()) {
+                        cur->cnt = pool.back();
+                        pool.pop_back();
+                    } else {
+                        void *mp = mmap(nullptr, cnt_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | PARROCHA_MAP_NORESERVE, -1, 0);
+                        if (mp == MAP_FAILED) { cur.reset(); stop = it.pos; break; }
+                        cur->cnt = static_cast<u32 *>(mp);
+                    }
+                    cur->bytes = cnt_bytes;
+                }
+                if (it.n < INLINE_DOTS) {
+                    dot_deposit(m, *cur, c->pts.data() + 2 * size_t(it.a), it.n, W, H, dense_at, seen_here);
+                } else {
+                    cur->pending++;
+                    deps.push_back({m, cur.get(), it.a, it.n});
+                }
+                stats.ops += it.ops;
+                stats.strokes += it.n;
+                ndots += it.n;
+                // What the last stroke leaves: its point is the current point (v reads it after the clear).
+                path_.cur = path_.start = last;
+            }
+            const bool last = c->last;
+            const u64 end = c->end;
+            post_deps();
+            if (left->fetch_sub(1, std::memory_order_acq_rel) == 1) pipe.release(k);
+            if (stop != ~u64(0)) { at = stop; break; }
+            feed_release(std::min<u64>(end, (k + 1) * C));
+            if (last) { at = end; break; }
+            while (!closed.empty() && closed.front()->pending.load() == 0) paint_front();
+        }
+        const double t_scan = since();
+        while (!closed.empty()) paint_front();
+        if (cur) {
+            pipe.wait([&] { return cur->pending.load() == 0; });
+            dot_layer_to_batch(*cur);
+        }
+        pipe.stop();
+        f->threads_hint = 0;
+        f->window = u64(64) << 20;
+        f->cv.notify_all();
+        if (tr) fprintf(stderr, "dot scan: %llu chunks, %llu dots, run() goes on at %llu; %.3fs, painted %.3fs\n",
+                        (unsigned long long)nchunks, (unsigned long long)ndots, (unsigned long long)at, t_scan, since());
+        return at;
+    }
     // Dashed thin strokes: the dash duty cycle as alpha (dash LOD at this scale).
     float hair_alpha(float alpha, bool dashing, const std::vector<double> &dash, double total) {
         if (!dashing) return alpha;
@@ -7844,6 +8255,10 @@ private:
     Result<bool> run(Bytes content, const Obj &res, u32 depth) {
         Lexer lx(content);
         const bool fed = feed_ && depth == 0 && content.p == feed_->buf;
+        size_t q_base = gs_.size();  // (before the dot scan: the q it applies are this content's)
+        // A page of stray dots: scanned in parallel up to where it stops being one; the rest goes on below.
+        const u64 from = fed ? dots_stream(content, res, q_base) : 0;
+        if (from) lx.seek(size_t(from));
         // Large page content: lexed ahead on helper threads (the interpreter only consumes tokens).
         std::unique_ptr<TokenPipe> pipe;
         if (depth == 0 && (fed || content.n >= (size_t(8) << 20)) && !getenv("PARROCHA_NOPIPE")) {
@@ -7860,7 +8275,7 @@ private:
                 av = [n](u64) -> u64 { return n; };
             }
             unsigned nt = unsigned(std::clamp(getenv("PARROCHA_PIPE_THREADS") ? atoi(getenv("PARROCHA_PIPE_THREADS")) : 3, 1, 16));
-            pipe = std::make_unique<TokenPipe>(content, std::move(av), nt);
+            pipe = std::make_unique<TokenPipe>(content, std::move(av), nt, size_t(512) << 10, from);
             if (!painter_ && !nested_ && !getenv("PARROCHA_NOPAINTER")) start_painter();
         }
         struct PainterStop {
@@ -7877,7 +8292,6 @@ private:
         std::vector<TJItem> tj;
         std::string str;
         bool in_arr = false;
-        size_t q_base = gs_.size();
         for (;;) {
             u64 lc0 = op_prof_ ? cycles() : 0;
             Token t;
