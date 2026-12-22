@@ -12,6 +12,7 @@
 #define PARROCHA_NEON 1
 #endif
 #include <cfloat>
+#include <cstddef>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -708,6 +709,9 @@ struct Program {
     // `then_` storing slot o = out_then[o] in every lane, with no blend: for the one-program streaming path, where
     // every slot whose condition is false was emptied before `then` (its registers are never read again).
     void (*jthen_all)(double *, int) = nullptr;
+    // The whole period loop of a one-program run on 4 lanes in vector registers (x86-64; see x64_emit_loop and
+    // run_stream_loop), or null.
+    u64 (*jloop)(double *, void *) = nullptr;
     // Settling `pre` without its exact sines (plan_skip, skip_approx_all). `pre` is +, -, ·, sin and cos ending
     // in the comparison that is the condition, its only result read afterwards; a cheap evaluation with a bound on
     // its error shows on most lanes which way the comparison goes, and only the others are evaluated exactly.
@@ -715,6 +719,11 @@ struct Program {
     struct SkipOp { Op op; bool bimm; i32 a, b; double kb; };
     std::vector<SkipOp> skip;                  // empty: not planned
     i32 skip_cond = -1;                        // the op computing cond
+    // A static bound (plan_skip): while every register `skip` reads (skip_in) is within skip_G in magnitude, the
+    // comparison's operands are within skip_E (rounded up, its margins included) of what exec_blk computes. -1:
+    // none (errors are tracked per lane).
+    std::vector<u16> skip_in;
+    double skip_G = 0, skip_E = -1;
     int exec_block = 0;  // lanes per strip-mined block of `then_` (0: the default), set for long mod chains
 };
 
@@ -2906,7 +2915,177 @@ void jit_fill(std::vector<double> &R, size_t NR, u16 cbase, const std::vector<do
 
 bool same_bits(const double *a, const double *b, size_t n) { return std::memcmp(a, b, n * sizeof(double)) == 0; }
 
+#if PARROCHA_X64_JIT
+// What a loop kernel computes (x64_emit_loop), with exec_blk: the check's reference.
+u64 loop_ref(const Program &pr, double *R, LoopCtl &c) {
+    constexpr int W = JIT_W;
+    const size_t D = pr.din;
+    auto bits = [](double v) { u64 x; std::memcpy(&x, &v, 8); return x; };
+    for (u64 p = 0;;) {
+        exec_blk<W>(pr.pre, R, 0, 4, nullptr);
+        u64 any = 0;
+        for (int j = 0; j < 4; j++) {
+            c.fz[j] = R[size_t(pr.cond) * W + size_t(j)] == 0 ? ~u64(0) : 0;
+            any |= c.fz[j] & c.live[j];
+        }
+        if (any) { c.reason = 1; return p; }
+        exec_blk<W>(pr.then_, R, 0, 4, nullptr);
+        any = 0;
+        for (int j = 0; j < 4; j++) {
+            bool e1 = true, et = true;
+            for (size_t o = 0; o < D; o++) {
+                if (pr.out_then[o] == o) continue;
+                if (pr.counters >> o & 1) continue;
+                const u64 nb = bits(R[size_t(pr.out_then[o]) * W + size_t(j)]);
+                e1 = e1 && nb == bits(R[o * W + size_t(j)]);
+                et = et && nb == bits(c.tort[o][j]);
+            }
+            c.eq1[j] = e1 ? ~u64(0) : 0;
+            c.eqt[j] = et ? ~u64(0) : 0;
+            any |= (c.eq1[j] | c.eqt[j]) & c.seek[j];
+        }
+        if (any)
+            for (size_t o = 0; o < D; o++)
+                for (int j = 0; j < 4; j++) c.prev[o][j] = R[o * W + size_t(j)];
+        double nv[16][4];
+        for (size_t o = 0; o < D; o++)
+            for (int j = 0; j < 4; j++) nv[o][j] = R[size_t(pr.out_then[o]) * W + size_t(j)];
+        for (size_t o = 0; o < D; o++)
+            for (int j = 0; j < 4; j++) R[o * W + size_t(j)] = nv[o][j];
+        p++;
+        if (any) { c.reason = 2; return p; }
+        const u64 P = c.P + p;
+        for (int j = 0; j < 4; j++) {
+            if (!c.seek[j] || c.nsave[j] != P) continue;
+            for (size_t o = 0; o < D; o++)
+                if (pr.out_then[o] != o) c.tort[o][j] = R[o * W + size_t(j)];
+            c.b0[j] = P;
+            if (c.pw[j] < std::max<u64>(32, (P - c.s0[j]) / 16)) c.pw[j] *= 2;
+            c.nsave[j] = P + c.pw[j];
+        }
+        if (p == c.maxp) { c.reason = 0; return p; }
+    }
+}
+
+// A loop kernel against loop_ref on awkward values: some runs to maxp (no live or seeking lane), some stopped
+// by a condition or an equality (tortoises copied from the state or from the first period's result).
+bool loop_check(const Program &pr, u64 (*fn)(double *, void *), size_t NR, u16 cbase, const std::vector<double> &consts,
+                std::vector<double> &R1, std::vector<double> &R2) {
+    constexpr int W = JIT_W;
+    const size_t D = pr.din;
+    for (u32 seed = 1; seed <= 24; seed++) {
+        jit_fill(R1, NR, cbase, consts, seed);
+        alignas(32) LoopCtl a{}, b{};
+        a.maxp = 1 + seed % 5;
+        for (int j = 0; j < 4; j++) {
+            a.live[j] = (seed % 3 == 0 || (seed >> j & 1)) ? 0 : ~u64(0);
+            a.seek[j] = (seed % 4 == 0 || (seed >> (j + 1) & 1)) ? ~u64(0) : 0;
+        }
+        a.P = 1000 + seed;
+        for (int j = 0; j < 4; j++) {  // saves due within the first periods in some lanes
+            a.s0[j] = a.P - 40 * u64(j) * seed;
+            a.b0[j] = a.P - 3;
+            a.pw[j] = u64(4) << j;
+            a.nsave[j] = a.P + 1 + u64(j + seed) % 3;
+        }
+        for (size_t o = 0; o < D; o++)
+            for (int j = 0; j < 4; j++) a.tort[o][j] = R1[o * W + size_t(j)];
+        if (seed % 6 == 5) {  // tortoises at the first period's result (an equality after one period)
+            R2 = R1;
+            exec_blk<W>(pr.pre, R2.data(), 0, 4, nullptr);
+            exec_blk<W>(pr.then_, R2.data(), 0, 4, nullptr);
+            for (size_t o = 0; o < D; o++)
+                for (int j = 0; j < 4; j++) a.tort[o][j] = R2[size_t(pr.out_then[o]) * W + size_t(j)];
+        }
+        b = a;
+        R2 = R1;
+        const u64 pa = loop_ref(pr, R1.data(), a), pb = fn(R2.data(), &b);
+        if (pa != pb || a.reason != b.reason) return false;
+        for (size_t o = 0; o < D; o++)
+            if (!same_bits(R1.data() + o * W, R2.data() + o * W, 4)) return false;
+        if (a.reason == 1 && std::memcmp(a.fz, b.fz, sizeof a.fz) != 0) return false;
+        if (a.reason == 2 && (std::memcmp(a.eq1, b.eq1, sizeof a.eq1) != 0 || std::memcmp(a.eqt, b.eqt, sizeof a.eqt) != 0 ||
+                              std::memcmp(a.prev, b.prev, sizeof(double) * 4 * D) != 0))
+            return false;
+        if (std::memcmp(a.b0, b.b0, sizeof a.b0) != 0 || std::memcmp(a.pw, b.pw, sizeof a.pw) != 0 ||
+            std::memcmp(a.nsave, b.nsave, sizeof a.nsave) != 0 || std::memcmp(a.tort, b.tort, sizeof(double) * 4 * D) != 0)
+            return false;
+    }
+    return true;
+}
+#endif
+
 }  // namespace
+#endif
+
+#if PARROCHA_AVX2
+// Program::skip_G / skip_E: skip_approx_all's error formulas run once on magnitude bounds instead of per lane.
+// Per op an upper bound M on the magnitude of the value (approximate and exact alike) and E on the error, from
+// inputs of magnitude <= G and error 0: the same terms as skip_approx_all with |value| replaced by M (+, -: the
+// errors added, plus the rounding term U·(M + E); ·: Ma·Eb + Mb·Ea + Ea·Eb; sin and cos: magnitude 1 + 2e-4,
+// error 2e-4 + E·pi/180, only while M < 2^40). The largest G (2^30 down to 1) whose comparison error is within
+// twice that for G = 1 is kept; none when even that is not finite.
+void skip_static(Program &pr) {
+    const size_t n = pr.skip.size();
+    std::vector<u16> in;
+    for (const Program::SkipOp &o : pr.skip) {
+        if (o.op == Op::Const) continue;
+        const bool unary = o.op == Op::Neg || o.op == Op::Abs || o.op == Op::Sin || o.op == Op::Cos;
+        for (i32 a : {o.a, (o.bimm || unary) ? 0 : o.b})
+            if (a < 0 && std::find(in.begin(), in.end(), u16(-1 - a)) == in.end()) in.push_back(u16(-1 - a));
+    }
+    const double U = 0x1p-51, TINY = 1e-300;
+    auto bound = [&](double G) -> double {  // the comparison's error bound for inputs within G; -1 if none
+        std::vector<double> M(n), E(n);
+        auto mag = [&](i32 a) { return a >= 0 ? M[size_t(a)] : G; };
+        auto err = [&](i32 a) { return a >= 0 ? E[size_t(a)] : 0.0; };
+        auto rnd = [&](double e, double m) { return (e + U * (m + e)) * (1 + 1e-12) + TINY; };
+        for (size_t i = 0; i < n; i++) {
+            const Program::SkipOp &o = pr.skip[i];
+            const double ma = mag(o.a), ea = err(o.a);
+            const double mb = o.bimm ? std::fabs(o.kb) : mag(o.b), eb = o.bimm ? 0.0 : err(o.b);
+            double m = 0, e = 0;
+            switch (o.op) {
+            case Op::Const: m = std::fabs(o.kb); e = 0; break;
+            case Op::Add: case Op::Sub: m = (ma + ea + mb + eb) * (1 + 1e-12); e = rnd(ea + eb, m); break;
+            case Op::Mul: case Op::MulAddK: {
+                const double mp = (ma + ea) * (mb + eb) * (1 + 1e-12);
+                const double pe = ((ma + ea) * eb + (mb + eb) * ea + ea * eb) * (1 + 1e-12);
+                if (o.op == Op::Mul) { m = mp; e = rnd(pe, m); }
+                else { m = (mp + std::fabs(o.kb)) * (1 + 1e-12); e = rnd(rnd(pe, mp), m); }
+                break;
+            }
+            case Op::Neg: case Op::Abs: m = ma; e = ea; break;
+            case Op::Sin: case Op::Cos:
+                if (!(ma + ea < 0x1p40)) return -1;
+                m = 1 + 2e-4;
+                e = (2e-4 + ea * 0.017453292519943295 * (1 + 1e-12)) * (1 + 1e-12);
+                break;
+            case Op::Lt: case Op::Le:
+                if (i32(i) != pr.skip_cond) { m = 1; e = 0; break; }
+                {
+                    const double need = (ea + eb) * (1 + 1e-9) * (1 + 1e-9) + TINY;
+                    return std::isfinite(need) ? need : -1;
+                }
+            default: return -1;
+            }
+            if (!std::isfinite(m) || !std::isfinite(e)) return -1;
+            M[i] = m, E[i] = e;
+        }
+        return -1;
+    };
+    const double e1 = bound(1.0);
+    if (e1 < 0) return;
+    for (double G = 0x1p30; G >= 1.0; G *= 0x1p-2) {
+        const double e = bound(G);
+        if (e >= 0 && e <= 2 * e1) {
+            pr.skip_in = std::move(in);
+            pr.skip_G = G;
+            pr.skip_E = e;
+            return;
+        }
+    }
+}
 #endif
 
 void plan_skip(Type4::Impl &I) {
@@ -2998,6 +3177,7 @@ void plan_skip(Type4::Impl &I) {
         if (!dead) continue;
         pr.skip = std::move(ops);
         pr.skip_cond = cond_op;
+        skip_static(pr);
         nplan++;
     }
     if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "type4 skip: %d programs\n", nplan);
@@ -3057,6 +3237,23 @@ void jit_programs(Type4::Impl &I) {
 #endif
         }
     }
+#if PARROCHA_X64_JIT
+    static const bool no_loop = getenv("PARROCHA_NOJLOOP") != nullptr;
+    int nloop = 0;
+    for (Program &pr : I.programs) {
+        if (no_loop || !pr.brent || !pr.has_if || !pr.identity_on_false || pr.out_then.size() != pr.din || pr.pre.empty()) continue;
+        std::vector<u8> w = x64_emit_loop(pr.pre, pr.then_, NR, I.max_regs, pr.out_then.data(), pr.din, pr.cond, pr.counters);
+        if (w.empty()) continue;
+        auto mem = std::make_unique<X64Mem>(w);
+        if (!mem->ok()) continue;
+        auto fn = reinterpret_cast<u64 (*)(double *, void *)>(const_cast<void *>(mem->entry()));
+        if (!loop_check(pr, fn, NR, I.max_regs, I.consts, R1, R2)) { nbad++; continue; }
+        pr.jloop = fn;
+        nloop++;
+        I.jit64.push_back(std::move(mem));
+    }
+    if (traza) fprintf(stderr, "type4 jit: %d loop kernels\n", nloop);
+#endif
     if (traza) fprintf(stderr, "type4 jit: %d pre, %d then kernels; %d rejected by the check\n", npre, nthen, nbad);
 #else
     (void)I;
@@ -3111,10 +3308,12 @@ inline __m256d sincos_deg4_approx(__m256d x) {
 // comparison is certain (its operands further apart than both errors); the conditions go to R's cond row,
 // where uncertain lanes are for skip_exact to overwrite; truth: bit j set where lane j's comparison came out
 // true here. Op by op over the first NG groups of 4 lanes.
-template <int W>
-u64 skip_approx_all(const Program &pr, double *R, u64 &truth, int NG = W / 4) {
+// STATIC: no error is tracked per lane; the comparison is certain where its operands are further apart than
+// Program::skip_E, plan_skip's bound on their errors for inputs (the registers read) of magnitude at most
+// skip_G, and every input is. Only the values are computed: about half the work. v, e: scratch of 64 rows of W.
+template <int W, bool STATIC = false>
+u64 skip_approx_all(const Program &pr, double *R, u64 &truth, int NG, double (*v)[W], double (*e)[W]) {
     const size_t n = pr.skip.size();
-    alignas(32) double v[64][W], e[64][W];
     const __m256d zero = _mm256_setzero_pd(), sgn = _mm256_set1_pd(-0.0), one = _mm256_set1_pd(1.0), U = _mm256_set1_pd(0x1p-51),
                   TINY = _mm256_set1_pd(1e-300), INF = _mm256_set1_pd(std::numeric_limits<double>::infinity());
     auto ab = [&](__m256d x) { return _mm256_andnot_pd(sgn, x); };
@@ -3126,17 +3325,24 @@ u64 skip_approx_all(const Program &pr, double *R, u64 &truth, int NG = W / 4) {
         const __m256d kb = _mm256_set1_pd(o.kb);
         switch (o.op) {
         case Op::Const:
-            for (int g = 0; g < NG; g++) { _mm256_store_pd(v[i] + 4 * g, kb); _mm256_store_pd(e[i] + 4 * g, zero); }
+            for (int g = 0; g < NG; g++) { _mm256_store_pd(v[i] + 4 * g, kb); if constexpr (!STATIC) _mm256_store_pd(e[i] + 4 * g, zero); }
             break;
         case Op::Add: case Op::Sub:
             for (int g = 0; g < NG; g++) {
                 const __m256d a = ld(o.a, g), b = o.bimm ? kb : ld(o.b, g);
                 const __m256d r = o.op == Op::Add ? _mm256_add_pd(a, b) : _mm256_sub_pd(a, b);
                 _mm256_store_pd(v[i] + 4 * g, r);
-                _mm256_store_pd(e[i] + 4 * g, rnd(o.bimm ? le(o.a, g) : _mm256_add_pd(le(o.a, g), le(o.b, g)), ab(r)));
+                if constexpr (!STATIC) _mm256_store_pd(e[i] + 4 * g, rnd(o.bimm ? le(o.a, g) : _mm256_add_pd(le(o.a, g), le(o.b, g)), ab(r)));
             }
             break;
         case Op::Mul: case Op::MulAddK:
+            if constexpr (STATIC) {
+                for (int g = 0; g < NG; g++) {
+                    const __m256d a = ld(o.a, g), b = o.bimm ? kb : ld(o.b, g), p = _mm256_mul_pd(a, b);
+                    _mm256_store_pd(v[i] + 4 * g, o.op == Op::Mul ? p : _mm256_add_pd(p, kb));
+                }
+                break;
+            }
             for (int g = 0; g < NG; g++) {
                 const __m256d a = ld(o.a, g), ea = le(o.a, g);
                 __m256d r, er;
@@ -3163,7 +3369,7 @@ u64 skip_approx_all(const Program &pr, double *R, u64 &truth, int NG = W / 4) {
             for (int g = 0; g < NG; g++) {
                 const __m256d a = ld(o.a, g);
                 _mm256_store_pd(v[i] + 4 * g, o.op == Op::Neg ? _mm256_xor_pd(a, sgn) : ab(a));
-                _mm256_store_pd(e[i] + 4 * g, le(o.a, g));
+                if constexpr (!STATIC) _mm256_store_pd(e[i] + 4 * g, le(o.a, g));
             }
             break;
         case Op::Sin: case Op::Cos: {
@@ -3172,14 +3378,14 @@ u64 skip_approx_all(const Program &pr, double *R, u64 &truth, int NG = W / 4) {
                 const __m256d x = ld(o.a, g), ok = _mm256_cmp_pd(ab(x), lim, _CMP_LT_OQ);  // NaN: not ok
                 const __m256d r = o.op == Op::Cos ? sincos_deg4_approx<true>(x) : sincos_deg4_approx<false>(x);
                 _mm256_store_pd(v[i] + 4 * g, _mm256_and_pd(r, ok));
-                _mm256_store_pd(e[i] + 4 * g, _mm256_blendv_pd(INF, _mm256_add_pd(_mm256_mul_pd(le(o.a, g), deg), err), ok));
+                if constexpr (!STATIC) _mm256_store_pd(e[i] + 4 * g, _mm256_blendv_pd(INF, _mm256_add_pd(_mm256_mul_pd(le(o.a, g), deg), err), ok));
             }
             break;
         }
         case Op::Lt: case Op::Le: {
             const bool lt = o.op == Op::Lt;
             if (i32(i) != pr.skip_cond) {  // dead (plan_skip): never read
-                for (int g = 0; g < NG; g++) { _mm256_store_pd(v[i] + 4 * g, zero); _mm256_store_pd(e[i] + 4 * g, zero); }
+                for (int g = 0; g < NG; g++) { _mm256_store_pd(v[i] + 4 * g, zero); if constexpr (!STATIC) _mm256_store_pd(e[i] + 4 * g, zero); }
                 break;
             }
             const __m256d shrink = _mm256_set1_pd(1 - 0x1p-50), grow = _mm256_set1_pd(1 + 1e-9);
@@ -3191,6 +3397,14 @@ u64 skip_approx_all(const Program &pr, double *R, u64 &truth, int NG = W / 4) {
                 _mm256_storeu_pd(cr + 4 * g, _mm256_and_pd(t, one));
                 tr |= u64(unsigned(_mm256_movemask_pd(t))) << (4 * g);
                 const __m256d m = _mm256_mul_pd(ab(_mm256_sub_pd(a, b)), shrink);
+                if constexpr (STATIC) {
+                    // Certain where the operands are further apart than skip_E and every input is within skip_G.
+                    const __m256d G = _mm256_set1_pd(pr.skip_G);
+                    __m256d c = _mm256_cmp_pd(m, _mm256_set1_pd(pr.skip_E), _CMP_GT_OQ);
+                    for (u16 r : pr.skip_in) c = _mm256_and_pd(c, _mm256_cmp_pd(ab(_mm256_loadu_pd(R + size_t(r) * W + 4 * g)), G, _CMP_LE_OQ));
+                    cert |= u64(unsigned(_mm256_movemask_pd(c))) << (4 * g);
+                    continue;
+                }
                 const __m256d need = _mm256_add_pd(_mm256_mul_pd(_mm256_add_pd(le(o.a, g), o.bimm ? zero : le(o.b, g)), grow), TINY);
                 cert |= u64(unsigned(_mm256_movemask_pd(_mm256_cmp_pd(m, need, _CMP_GT_OQ)))) << (4 * g);
             }
@@ -3207,9 +3421,8 @@ u64 skip_approx_all(const Program &pr, double *R, u64 &truth, int NG = W / 4) {
 // The exact evaluation of a skip-planned `pre` on nc chunks of 4 lanes (ix, 4 per chunk), as exec_blk computes
 // it, op by op over the chunks: the condition into R.
 template <int W>
-void skip_exact(const Program &pr, double *R, const int *ix, int nc) {
+void skip_exact(const Program &pr, double *R, const int *ix, int nc, double (*v)[W]) {
     const size_t n = pr.skip.size();
-    alignas(32) double v[64][W];
     const __m256d sgn = _mm256_set1_pd(-0.0), one = _mm256_set1_pd(1.0);
     auto ld = [&](i32 a, int c) {
         if (a >= 0) return _mm256_load_pd(v[a] + 4 * c);
@@ -3304,12 +3517,27 @@ inline u64 mask_zero(const double *c) {
     for (int j = 0; j < W; j++) m |= u64(c[j] == 0) << j;
     return m;
 }
+// Whether every counter slot of lanes [0, n) of `cur` starts as an integer small enough that adding up to
+// 10^6 per unit for `units` units stays exact (run_stream's fast mode, run_stream_loop).
+bool counters_exact(u64 counters, size_t D, size_t units, const double *cur, int n) {
+    const double lim = 0x1p52 - double(units) * 1e6;
+    for (size_t k = 0; k < D; k++) {
+        if (!(counters >> k & 1)) continue;
+        const double *v = cur + k * Type4::LANES;
+        for (int i = 0; i < n; i++)
+            if (!(std::fabs(v[i]) < lim) || v[i] != std::trunc(v[i])) return false;
+    }
+    return true;
+}
 template <int W>
 StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<double> &consts, u16 max_regs,
-                     size_t count, u64 counters, double *cur, int n) {
+                     size_t count, u64 counters, double *cur, int n, bool fast = false) {
     constexpr int L = Type4::LANES;
     const size_t D = prs[0]->din, NR = size_t(max_regs) + consts.size();
     std::vector<double> Rv(NR * W, 0.0), tort(D * W), st(D * W), delta(D * W, 0.0);
+    // fast (the caller proved every counter exact, see counters_exact): the cycle found and the period it is seen
+    // at do not change the state left, so the tortoise moves less often (pw starts at 8 and doubles up to 64 or a
+    // 16th of the lane's age): fewer looks per period, a cycle seen a little later.
     double *R = Rv.data();
     for (size_t c = 0; c < consts.size(); c++) std::fill_n(R + (max_regs + c) * W, W, consts[c]);
     static_assert(W <= 64);
@@ -3337,7 +3565,7 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
         const int li = next++;
         lane[j] = li;
         for (size_t k = 0; k < D; k++) R[k * W + size_t(j)] = tort[k * W + size_t(j)] = cur[k * L + size_t(li)];
-        s0[j] = P, b0[j] = P, pw[j] = 1, det[j] = 0, rem[j] = 0, mult[j] = 0;
+        s0[j] = P, b0[j] = P, pw[j] = fast ? 8 : 1, det[j] = 0, rem[j] = 0, mult[j] = 0;
         set_evt(j);
         live++;
         empty &= ~(u64(1) << j);
@@ -3362,17 +3590,25 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
     // only on the lanes that leaves uncertain.
     // Returns the slots whose condition is not 0 (NaN included).
     constexpr u64 FULL = W == 64 ? ~u64(0) : (u64(1) << W) - 1;
+#if PARROCHA_AVX2
+    // Scratch of the skip evaluators (heap: 48 KB on the stack would be probed page by page at every call).
+    struct SkipScratch { alignas(32) double v[64][W], e[64][W]; };
+    auto svp = std::make_unique<SkipScratch>();
+    SkipScratch &sv = *svp;
+    static const bool no_static = getenv("PARROCHA_NOSTATICERR") != nullptr;
+#endif
     auto run_pre = [&](const Program *pr) -> u64 {
         const double *c = R + size_t(pr->cond) * W;
 #if PARROCHA_AVX2
         if (!pr->skip.empty()) {
             u64 truth;
-            u64 todo = ~skip_approx_all<W>(*pr, R, truth, ng) & ~empty & FULL;
+            u64 todo = ~(pr->skip_E >= 0 && !no_static ? skip_approx_all<W, true>(*pr, R, truth, ng, sv.v, sv.e)
+                                                       : skip_approx_all<W>(*pr, R, truth, ng, sv.v, sv.e)) & ~empty & FULL;
             if (todo) {  // uncertain lanes packed 4 at a time (the last chunk repeats a lane: the same values twice)
                 int ix[W], nl = 0;
                 for (u64 t = todo; t; t &= t - 1) ix[nl++] = std::countr_zero(t);
                 while (nl % 4) { ix[nl] = ix[nl - 1]; nl++; }
-                skip_exact<W>(*pr, R, ix, nl / 4);
+                skip_exact<W>(*pr, R, ix, nl / 4, sv.v);
                 truth &= ~todo;
                 for (; todo; todo &= todo - 1) {
                     const int j = std::countr_zero(todo);
@@ -3514,7 +3750,7 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
                 // The tortoise moves every pw periods: a cycle is seen at most pw + lam periods after it starts, so pw
                 // stops doubling at 32 and grows only with the lane's age (a 32nd of it), still reaching any lam
                 // (every period is compared anyway; a save is a copy of the state).
-                if (pw[j] < std::max<u64>(32, (P - s0[j]) / 32)) pw[j] *= 2;
+                if (pw[j] < (fast ? std::max<u64>(64, (P - s0[j]) / 16) : std::max<u64>(32, (P - s0[j]) / 32))) pw[j] *= 2;
                 b0[j] = P;
                 set_evt(j);
             }
@@ -3522,6 +3758,107 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
     }
     return so;
 }
+
+#if PARROCHA_X64_JIT
+// A one-program run (run_stream's prs.size() == 1) with the program's loop kernel (Program::jloop): 4 slots whose
+// state stays in vector registers for as many periods as no slot needs a look, instead of 32 slots stored and
+// reloaded and checked around every period. The kernel moves Brent's tortoise itself; a slot needs a look only when
+// its condition turns 0 (retired: its state is final), when its state repeats (a cycle: the state one period back,
+// or the tortoise, bit for bit), or when its run ends or its known cycle's remainder has run.
+// The cycles found differ from run_stream's (a fixed point is seen the period it is reached; the tortoise starts
+// moving every 8 periods), and so does the period at which a lane leaves; the state left is the same: the state
+// after `count` periods, the non-counter slots read off the cycle, each counter advanced by whole cycles. That
+// last sum is exact, whatever the cycle and wherever it was seen, when every counter starts as an integer below
+// 2^52 - count·10^6 (a counter adds an integer constant below 10^6 per period, read by nothing else): the caller
+// checks this (counters_exact) and otherwise runs run_stream.
+StreamOut run_stream_loop(const Program &pr, const std::vector<double> &consts, u16 max_regs, size_t count, double *cur, int n) {
+    constexpr int L = Type4::LANES, W = JIT_W;
+    const size_t D = pr.din, NR = size_t(max_regs) + consts.size();
+    const u64 counters = pr.counters;
+    std::vector<double> Rv(NR * W, 0.0);
+    double *R = Rv.data();
+    for (size_t c = 0; c < consts.size(); c++) std::fill_n(R + (max_regs + c) * W, W, consts[c]);
+    alignas(32) LoopCtl ctl{};
+    // Per slot: lane, evt (the period it leaves at: its run's end, or once its cycle is known (det) the end of the
+    // remainder), mult (whole cycles skipped) and delta (a counter's change over one cycle). Brent's s0, b0, pw,
+    // nsave and the tortoise live in ctl, where the kernel updates them.
+    int lane[4] = {-1, -1, -1, -1};
+    u64 evt[4] = {};
+    u8 det[4] = {};
+    double mult[4] = {}, delta[16][4] = {};
+    StreamOut so;
+    u64 P = 0;
+    int next = 0, live = 0;
+    auto retire = [&](int j) {
+        const int li = lane[j];
+        for (size_t k = 0; k < D; k++) {
+            double v = R[k * W + size_t(j)];
+            if (det[j] && (counters >> k & 1)) v += mult[j] * delta[k][j];
+            cur[k * L + size_t(li)] = v;
+        }
+        lane[j] = -1;
+        ctl.live[j] = ctl.seek[j] = 0;
+        live--;
+    };
+    for (;;) {
+        for (int j = 0; j < 4 && next < n; j++) {
+            if (lane[j] >= 0) continue;
+            const int li = next++;
+            lane[j] = li;
+            for (size_t k = 0; k < D; k++) R[k * W + size_t(j)] = ctl.tort[k][j] = cur[k * L + size_t(li)];
+            ctl.s0[j] = ctl.b0[j] = P, ctl.pw[j] = 8, ctl.nsave[j] = P + 8;
+            evt[j] = P + count, det[j] = 0, mult[j] = 0;
+            ctl.live[j] = ctl.seek[j] = ~u64(0);
+            live++;
+        }
+        if (live == 0) break;
+        u64 until = ~u64(0);
+        for (int j = 0; j < 4; j++)
+            if (lane[j] >= 0) until = std::min(until, evt[j]);
+        ctl.maxp = until - P;  // >= 1: lanes are retired at their evt
+        ctl.P = P;
+        const u64 k = pr.jloop(R, &ctl);
+        P += k;
+        so.lane_units += u64(live) * k;
+        if (ctl.reason == 1) {  // a condition 0 before this period's `then`: final
+            for (int j = 0; j < 4; j++)
+                if (lane[j] >= 0 && ctl.fz[j]) retire(j);
+            continue;  // P < until
+        }
+        if (ctl.reason == 2) {
+            for (int j = 0; j < 4; j++) {
+                if (lane[j] < 0 || !ctl.seek[j] || !(ctl.eq1[j] | ctl.eqt[j])) continue;
+                const u64 done = P - ctl.s0[j];
+                if (done >= count) { retire(j); continue; }
+                // The tortoise when it matches (as run_stream), else the state one period back.
+                const bool t = ctl.eqt[j] != 0;
+                const u64 lam = t ? P - ctl.b0[j] : 1, Rp = count - done, r = Rp % lam;
+                for (size_t q = 0; q < D; q++)
+                    if (counters >> q & 1) delta[q][j] = R[q * W + size_t(j)] - (t ? ctl.tort[q][j] : ctl.prev[q][j]);
+                det[j] = 1;
+                mult[j] = double(Rp / lam);
+                evt[j] = P + r;
+                ctl.seek[j] = 0;
+                so.cycles++;
+                if (r == 0) retire(j);
+            }
+            // The kernel stopped before its tortoise moves for this period: the other lanes due move here.
+            for (int j = 0; j < 4; j++) {
+                if (lane[j] < 0 || !ctl.seek[j] || ctl.nsave[j] != P) continue;
+                for (size_t o = 0; o < D; o++)
+                    if (pr.out_then[o] != o) ctl.tort[o][j] = R[o * W + size_t(j)];
+                ctl.b0[j] = P;
+                if (ctl.pw[j] < std::max<u64>(32, (P - ctl.s0[j]) / 16)) ctl.pw[j] *= 2;
+                ctl.nsave[j] = P + ctl.pw[j];
+            }
+        }
+        for (int j = 0; j < 4; j++)
+            if (lane[j] >= 0 && evt[j] <= P) retire(j);  // the run's end, or a known cycle's remainder run
+    }
+    return so;
+}
+
+#endif
 
 static std::atomic<u64> g_lanes{0}, g_cycles{0}, g_units{0}, g_batches{0}, g_lane_units{0};
 static std::atomic<u64> g_lam_hist[5], g_det_pos{0}, g_det_r{0};
@@ -3675,6 +4012,7 @@ void Type4::eval(const double *in, double *out, int n_total, Scratch &s) const {
             if (brent) freeze_due();  // pending freezes: their state held over the skipped no-op units
             start_run(pos);
             static const bool no_stream = getenv("PARROCHA_NOSTREAM") != nullptr;
+            static const bool no_fast = getenv("PARROCHA_NOFASTBRENT") != nullptr;
             if (brent && !no_stream && size_t(I.max_regs) + I.consts.size() <= 256 && run_end - pos >= 64 * q) {
                 std::vector<const Program *> prs;
                 for (size_t k = 0; k < q; k++) {
@@ -3686,7 +4024,15 @@ void Type4::eval(const double *in, double *out, int n_total, Scratch &s) const {
                     prs.push_back(&pk);
                 }
                 if (!prs.empty()) {
-                    StreamOut so = run_stream<32>(prs, I.consts, I.max_regs, (run_end - pos) / q, counters, cur, n);
+                    StreamOut so;
+#if PARROCHA_X64_JIT
+                    if (prs.size() == 1 && prs[0]->jloop && counters == prs[0]->counters &&
+                        counters_exact(counters, prs[0]->din, run_end - pos, cur, n))
+                        so = run_stream_loop(*prs[0], I.consts, I.max_regs, run_end - pos, cur, n);
+                    else
+#endif
+                    so = run_stream<32>(prs, I.consts, I.max_regs, (run_end - pos) / q, counters, cur, n,
+                                        !no_fast && counters_exact(counters, prs[0]->din, (run_end - pos) / q * prs.size(), cur, n));
                     s.cycles_found += so.cycles;
                     lane_units += so.lane_units;
                     units_exec += run_end - pos;

@@ -328,6 +328,57 @@ static void type4_nan_merge() {
     }
 }
 
+// A long run of one iterated unit (the streaming executor's one-program path: on x86-64 the loop kernel, its
+// fixed points and in-kernel tortoise), then a run with a trap whose test multiplies two sines (settled by the
+// static error bound): the counter and the final state against a scalar reference, bit for bit.
+static void type4_orbit_runs() {
+    const int N1 = 700, N2 = 300;
+    const std::string step = " { 2 copy mul 2 mul 4 index add 3 1 roll dup mul exch dup mul exch sub 4 index add exch "
+                             "3 2 roll 1 add 3 1 roll } if\n";
+    const std::string esc = "1 index dup mul 1 index dup mul add 4 lt";
+    std::string code = "{ 0 0 0\n";
+    for (int i = 0; i < N1; i++) code += esc + step;
+    for (int i = 0; i < N2; i++)
+        code += "1 index 1677 mul sin 1 index 1677 mul sin mul 0.85 gt { pop 1e10 } if " + esc + step;
+    code += "5 -2 roll pop pop }";  // outputs k, zx, zy (the stack after the units is cx cy k zx zy)
+    const double dom[4] = {-2, 1, -1.5, 1.5};
+    auto f = compile_type4(Bytes{reinterpret_cast<const u8 *>(code.data()), code.size()}, 2, 3, dom);
+    CHECK(f.has_value());
+    if (!f) return;
+    Type4 &t = **f;
+    for (int k = 0; k < 3; k++) t.range[2 * k] = -1e300, t.range[2 * k + 1] = 1e300;
+    std::mt19937 rng(5);
+    const int n = 3000;
+    std::vector<double> in(size_t{2} * Type4::LANES), out(size_t{3} * Type4::LANES);
+    for (int i = 0; i < n; i++) {
+        // Mostly inside the main cardioid and the period-2 bulb (cycles), some outside (escapes).
+        const double r = double(rng() % 100000) / 100000.0, a = double(rng() % 100000) / 100000.0 * 6.283185307179586;
+        const bool bulb = i % 3 == 0;
+        in[size_t(i)] = bulb ? -1 + 0.3 * r * std::cos(a) : 0.25 * r * std::cos(a);
+        in[size_t(Type4::LANES) + size_t(i)] = (bulb ? 0.3 : 0.5) * r * std::sin(a);
+    }
+    auto s = t.make_scratch();
+    t.eval(in.data(), out.data(), n, *s);
+    auto sind = [](double x) { return std::sin(std::fmod(x, 360.0) * (3.14159265358979323846 / 180.0)); };
+    int bad = 0;
+    for (int i = 0; i < n; i++) {
+        const double cx = in[size_t(i)], cy = in[size_t(Type4::LANES) + size_t(i)];
+        double zx = 0, zy = 0, k = 0;
+        for (int u = 0; u < N1 + N2; u++) {
+            if (u >= N1 && sind(zx * 1677) * sind(zy * 1677) > 0.85) zy = 1e10;
+            if (zx * zx + zy * zy < 4) {
+                const double y = zx * zy * 2 + cy;
+                zx = (zx * zx - zy * zy) + cx;
+                zy = y;
+                k += 1;
+            }
+        }
+        if (out[size_t(i)] != k || out[size_t(Type4::LANES) + size_t(i)] != zx || out[size_t(2 * Type4::LANES) + size_t(i)] != zy) bad++;
+    }
+    CHECK(bad == 0);
+    if (bad) printf("  orbit runs: %d of %d lanes differ\n", bad, n);
+}
+
 // mod of an overflowed square is NaN in the lane executor (inf - trunc(inf/7)*7): the comparisons after it may
 // see a NaN, so the two spellings must not merge, and each keeps its own NaN behaviour.
 static void type4_nan_merge_mod() {
@@ -353,6 +404,7 @@ int main() {
     type4_mod_chain_mixed();
     type4_nan_merge();
     type4_nan_merge_mod();
+    type4_orbit_runs();
     token_pipe();
     numbers();
     lexer_numbers();

@@ -134,9 +134,15 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   checked bit for bit against the interpreter before use and never writable and executable at once
   (`PARROCHA_NOJIT=1` turns it off); on x86-64, a test built from +, −, ·, sin and cos is first settled with a
   short sine polynomial and a proven bound on its error, exactly only where that bound could change the outcome
-  (the same result; `PARROCHA_NOSKIP=1` evaluates it exactly every time); cycle detection compares every period
+  (the same result; `PARROCHA_NOSKIP=1` evaluates it exactly every time), and where every input of the test is
+  within a magnitude fixed in advance the error bound is computed once, from that magnitude, instead of per lane
+  (`PARROCHA_NOSTATICERR=1` tracks it per lane); cycle detection compares every period
   and moves its reference state at least every 32 periods (or a 32nd of the lane's age), so a lane that has
-  fallen into a cycle stops soon after;
+  fallen into a cycle stops soon after; when every counter of a run starts as a small integer (so that where a
+  cycle is seen cannot change the counts) the reference state moves less often (`PARROCHA_NOFASTBRENT=1` keeps
+  the schedule above), and on x86-64 a run of one unit is a single loop over 4 lanes kept in vector registers
+  that also stops a lane at a fixed point the period it is reached and moves the reference state itself
+  (`PARROCHA_NOJLOOP=1` turns it off);
   shadings of types 1–7.
 - **Patterns**: coloured tiling patterns are sampled point by point through any depth of nesting, down to the
   level where a cell is smaller than a pixel, below which a cell contributes its exact average colour.
