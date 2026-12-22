@@ -5267,7 +5267,26 @@ void Type4::eval(const double *in, double *out, int n_total, Scratch &s) const {
             const double *key = cur + size_t(pr.memo_slot) * L;
             double vmax = -1;
             u8 good = 1;
-            for (int i = 0; i < n; i++) {  // branch-free: vectorised
+            int i0 = 0;
+#if PARROCHA_AVX2
+            {
+                const __m256d zero = _mm256_setzero_pd(), capv = _mm256_set1_pd(double(CAP));
+                __m256d mx = _mm256_set1_pd(-1.0);
+                int bad = 0;
+                for (; i0 + 4 <= n; i0 += 4) {
+                    const __m256d v = _mm256_loadu_pd(key + i0);
+                    const __m256d ok = _mm256_and_pd(_mm256_and_pd(_mm256_cmp_pd(v, zero, _CMP_GE_OQ), _mm256_cmp_pd(v, capv, _CMP_LT_OQ)),
+                                                     _mm256_cmp_pd(_mm256_round_pd(v, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC), v, _CMP_EQ_OQ));
+                    bad |= (_mm256_movemask_pd(ok) ^ 15) | _mm256_movemask_pd(v);  // a failed test, or a sign bit (−0)
+                    mx = _mm256_max_pd(mx, v);
+                }
+                alignas(32) double m4[4];
+                _mm256_store_pd(m4, mx);
+                vmax = std::max(std::max(m4[0], m4[1]), std::max(m4[2], m4[3]));
+                good = bad == 0;
+            }
+#endif
+            for (int i = i0; i < n; i++) {
                 const double v = key[i];
                 u64 b;
                 std::memcpy(&b, &v, 8);
@@ -5325,7 +5344,12 @@ void Type4::eval(const double *in, double *out, int n_total, Scratch &s) const {
                 for (size_t o = 0; o < no; o++) {
                     const double *__restrict tab = s.memo_val.data() + o * cap;
                     double *__restrict d = nxt + o * L;
-                    for (int i = 0; i < n; i++) d[i] = tab[kx[i]];
+                    int i = 0;
+#if PARROCHA_AVX2
+                    for (; i + 4 <= n; i += 4)
+                        _mm256_storeu_pd(d + i, _mm256_i32gather_pd(tab, _mm_loadu_si128(reinterpret_cast<const __m128i *>(kx + i)), 8));
+#endif
+                    for (; i < n; i++) d[i] = tab[kx[i]];
                 }
                 std::swap(cur, nxt);
                 version++;
