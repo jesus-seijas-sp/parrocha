@@ -700,6 +700,15 @@ struct MandelStep {
     double K = 0, eta = 0, eta_cond = 0;
 };
 
+// A trap test as teseo matches one (trap.rs, match_condition): the condition is u < sin(fx·z_sx) · sin(fy·z_sy)
+// (or <=), sines in degrees, sx and sy stack slots, fx, fy and u constants. box_certify decides it on a disc from
+// bounds on each sine over its angle's range (trap_never), far cheaper than box_affine. plan_trap.
+struct TrapTest {
+    bool ok = false;
+    u8 sx = 0, sy = 0;
+    double fx = 0, fy = 0, u = 0;
+};
+
 struct Program {
     // Registers 0..din-1 hold the incoming stack slots.
     u16 din = 0, nregs = 0;
@@ -745,6 +754,7 @@ struct Program {
     std::vector<u64> dep_out;
     std::vector<double> count_k;
     MandelStep mandel;  // plan_mandel
+    TrapTest trap;      // plan_trap
 };
 
 // The tail of a run: the units after it up to where no changing slot is live. Each is the run's program (a
@@ -789,13 +799,16 @@ struct Type4::Impl {
 void plan_skip(Type4::Impl &I);     // fills Program::skip where `pre` qualifies
 void plan_live(Type4::Impl &I, int nout);  // fills Impl::live
 void plan_mandel(Type4::Impl &I);          // fills Program::mandel
+void plan_trap(Type4::Impl &I);            // fills Program::trap
 void jit_programs(Type4::Impl &I);  // fills Program::jpre / jthen where possible (AArch64; x86-64 with AVX2 on Linux)
 
 Type4::Type4() = default;
 Type4::~Type4() = default;
 size_t Type4::units() const { return impl->seq.size(); }
 static std::atomic<u64> g_boxed{0};  // lanes closed by the z² + c certificate (box_certify), all evaluations
+static std::atomic<u64> g_margin{0};  // of those, closed by the margin shortcut (box_margin)
 u64 Type4::lanes_closed() { return g_boxed.load(); }
+u64 Type4::lanes_margin() { return g_margin.load(); }
 size_t Type4::programs() const { return impl->programs.size(); }
 size_t Type4::programs_used() const {
     std::vector<u8> used(impl->programs.size(), 0);
@@ -2040,6 +2053,7 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
     jit_programs(I);
     plan_skip(I);
     plan_mandel(I);
+    plan_trap(I);
     if (getenv("PARROCHA_DUMP4")) {
         for (size_t q = 0; q < I.programs.size(); q++) {
             const Program &pr = I.programs[q];
@@ -3227,6 +3241,69 @@ bool mp_mul(const MPoly &a, const MPoly &b, MPoly &z, int D) {
 }
 }  // namespace
 
+void plan_trap(Type4::Impl &I) {
+    static const bool off = getenv("PARROCHA_NOMANDEL") != nullptr;
+    // Per register what `pre` left in it: a slot, a constant, slot·k, sin(slot·k), a product of two such sines,
+    // a comparison k < (<=) that product; anything else unknown.
+    enum Kind : u8 { Unknown, Slot, Konst, Lin, Sine, Prod, Cmp };
+    struct T { Kind kind = Unknown; u8 s = 0, s2 = 0; double k = 0, k2 = 0, u = 0; };
+    for (Program &pr : I.programs) {
+        pr.trap = TrapTest{};
+        if (off || !pr.has_if || pr.din > 16) continue;
+        std::vector<T> t(size_t(I.max_regs) + I.consts.size());
+        for (int g = 0; g < pr.din; g++) t[size_t(g)] = T{Slot, u8(g)};
+        for (size_t k = 0; k < I.consts.size(); k++) t[I.max_regs + k] = T{Konst, 0, 0, I.consts[k]};
+        for (const Instr &in : pr.pre) {
+            const T kb{Konst, 0, 0, in.kb}, &a = t[in.a], &b = in.bimm ? kb : t[in.b];
+            T z;
+            switch (in.op) {
+            case Op::Const: z = T{Konst, 0, 0, in.k}; break;
+            case Op::Mul:
+                if (a.kind == Slot && b.kind == Konst) z = T{Lin, a.s, 0, b.k};
+                else if (a.kind == Konst && b.kind == Slot) z = T{Lin, b.s, 0, a.k};
+                else if (a.kind == Sine && b.kind == Sine) z = T{Prod, a.s, b.s, a.k, b.k};
+                break;
+            case Op::Sin:
+                if (a.kind == Lin) z = T{Sine, a.s, 0, a.k};
+                break;
+            case Op::Lt: case Op::Le:  // a < b (<=)
+                if (a.kind == Konst && b.kind == Prod) z = b, z.kind = Cmp, z.u = a.k;
+                break;
+            default: break;
+            }
+            t[in.dst] = z;
+        }
+        const T &c = t[pr.cond];
+        if (c.kind == Cmp && std::isfinite(c.k) && std::isfinite(c.k2) && std::isfinite(c.u))
+            pr.trap = TrapTest{true, c.s, c.s2, c.k, c.k2, c.u};
+    }
+}
+
+// teseo's classify (trap_cycle.rs), its "never fires" answer, with its slack (1e-6 degrees on the angles, 1e-9
+// on the sine bounds): true when the trap test is false for every state whose slots sx, sy are within r of ps,
+// pt. Not proven for rounded arithmetic, though the slack is far above the roundings of the angles and sines.
+bool trap_never(const TrapTest &tt, double ps, double pt, double r) {
+    struct Range { double lo, hi; int sign; };  // |sin| within [lo, hi]; its sign, 0 if it may change
+    auto range = [](double angle, double spread) -> Range {
+        constexpr double D2R = 3.14159265358979323846 / 180.0;
+        if (!(std::fabs(angle) < 1e15)) return {0, 1, 0};
+        const double turns = std::nearbyint(angle / 180.0), red = angle - 180.0 * turns;
+        const int flip = std::fmod(turns, 2.0) == 0 ? 1 : -1;
+        spread += 1e-6;
+        const double lo = red - spread, hi = red + spread;
+        if (!(spread < 90) || hi > 180 || lo < -180) return {0, 1, 0};
+        auto fold = [](double d) { return std::min(d, 180.0 - d); };
+        auto sin_upper = [](double y) { const double y2 = y * y; return y * (1 - y2 * (1.0 / 6 - y2 * (1.0 / 120))); };
+        auto sin_lower = [](double y) { const double y2 = y * y; return y * (1 - y2 * (1.0 / 6)); };
+        const double nr = std::min(std::fabs(lo), std::fabs(hi)), fr = std::max(std::fabs(lo), std::fabs(hi));
+        const double top = (lo <= 90 && hi >= 90) || (lo <= -90 && hi >= -90) ? 1.0 : sin_upper(std::max(fold(nr), fold(fr)) * D2R);
+        if (lo <= 0 && hi >= 0) return {0, top, 0};
+        return {sin_lower(std::min(fold(nr), fold(fr)) * D2R), top, flip * (hi < 0 ? -1 : 1)};
+    };
+    const Range x = range(ps * tt.fx, r * std::fabs(tt.fx)), y = range(pt * tt.fy, r * std::fabs(tt.fy));
+    return (x.sign * y.sign == -1 && tt.u >= 0) || x.hi * y.hi < tt.u - 1e-9;
+}
+
 void plan_mandel(Type4::Impl &I) {
     static const bool off = getenv("PARROCHA_NOMANDEL") != nullptr;
     for (Program &pr : I.programs) {
@@ -3564,7 +3641,7 @@ void jit_programs(Type4::Impl &I) {
 // Per lane this is the batch path's arithmetic and the same Brent (tortoise at the run start, power-of-two
 // restarts, bit-for-bit comparison of the non-counter slots, counters advanced by whole cycles): same result.
 // Lanes [0, n) of `cur` (stride Type4::LANES) are read and overwritten with the state after the run.
-struct StreamOut { u64 lane_units = 0, cycles = 0, boxed = 0, box_tries = 0; };
+struct StreamOut { u64 lane_units = 0, cycles = 0, boxed = 0, box_tries = 0, margin = 0; };
 
 
 #if PARROCHA_AVX2
@@ -3845,8 +3922,9 @@ bool counters_exact(u64 counters, size_t D, size_t units, const double *cur, int
 // inequalities and run as before; so do lanes whose z is not yet near the cycle, which try again later. A try is
 // a few dozen operations (a few hundred with trap tests), tried when the lane should be close enough.
 
-// First try after this many periods of a lane (most lanes that escape have by then); later tries when the lane
-// should have come close enough (box_certify's retry), or each time its age doubles.
+// First try after this many periods of a lane (most lanes that escape have by then; runs with nothing but the
+// step also try as the lane loads, box_load); later tries when the lane should have come close enough
+// (box_certify's retry), or each time its age doubles.
 constexpr u64 BOX_AGE0 = 8;
 
 // An affine form: c + Σ a[i]·ε_i + e·η, ε_i the box's coordinates and η anything, all in [-1, 1]. It encloses
@@ -3866,8 +3944,13 @@ struct BoxPlan {
     size_t D = 0;
     u64 counters = 0;      // the run's counters
     std::vector<i64> inc;  // per slot: a counter's increment per period (the step's)
-    // Programs that must be false on the discs: the period's others and the tail's (BoxTail::q).
+    // Programs that must be false on the discs: the period's others (the first nrun) and the tail's (BoxTail::q).
     std::vector<const Program *> falseq;
+    size_t nrun = 0;
+    // margin: the level-of-detail shortcut applies (box_margin): no program besides the step, an escape bound K
+    // of at least 4 and PARROCHA_NOMANDELMARGIN unset.
+    bool margin = false;
+    bool teseo_trap = false;  // trap tests (Program::trap) decided by trap_never, not box_affine
     std::vector<double> A;  // scratch registers (BoxAff<2>)
     // Lanes closed by an earlier run's certificate that holds over this whole run (the run lies within that run's
     // tail, with the same step): their state is still in its discs, so they close as they load.
@@ -3941,6 +4024,7 @@ bool box_plan(const Type4::Impl &I, const std::vector<const Program *> &prs, u64
             if (pr->dep_cond & ~(changing | fixed)) return false;
             bp.falseq.push_back(pr);
         }
+    bp.nrun = bp.falseq.size();
     const i64 own = i64(step - I.programs.data());
     BoxTail tail;
     {
@@ -3954,6 +4038,9 @@ bool box_plan(const Type4::Impl &I, const std::vector<const Program *> &prs, u64
     for (u32 pid : tail.q)
         if (std::find(bp.falseq.begin(), bp.falseq.end(), &I.programs[pid]) == bp.falseq.end()) bp.falseq.push_back(&I.programs[pid]);
     if (no_trap && !bp.falseq.empty()) return false;
+    static const bool no_margin = getenv("PARROCHA_NOMANDELMARGIN") != nullptr;
+    bp.margin = !no_margin && bp.falseq.empty() && ms.K >= 4;
+    bp.teseo_trap = !no_margin;
     bp.pid = u32(own);
     bp.end = u32(end);
     bp.dead = u32(tail.dead);
@@ -4101,9 +4188,9 @@ bool box_affine(const Program &pr, BoxAff<NS> *__restrict A, bool &taken, bool p
 
 // Tries to close a lane with state x (slots 0..D-1) and rem periods of its run left: true when the disc
 // certificate holds (see above), with add[o] (each counter slot o) the exact sum of the increments of those
-// periods. Otherwise retry: periods to wait before trying again (0: the default; rem: never, c is outside the
+// periods, and x's z possibly moved (into the disc the tail's tests are decided on: the caller stores it). Otherwise retry: periods to wait before trying again (0: the default; rem: never, c is outside the
 // regions the certificate covers).
-bool box_certify(BoxPlan &bp, const double *x, u64 rem, i64 *add, u64 &retry) {
+bool box_certify(BoxPlan &bp, double *x, u64 rem, i64 *add, u64 &retry) {
     using C = std::complex<double>;
     // |v|, rounded up by at most a few ulps (SL covers them); no hypot (slow), and squares that underflow
     // replaced by the larger component times 1.5 (> √2).
@@ -4113,6 +4200,28 @@ bool box_certify(BoxPlan &bp, const double *x, u64 rem, i64 *add, u64 &retry) {
     };
     const MandelStep &ms = bp.step->mandel;
     retry = 0;
+    // Program pq false on every state with z within r of ctr (each coordinate; the other slots as in x). g: its
+    // condition's gap and spread at the failure, when known (the radius that would do, about r·g[0]/g[1]/2).
+    auto prog_false = [&](const Program *pq, std::complex<double> ctr, double r, double *g) {
+        const TrapTest &tt = pq->trap;
+        const auto on_z = [&](u8 sl) { return sl == ms.x || sl == ms.y; };
+        if (bp.teseo_trap && tt.ok && on_z(tt.sx) && on_z(tt.sy)) {
+            const auto at = [&](u8 sl) { return sl == ms.x ? ctr.real() : ctr.imag(); };
+            if (trap_never(tt, at(tt.sx), at(tt.sy), r)) return true;
+            if (g) g[0] = 1, g[1] = 4;  // as teseo, a smaller disc: an eighth
+            return false;
+        }
+        using F = BoxAff<2>;
+        F *A = reinterpret_cast<F *>(bp.A.data());
+        constexpr double NaN = std::numeric_limits<double>::quiet_NaN();
+        for (size_t q = 0; q < bp.D; q++) A[q] = F{x[q], 0.0, {0.0, 0.0}};
+        A[ms.x] = F{ctr.real(), 0.0, {r, 0.0}};
+        A[ms.y] = F{ctr.imag(), 0.0, {0.0, r}};
+        for (size_t q = bp.D; q < bp.max_regs; q++) A[q].c = NaN;  // temporaries: written before read
+        for (size_t k = 0; k < bp.nconsts; k++) A[bp.max_regs + k] = F{bp.consts[k], 0.0, {0.0, 0.0}};
+        bool tk;
+        return box_affine<2>(*pq, A, tk, true, g) && !tk;
+    };
     const double cx = x[ms.cx], cy = x[ms.cy];
     if (!(std::fabs(cx) <= MandelStep::CB && std::fabs(cy) <= MandelStep::CB)) { retry = rem; return false; }
     // Outside the box around the cardioid ([-0.75, 0.375] x [-0.65, 0.65]) and the disc: never.
@@ -4120,13 +4229,19 @@ bool box_certify(BoxPlan &bp, const double *x, u64 rem, i64 *add, u64 &retry) {
     const C c(cx, cy), z(x[ms.x], x[ms.y]);
     // Rounding slack on the few operations below (|.|, the residuals): relative, generously.
     constexpr double SL = 1 + 1e-12;
+    // The principal square root (as teseo's attracting_fixed_point; libm's csqrt is several times slower). Only
+    // the cycle's estimate: its residuals below are measured, not assumed.
+    auto csqrt = [&](C v) {
+        const double m = mod(v), rx = std::sqrt(std::max(0.0, 0.5 * (m + v.real())));
+        return C(rx, std::copysign(std::sqrt(std::max(0.0, 0.5 * (m - v.real()))), v.imag()));
+    };
     C za, zb;
     if (mod(4.0 * (c + 1.0)) < 1) {  // period-2 disc: the 2-cycle's points
-        const C w = std::sqrt(-3.0 - 4.0 * c);
+        const C w = csqrt(-3.0 - 4.0 * c);
         za = (-1.0 + w) / 2.0, zb = (-1.0 - w) / 2.0;
         if (mod(z - zb) < mod(z - za)) std::swap(za, zb);
     } else {
-        za = zb = (1.0 - std::sqrt(1.0 - 4.0 * c)) / 2.0;  // main cardioid: the fixed point (|2ẑ| < 1 inside)
+        za = zb = (1.0 - csqrt(1.0 - 4.0 * c)) / 2.0;  // main cardioid: the fixed point (|2ẑ| < 1 inside)
         if (!(mod(2.0 * za) < 1)) { retry = rem; return false; }
     }
     auto res = [&](C p, C q) {  // |p² + c − q|, rounded up
@@ -4138,6 +4253,41 @@ bool box_certify(BoxPlan &bp, const double *x, u64 rem, i64 *add, u64 &retry) {
     // The smallest discs that hold z and the roundings (the smaller, the more trap tests are decided): the
     // fixed point's r solves r(2|ẑ| + r) + res + η <= r near its small root; a 2-cycle's the same through both.
     const double lam = mod(4.0 * za * zb);
+    auto escape_ok = [&](double h) { return ms.le ? h * h * SL + ms.eta_cond <= ms.K : h * h * SL + ms.eta_cond < ms.K; };
+    // A fixed point and nothing but the step in the period (the tail's tests run only after the run): z need not
+    // be in the small disc yet (teseo's will_enter / reaches_disk, trap_cycle.rs, with this step's own roundings).
+    // In D(ẑ, R), R >= |z − ẑ|, one step maps e = |z − ẑ| to at most a·e + b (a = 2|ẑ| + R, b = res + η): if
+    // a·R + b <= R the disc is invariant, and no step of the run leaves it or escapes if the escape test holds on
+    // it; after rem steps e <= a^rem·R + b/(1 − a) =: lim. A disc of radius rt >= lim that is invariant, passes
+    // the escape test and shows the tail's programs false then holds the lane's state at the run's end, as the
+    // certificate below needs. Tried at load: lanes deep in the cardioid close without a single step.
+    if (za == zb && bp.nrun == 0) {
+        const double b = rab + eta, R = da, a = (2 * ma + R) * SL;
+        if (a < 1 && (a * R + b) * SL <= R && ma + R <= MandelStep::ZB && escape_ok(ma + R)) {
+            bool fine = bp.falseq.empty();  // D(ẑ, R) itself will do
+            if (!fine) {
+                const double lim = (std::pow(a, double(rem)) * R + b / (1 - a)) * SL * SL;
+                // The smallest disc that is invariant (decides the most), no smaller than lim.
+                const double rinv = 4 * b / std::max(1e-300, 1 - 2 * ma);
+                double rt = std::max(lim, rinv);
+                if (!((rt * (2 * ma + rt) + b) * SL <= rt) || !escape_ok(ma + rt)) rt = 0;
+                if (rt > 0) {
+                    fine = true;
+                    for (const Program *pq : bp.falseq)
+                        if (!prog_false(pq, za, rt * SL, nullptr)) { fine = false; break; }
+                    // Undecided (or true) that close to the fixed point: a smaller z will not help either.
+                    if (!fine && rt == rinv) { retry = rem; return false; }
+                }
+            }
+            if (fine) {
+                for (size_t o = 0; o < bp.D; o++) add[o] = (bp.counters >> o & 1) ? i64(rem) * bp.inc[o] : 0;
+                // The state left must take the tail's branches as the final state does: ẑ, in the small disc
+                // (as teseo leaves the cycle's point), not z, which may lie outside it.
+                if (!bp.falseq.empty()) x[ms.x] = za.real(), x[ms.y] = za.imag();
+                return true;
+            }
+        }
+    }
     double ra = std::max(da, 4 * (std::max(rab, rba) + eta) * (1 + 2 * std::max(ma, mb)) / std::max(1e-300, 1 - lam));
     double rb = 0;
     bool ok = false;
@@ -4158,24 +4308,14 @@ bool box_certify(BoxPlan &bp, const double *x, u64 rem, i64 *add, u64 &retry) {
     // The escape test on both discs, and the discs within the bound the step's η assumes.
     const double ha = ma + ra, hb = mb + rb;
     if (!(ha <= MandelStep::ZB && hb <= MandelStep::ZB)) { return false; }
-    auto escape_ok = [&](double h) { return ms.le ? h * h * SL + ms.eta_cond <= ms.K : h * h * SL + ms.eta_cond < ms.K; };
     if (!escape_ok(ha) || !escape_ok(hb)) { return false; }
     // Every other program false on both discs (their bounding boxes; slots other than z as the lane has them).
     if (!bp.falseq.empty()) {
-        using F = BoxAff<2>;
-        F *A = reinterpret_cast<F *>(bp.A.data());
-        constexpr double NaN = std::numeric_limits<double>::quiet_NaN();
         double need = INFINITY;  // the radius the failing test would need, about (its gap over its spread)
         auto all_false = [&](C ctr, double r) {
             for (const Program *pq : bp.falseq) {
-                for (size_t g = 0; g < bp.D; g++) A[g] = F{x[g], 0.0, {0.0, 0.0}};
-                A[ms.x] = F{ctr.real(), 0.0, {r * SL, 0.0}};
-                A[ms.y] = F{ctr.imag(), 0.0, {0.0, r * SL}};
-                for (size_t g = bp.D; g < bp.max_regs; g++) A[g].c = NaN;  // temporaries: written before read
-                for (size_t k = 0; k < bp.nconsts; k++) A[bp.max_regs + k] = F{bp.consts[k], 0.0, {0.0, 0.0}};
-                bool tk;
                 double g[2] = {0, 0};
-                if (!box_affine<2>(*pq, A, tk, true, g) || tk) {
+                if (!prog_false(pq, ctr, r * SL, g)) {
                     need = g[1] > 0 && g[0] > 0 ? r * g[0] / g[1] / 2 : 0;
                     return false;
                 }
@@ -4193,6 +4333,56 @@ bool box_certify(BoxPlan &bp, const double *x, u64 rem, i64 *add, u64 &retry) {
     }
     for (size_t o = 0; o < bp.D; o++) add[o] = (bp.counters >> o & 1) ? i64(rem) * bp.inc[o] : 0;
     return true;
+}
+
+// The level-of-detail shortcut (PARROCHA_NOMANDELMARGIN=1 turns it off), as teseo (fcff923,
+// src/function/batch/eval.rs, in_main_components and run_mandelbrot): a lane on the critical orbit (z = 0 or
+// z = c, the run's start of an escape-time rendering) whose c is inside the main cardioid or the period-2 disc by
+// teseo's margin (2e-12 on its inequalities) is taken never to escape, and gains the whole run's count without a
+// step. True for the orbit of z² + c in exact arithmetic (it converges to the attracting cycle); not proven for
+// the rounded iteration, which near the boundary (multiplier within ~1e-6 of 1) may wander for longer than the
+// run and, in principle, escape. Only where nothing but the step is tested (BoxPlan::margin).
+inline bool box_margin(const BoxPlan &bp, const double *x) {
+    const MandelStep &ms = bp.step->mandel;
+    const double cr = x[ms.cx], ci = x[ms.cy], zr = x[ms.x], zi = x[ms.y];
+    if (!((zr == cr && zi == ci) || (zr == 0 && zi == 0))) return false;
+    const double xq = cr - 0.25, y2 = ci * ci, q = xq * xq + y2;
+    const bool cardioid = q * (q + xq) + 2.0e-12 < 0.25 * y2;
+    const double x1 = cr + 1.0;
+    const bool disk = x1 * x1 + y2 + 2.0e-12 < 0.0625;
+    return cardioid || disk;
+}
+
+// Before lane li (its state in cur) loads into a run of `count` periods: true when it closes at once, with add[o]
+// what its counter slots gain: an earlier certificate covers the run (BoxPlan::covered), or (nothing but the step
+// in the period) the margin shortcut or the certificate holds from its state as it is. Else first: the periods
+// before its first try.
+bool box_load(BoxPlan &bp, double *cur, int li, u64 count, i64 *add, u64 &first, StreamOut &so) {
+    constexpr int L = Type4::LANES;
+    first = BOX_AGE0;
+    auto all = [&]() {
+        for (size_t o = 0; o < bp.D; o++) add[o] = (bp.counters >> o & 1) ? i64(count) * bp.inc[o] : 0;
+    };
+    if (bp.covered(li)) { all(); return true; }
+    if (bp.nrun) return false;
+    double x[16];
+    for (size_t k = 0; k < bp.D; k++) x[k] = cur[k * L + size_t(li)];
+    if (bp.margin && box_margin(bp, x)) {
+        all();
+        so.margin++;
+        bp.mark(li);
+        return true;
+    }
+    so.box_tries++;
+    u64 retry;
+    if (box_certify(bp, x, count, add, retry)) {
+        const MandelStep &ms = bp.step->mandel;
+        cur[ms.x * L + size_t(li)] = x[ms.x], cur[ms.y * L + size_t(li)] = x[ms.y];
+        bp.mark(li);
+        return true;
+    }
+    first = retry ? retry : BOX_AGE0;
+    return false;
 }
 
 template <int W>
@@ -4226,6 +4416,7 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
     size_t kf = k0;
     StreamOut so;
     int next = 0, live = 0;
+    u64 first = BOX_AGE0;  // the next lane's first try at the certificate (box_load), periods after its load
     int ng = W / 4;  // groups of 4 slots run: every lane sits in the first 4·ng slots
     auto set_evt = [&](int j) { evt[j] = det[j] ? 0 : std::min({s0[j] + count, b0[j] + pw[j], att[j]}); };
     auto load = [&](int j) {  // next < n
@@ -4233,20 +4424,18 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
         lane[j] = li;
         for (size_t k = 0; k < D; k++) R[k * W + size_t(j)] = tort[k * W + size_t(j)] = cur[k * L + size_t(li)];
         s0[j] = P, b0[j] = P, pw[j] = fast ? 8 : 1, det[j] = 0, rem[j] = 0, mult[j] = 0;
-        att[j] = bp ? P + BOX_AGE0 : ~u64(0);
+        att[j] = bp ? P + first : ~u64(0);
         set_evt(j);
         live++;
         empty &= ~(u64(1) << j);
     };
-    // Lanes an earlier certificate covers (BoxPlan::covered): final at once, their counters advanced.
+    // Lanes that close as they load (box_load): final at once, their counters advanced.
     auto skip_covered = [&]() {
         if (!bp) return;
-        while (next < n && bp->covered(next)) {
-            for (size_t k = 0; k < D; k++) {
-                double v = cur[k * L + size_t(next)];
-                if (counters >> k & 1) v += double(i64(count) * bp->inc[k]);
-                cur[k * L + size_t(next)] = v;
-            }
+        i64 add[16];
+        while (next < n && box_load(*bp, cur, next, count, add, first, so)) {
+            for (size_t k = 0; k < D; k++)
+                if (counters >> k & 1) cur[k * L + size_t(next)] += double(add[k]);
             next++;
             so.boxed++;
         }
@@ -4416,7 +4605,7 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
                 u64 retry;
                 if (box_certify(*bp, x, count - done, add, retry)) {
                     for (size_t k = 0; k < D; k++)
-                        if (counters >> k & 1) R[k * W + size_t(j)] += double(add[k]);
+                        R[k * W + size_t(j)] = counters >> k & 1 ? R[k * W + size_t(j)] + double(add[k]) : x[k];
                     so.boxed++;
                     bp->mark(lane[j]);
                     retire(j);
@@ -4503,9 +4692,11 @@ StreamOut run_stream_loop(const Program &pr, const std::vector<double> &consts, 
     for (;;) {
         for (int j = 0; j < 4 && next < n; j++) {
             if (lane[j] >= 0) continue;
-            if (bp && bp->covered(next)) {  // as run_stream's skip_covered
+            u64 first = BOX_AGE0;
+            i64 add[16];
+            if (bp && box_load(*bp, cur, next, count, add, first, so)) {  // as run_stream's skip_covered
                 for (size_t k = 0; k < D; k++)
-                    if (counters >> k & 1) cur[k * L + size_t(next)] += double(i64(count) * bp->inc[k]);
+                    if (counters >> k & 1) cur[k * L + size_t(next)] += double(add[k]);
                 next++, j--;
                 so.boxed++;
                 continue;
@@ -4515,7 +4706,7 @@ StreamOut run_stream_loop(const Program &pr, const std::vector<double> &consts, 
             for (size_t k = 0; k < D; k++) R[k * W + size_t(j)] = ctl.tort[k][j] = cur[k * L + size_t(li)];
             ctl.s0[j] = ctl.b0[j] = P, ctl.pw[j] = 8, ctl.nsave[j] = P + 8;
             evt[j] = P + count, det[j] = 0, mult[j] = 0;
-            att[j] = bp ? P + BOX_AGE0 : ~u64(0);
+            att[j] = bp ? P + first : ~u64(0);
             ctl.live[j] = ctl.seek[j] = ~u64(0);
             live++;
         }
@@ -4572,7 +4763,7 @@ StreamOut run_stream_loop(const Program &pr, const std::vector<double> &consts, 
             u64 retry;
             if (box_certify(*bp, x, count - done, add, retry)) {
                 for (size_t q = 0; q < D; q++)
-                    if (counters >> q & 1) R[q * W + size_t(j)] += double(add[q]);
+                    R[q * W + size_t(j)] = counters >> q & 1 ? R[q * W + size_t(j)] + double(add[q]) : x[q];
                 so.boxed++;
                 bp->mark(lane[j]);
                 retire(j);
@@ -4595,9 +4786,9 @@ static void report_stats() {
     fprintf(stderr, "type4 eval: %llu batches, %llu lanes, %llu cycles found, %llu units executed (%.0f per batch)\n",
             (unsigned long long)g_batches.load(), (unsigned long long)g_lanes.load(), (unsigned long long)g_cycles.load(),
             (unsigned long long)g_units.load(), double(g_units.load()) / double(std::max<u64>(1, g_batches.load())));
-    fprintf(stderr, "type4 eval: %llu lane-units (%.0f per lane); z² + c certificate: %llu lanes closed in %llu tries\n",
+    fprintf(stderr, "type4 eval: %llu lane-units (%.0f per lane); z² + c certificate: %llu lanes closed in %llu tries, %llu by the margin\n",
             (unsigned long long)g_lane_units.load(), double(g_lane_units.load()) / double(std::max<u64>(1, g_lanes.load())),
-            (unsigned long long)g_boxed.load(), (unsigned long long)g_box_tries.load());
+            (unsigned long long)g_boxed.load(), (unsigned long long)g_box_tries.load(), (unsigned long long)g_margin.load());
 }
 
 void Type4::eval(const double *in, double *out, int n_total, Scratch &s) const {
@@ -4769,6 +4960,7 @@ void Type4::eval(const double *in, double *out, int n_total, Scratch &s) const {
 #endif
                     so = run_stream<32>(prs, I.consts, I.max_regs, (run_end - pos) / q, counters, cur, n, !no_fast && exact, bp);
                     g_boxed += so.boxed;
+                    g_margin += so.margin;
                     g_box_tries += so.box_tries;
                     s.cycles_found += so.cycles;
                     lane_units += so.lane_units;
