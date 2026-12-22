@@ -151,7 +151,15 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   cycle is seen cannot change the counts) the reference state moves less often (`PARROCHA_NOFASTBRENT=1` keeps
   the schedule above), and on x86-64 a run of one unit is a single loop over 4 lanes kept in vector registers
   that also stops a lane at a fixed point the period it is reached and moves the reference state itself
-  (`PARROCHA_NOJLOOP=1` turns it off);
+  (`PARROCHA_NOJLOOP=1` turns it off); a run whose unit is the escape-time step z ← z² + c (recognised from
+  the polynomials it computes, any spelling; taken while zx² + zy² < K, a counter adding a constant), whose z no
+  later unit or output reads, closes a lane whose c is inside the main cardioid or the period-2 disc as soon as
+  its z is near the attracting fixed point or 2-cycle: two discs around the cycle's points are shown to map into
+  each other under the step as computed, its roundings bounded from its instructions, with the escape test true
+  and every other test of the run and of what follows it (orbit traps) false on them, so the counter gets its
+  full value at once; exact, not an approximation (lanes at or near the boundary, such as c = 1/4 or −3/4, fail
+  the bounds and iterate as before; `PARROCHA_NOMANDEL=1` turns it off, `PARROCHA_NOMANDELTRAP=1` only for runs
+  with other tests);
   shadings of types 1–7.
 - **Patterns**: coloured tiling patterns are sampled point by point through any depth of nesting, down to the
   level where a cell is smaller than a pixel, below which a cell contributes its exact average colour.
@@ -216,6 +224,7 @@ on device-space size alone (never on recognising a file) and can be turned off f
 | Stroke < ½ px wide | joins dropped, caps as square extensions | — |
 | Path of ≥ 10,000 edges enclosing ≤ 1 px² each, overlapping itself in ≥ 1 pixel in 20 | per pixel, its non-zero union: the exact area S of its pieces times the share of it not counted twice, measured where the winding number is followed along one line per pixel row and one per column (in cells of 1/256 px); exact where pieces only touch | — (`PARROCHA_UNIONLINES=n`: n lines each way, rounded down to a power of two up to 16) |
 | Path of ≥ 4,096 needles (thin triangles: base ≤ ½ px and ≤ a tenth of their length) pointing every way, that comes down to convex loops all turning one way | per pixel 1 − exp(−A), A the needles' area spread along their axes with weight 1 − s towards the tip: the expected cover of pieces that overlap at random, the model of pdf-arena's ovillo reference; the true union (16×16 samples a pixel) in 16 px tiles touched by any other shape, with ≤ 48 needles, or whose needles share one or two directions, and nowhere if 32 sampled rows and columns of the true union disagree with the model (the idea comes from teseo) | `PARROCHA_OVILLO_EXACT=1`: the exact non-zero union everywhere (row above). The model is what the arena's reference draws, so it scores closer to it; the exact union is the true coverage of the path, which the model only approximates |
+| (Not a level of detail: listed for comparison with engines that approximate it.) Escape-time iteration of z ← z² + c with c inside the main cardioid or the period-2 disc | the iteration count without iterating, once z is in discs around the attracting cycle proven (roundings included) to map into each other with every test decided: the same count iteration gives, bit for bit; nothing is assumed beyond the 1e-14 error bound of the sine kernel used for trap tests | `PARROCHA_NOMANDEL=1`, `PARROCHA_NOMANDELTRAP=1` (runs with trap tests) |
 | Shape inside a 2×2 px box | per pixel, the summed area of its pieces, capped at 1 | — |
 
 ## Acknowledgements

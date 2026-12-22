@@ -380,6 +380,86 @@ static void type4_orbit_runs() {
     if (bad) printf("  orbit runs: %d of %d lanes differ\n", bad, n);
 }
 
+// The z² + c certificate (Type4::lanes_closed): a run of escape-time steps whose z is not read afterwards gives
+// the same counts as iterating, for c deep inside the cardioid and the period-2 disc (closed early), near and on
+// their boundaries (c = 1/4, the contact point −3/4, multipliers 1 − 10^-k: closed only when provable, else
+// iterated), outside, with and without an orbit trap. A later test of z that the certificate decides on its
+// discs (zx > 0) may let it close lanes; a run whose final z is read otherwise (an output, a later sum) must
+// close nothing.
+static void type4_mandel_runs() {
+    const std::string step = " { 2 copy mul 2 mul 4 index add 3 1 roll dup mul exch dup mul exch sub 4 index add exch "
+                             "3 2 roll 1 add 3 1 roll } if\n";
+    const std::string esc = "1 index dup mul 1 index dup mul add 4 lt";
+    const std::string trap = "1 index 1677 mul sin 1 index 1677 mul sin mul 0.85 gt { pop 1e10 } if ";
+    const int N = 3000;
+    // Inputs: c by its multiplier λ (cardioid: c = λ/2 − λ²/4; disc: c = λ/4 − 1), |λ| from 0 to 1 − 1e-9 and
+    // exactly 1, plus random points around both and the two special points.
+    std::mt19937 rng(7);
+    std::vector<std::pair<double, double>> cs = {{0.25, 0}, {-0.75, 0}, {-0.75, 1e-9}, {0.25 - 1e-9, 0}, {0, 0}, {-1, 0}};
+    for (int k = 0; k <= 9; k++)
+        for (int a = 0; a < 24; a++) {
+            const double m = k == 9 ? 1.0 : 1 - std::pow(10.0, -double(k) - 0.3 * (a % 3)), ang = a * 0.2617993877991494 + 0.01 * k;
+            const double lx = m * std::cos(ang), ly = m * std::sin(ang);
+            cs.push_back({lx / 2 - (lx * lx - ly * ly) / 4, ly / 2 - lx * ly / 2});  // cardioid
+            cs.push_back({lx / 4 - 1, ly / 4});                                    // period-2 disc
+        }
+    while (cs.size() < 1500) {
+        const double x = -2 + 2.6 * double(rng() % 100000) / 100000.0, y = -1.2 + 2.4 * double(rng() % 100000) / 100000.0;
+        cs.push_back({x, y});
+    }
+    const int n = int(cs.size());
+    std::vector<double> in(size_t{2} * Type4::LANES), out(size_t{3} * Type4::LANES);
+    for (int i = 0; i < n; i++) in[size_t(i)] = cs[size_t(i)].first, in[size_t(Type4::LANES) + size_t(i)] = cs[size_t(i)].second;
+    auto sind = [](double x) { return std::sin(std::fmod(x, 360.0) * (3.14159265358979323846 / 180.0)); };
+    // with_trap: a trap before each step; tail: "" (k only), "z" (k, zx, zy out), "read" (a later test of zx),
+    // "sum" (k + 1000·zx out).
+    for (int with_trap = 0; with_trap < 2; with_trap++)
+        for (const char *tail : {"", "z", "read", "sum"}) {
+            std::string code = "{ 0 0 0\n";
+            for (int i = 0; i < N; i++) code += (with_trap ? trap : "") + esc + step;
+            const std::string t = tail;
+            if (t == "z") code += "5 -2 roll pop pop }";
+            else if (t == "read") code += "1 index 0 gt { 3 2 roll 1000 add 3 1 roll } if pop pop 3 1 roll pop pop }";
+            else if (t == "sum") code += "pop 1000 mul add 3 1 roll pop pop }";
+            else code += "pop pop 3 1 roll pop pop }";
+            const int nout = t == "z" ? 3 : 1;
+            const double dom[4] = {-2.5, 2.5, -2.5, 2.5};
+            auto f = compile_type4(Bytes{reinterpret_cast<const u8 *>(code.data()), code.size()}, 2, nout, dom);
+            CHECK(f.has_value());
+            if (!f) continue;
+            Type4 &ty = **f;
+            for (int k = 0; k < nout; k++) ty.range[2 * k] = -1e300, ty.range[2 * k + 1] = 1e300;
+            auto s = ty.make_scratch();
+            const u64 before = Type4::lanes_closed();
+            ty.eval(in.data(), out.data(), n, *s);
+            const u64 closed = Type4::lanes_closed() - before;
+            int bad = 0;
+            for (int i = 0; i < n; i++) {
+                const double cx = cs[size_t(i)].first, cy = cs[size_t(i)].second;
+                double zx = 0, zy = 0, k = 0;
+                for (int u = 0; u < N; u++) {
+                    if (with_trap && sind(zx * 1677) * sind(zy * 1677) > 0.85) zy = 1e10;
+                    if (zx * zx + zy * zy < 4) {
+                        const double y = zx * zy * 2 + cy;
+                        zx = (zx * zx - zy * zy) + cx;
+                        zy = y;
+                        k += 1;
+                    }
+                }
+                if (t == "read" && zx > 0) k += 1000;
+                if (t == "sum") k = k + zx * 1000;
+                bool ok = out[size_t(i)] == k;
+                if (t == "z") ok = ok && out[size_t(Type4::LANES) + size_t(i)] == zx && out[size_t(2 * Type4::LANES) + size_t(i)] == zy;
+                bad += !ok;
+            }
+            CHECK(bad == 0);
+            if (bad) printf("  mandel runs (trap %d, tail '%s'): %d of %d lanes differ\n", with_trap, tail, bad, n);
+            const bool off = getenv("PARROCHA_NOMANDEL") || ((with_trap || t == "read") && getenv("PARROCHA_NOMANDELTRAP"));
+            if (t.empty() || t == "read") CHECK(off ? closed == 0 : closed > 100);  // closed lanes (not near the boundaries)
+            else CHECK(closed == 0);                            // z is read: it must not
+        }
+}
+
 // mod of an overflowed square is NaN in the lane executor (inf - trunc(inf/7)*7): the comparisons after it may
 // see a NaN, so the two spellings must not merge, and each keeps its own NaN behaviour.
 static void type4_nan_merge_mod() {
@@ -492,6 +572,7 @@ int main() {
     type4_nan_merge();
     type4_nan_merge_mod();
     type4_orbit_runs();
+    type4_mandel_runs();
     token_pipe();
     numbers();
     lexer_numbers();

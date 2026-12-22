@@ -34,6 +34,9 @@ public:
         std::vector<u32> perm;      // batch position → input lane
         std::vector<double> regs2;  // register file for the gathered true lanes of a sparse branch (consts preloaded)
         std::vector<u32> idx;       // their batch positions
+        // Per lane, once the z² + c certificate closed it (see box_certify): the unit position up to which its
+        // state stays in the certificate's discs, and the step program (0: none).
+        std::vector<u32> mandel_until, mandel_pid;
         u64 cycles_found = 0;
     };
 
@@ -50,7 +53,8 @@ public:
     ~Type4();
     size_t units() const;
     size_t programs() const;
-    size_t programs_used() const;  // distinct programs in the unit sequence (after the NaN-blind merge)
+    size_t programs_used() const;
+    static u64 lanes_closed();     // lanes the z² + c certificate has closed so far (all instances; for tests)  // distinct programs in the unit sequence (after the NaN-blind merge)
     // Lanes per eval() worth filling: branchy programs gain from wide batches (lanes freeze and compact);
     // straight-line code is cache-bound and prefers batches that stay in L1/L2.
     int batch_hint() const;

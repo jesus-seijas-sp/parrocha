@@ -15,7 +15,10 @@
 #include <cstddef>
 #include <chrono>
 #include <cmath>
+#include <complex>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <memory>
 #include <cstdio>
 #include <cstdlib>
@@ -687,6 +690,16 @@ struct Instr {
     const ModChain *chain = nullptr;  // IModChain
 };
 
+// A program that is the escape-time step z ← z² + c (see box_certify): slots x, y hold z, cx, cy hold c; it takes
+// the step while zx² + zy² < K (<= K: le). eta bounds the distance of the computed step from z² + c, and eta_cond
+// that of the computed zx² + zy², for |zx|, |zy| <= ZB and |cx|, |cy| <= CB.
+struct MandelStep {
+    static constexpr double ZB = 2, CB = 2;
+    bool ok = false, le = false;
+    u8 x = 0, y = 0, cx = 0, cy = 0;
+    double K = 0, eta = 0, eta_cond = 0;
+};
+
 struct Program {
     // Registers 0..din-1 hold the incoming stack slots.
     u16 din = 0, nregs = 0;
@@ -725,6 +738,25 @@ struct Program {
     std::vector<u16> skip_in;
     double skip_G = 0, skip_E = -1;
     int exec_block = 0;  // lanes per strip-mined block of `then_` (0: the default), set for long mod chains
+    // For Impl::live and box_certify: the stack slots (bit i: slot i, slots >= 63 share bit 63) the condition reads,
+    // and per output slot those its value reads on either branch; the slots `then` leaves as they are (keep); a
+    // counter slot's increment (count_k[o] for bit o of `counters`). dep_out empty: unknown (every slot read).
+    u64 dep_cond = 0, keep = 0;
+    std::vector<u64> dep_out;
+    std::vector<double> count_k;
+    MandelStep mandel;  // plan_mandel
+};
+
+// The tail of a run: the units after it up to where no changing slot is live. Each is the run's program (a
+// one-program run) or one of `q`, programs whose condition reads only changing slots and slots the run never
+// changes (not counters), and which box_certify shows false on every state the lane may be in. A lane closed
+// early (its changing slots left as they are, not its final state) then runs the tail as usual, taking the
+// same branches as from its final state and adding the same to its counters, and its changing slots are dead
+// after. Cached per run end and program (Impl::box_tails).
+struct BoxTail {
+    bool ok = false;
+    std::vector<u32> q;
+    size_t dead = 0;  // the position where no changing slot is live any more
 };
 
 #include "type4_x64.inc"
@@ -735,6 +767,11 @@ struct Type4::Impl {
     std::vector<Program> programs;
     std::vector<u32> seq;       // program per unit position
     std::vector<u32> run_end;   // first position after the run of identical programs starting here
+    // live[p]: the stack slots (bit 63: slots >= 63) that units p.. or the outputs read before writing them; empty
+    // when not computed (see plan_live). A run whose changing slots are not live at its end needs only its counters.
+    std::vector<u64> live;
+    mutable std::mutex box_mu;  // box_tails, filled during eval
+    mutable std::map<std::pair<size_t, i64>, BoxTail> box_tails;
     u16 max_regs = 0;
     u16 max_depth = 0;
     std::vector<double> consts;  // pool, placed at registers [max_regs, max_regs + consts.size())
@@ -750,11 +787,15 @@ struct Type4::Impl {
 };
 
 void plan_skip(Type4::Impl &I);     // fills Program::skip where `pre` qualifies
+void plan_live(Type4::Impl &I, int nout);  // fills Impl::live
+void plan_mandel(Type4::Impl &I);          // fills Program::mandel
 void jit_programs(Type4::Impl &I);  // fills Program::jpre / jthen where possible (AArch64; x86-64 with AVX2 on Linux)
 
 Type4::Type4() = default;
 Type4::~Type4() = default;
 size_t Type4::units() const { return impl->seq.size(); }
+static std::atomic<u64> g_boxed{0};  // lanes closed by the z² + c certificate (box_certify), all evaluations
+u64 Type4::lanes_closed() { return g_boxed.load(); }
 size_t Type4::programs() const { return impl->programs.size(); }
 size_t Type4::programs_used() const {
     std::vector<u8> used(impl->programs.size(), 0);
@@ -1566,23 +1607,34 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
                         bool counting = tn.op == Op::Add && g.deps[t[c]] == bit &&
                                         ((g.nodes[tn.a].op == Op::Slot && g.nodes[tn.b].op == Op::Const) ||
                                          (g.nodes[tn.b].op == Op::Slot && g.nodes[tn.a].op == Op::Const));
+                        double k = 0;
                         if (counting) {
-                            double k = g.nodes[tn.a].op == Op::Const ? g.nodes[tn.a].k : g.nodes[tn.b].k;
+                            k = g.nodes[tn.a].op == Op::Const ? g.nodes[tn.a].k : g.nodes[tn.b].k;
                             counting = k == std::trunc(k) && std::fabs(k) < 1e6;
                         }
                         bool read = (g.deps[cond] & bit) != 0;
                         for (size_t o = 0; o < depth && !read; o++)
                             if (o != c && (g.deps[t[o]] & bit)) read = true;
                         if (read) continue;
-                        if (counting) pr.counters |= bit;
+                        if (counting) {
+                            pr.counters |= bit;
+                            pr.count_k.resize(depth, 0.0);
+                            pr.count_k[c] = k;
+                        }
                         else if (t[c] == g.slot(int(c))) pr.passive |= bit;
                     }
                 }
+                pr.dep_cond = g.deps[cond];
+                for (size_t o = 0; o < t.size(); o++) pr.dep_out.push_back(g.deps[t[o]] | (o < e.size() ? g.deps[e[o]] : ~u64(0)));
+                if (t.size() == depth)
+                    for (size_t c = 0; c < depth && c < 63; c++)
+                        if (t[c] == g.slot(int(c))) pr.keep |= u64(1) << c;
             } else {
                 std::vector<u32> outs = has_if ? (g.nodes[cond].k != 0 ? t : e) : t;
                 pr.has_if = false;
                 gen.emit(outs, pr.then_, {});
                 for (u32 v : outs) pr.out_then.push_back(gen.reg(v));
+                for (u32 v : outs) pr.dep_out.push_back(g.deps[v]);
             }
             {
                 UnitRoots ur;
@@ -1987,6 +2039,7 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
 
     jit_programs(I);
     plan_skip(I);
+    plan_mandel(I);
     if (getenv("PARROCHA_DUMP4")) {
         for (size_t q = 0; q < I.programs.size(); q++) {
             const Program &pr = I.programs[q];
@@ -2034,6 +2087,7 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
     I.run_end.resize(I.seq.size());
     for (size_t k = I.seq.size(); k-- > 0;)
         I.run_end[k] = (k + 1 < I.seq.size() && I.seq[k + 1] == I.seq[k]) ? I.run_end[k + 1] : u32(k + 1);
+    plan_live(I, nout);
     if (getenv("PARROCHA_TRAZA")) {
         fprintf(stderr, "  runs:");
         int shown = 0;
@@ -2052,6 +2106,7 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
         u->max_depth = I.max_depth;
         u->consts = I.consts;
         u->has_int = I.has_int;
+        plan_live(*u, nout);
         I.unmerged = std::move(u);
     }
     return fn;
@@ -2107,6 +2162,36 @@ inline double sincos_lane(double x) {
     const bool odd = (qm == 1.0) | (qm == 3.0);
     const double sc = odd ? cs : sn;
     return qm >= 2.0 ? -sc : sc;
+}
+
+// Both sincos_lane<false>(x) and sincos_lane<true>(x) from one reduction (the same values).
+inline void sincos_pair(double x, double &sn_out, double &cs_out) {
+    constexpr double pio2_1 = 1.57079632673412561417e+00, pio2_2 = 6.07710050630396597660e-11,
+                     pio2_2t = 2.02226624879595063154e-21, invpio2 = 6.36619772367581382433e-01;
+    constexpr double RND = 6755399441055744.0;
+    double q = (x * invpio2 + RND) - RND;
+    double t = x - q * pio2_1;
+    double w = q * pio2_2;
+    double t2 = t - w;
+    w = q * pio2_2t - ((t - t2) - w);
+    double y0 = t2 - w, y1 = (t2 - y0) - w;
+    double z = y0 * y0;
+    constexpr double S1 = -1.66666666666666324348e-01, S2 = 8.33333333332248946124e-03,
+                     S3 = -1.98412698298579493134e-04, S4 = 2.75573137070700676789e-06,
+                     S5 = -2.50507602534068634195e-08, S6 = 1.58969099521155010221e-10;
+    double v = z * y0;
+    double rs = S2 + z * (S3 + z * (S4 + z * (S5 + z * S6)));
+    double sn = y0 - ((z * (0.5 * y1 - v * rs) - y1) - v * S1);
+    constexpr double C1 = 4.16666666666666019037e-02, C2 = -1.38888888888741095749e-03,
+                     C3 = 2.48015872894767294178e-05, C4 = -2.75573143513906633035e-07,
+                     C5 = 2.08757232129817482790e-09, C6 = -1.13596475577881948265e-11;
+    double rc = z * (C1 + z * (C2 + z * (C3 + z * (C4 + z * (C5 + z * C6)))));
+    double hz = 0.5 * z, ww = 1.0 - hz;
+    double cs = ww + (((1.0 - ww) - hz) + (z * rc - y0 * y1));
+    const double qm = q - 4.0 * std::floor(q * 0.25);  // sin: 0 sn, 1 cs, 2 −sn, 3 −cs; cos one quadrant on
+    const double qc = qm + 1.0 >= 4.0 ? qm - 3.0 : qm + 1.0;
+    auto pick = [&](double m) { const double sc = (m == 1.0) | (m == 3.0) ? cs : sn; return m >= 2.0 ? -sc : sc; };
+    sn_out = pick(qm), cs_out = pick(qc);
 }
 
 #if PARROCHA_AVX2
@@ -3088,6 +3173,218 @@ void skip_static(Program &pr) {
 }
 #endif
 
+// Program::mandel. pre and then evaluated over polynomials of degree <= 2 in the stack slots, every coefficient
+// computed exactly (else no match: a spelling whose real polynomial is z² + c, never one that only rounds to it);
+// then the outputs and the condition compared with the quadratic step; then a bound on the instructions'
+// roundings, from magnitudes, for |zx|, |zy| <= ZB and |cx|, |cy| <= CB.
+namespace {
+struct MPoly {
+    bool ok = false;
+    double c0 = 0, l[16] = {}, q[16][16] = {};  // q[i][j], i <= j: the coefficient of slot i · slot j
+    int deg = 0;
+};
+inline bool ex_add(double a, double b, double &r) {
+    r = a + b;
+    const double bb = r - a;
+    return (a - (r - bb)) + (b - bb) == 0 && std::isfinite(r);
+}
+inline bool ex_mul(double a, double b, double &r) {
+    r = a * b;
+    return std::fma(a, b, -r) == 0 && std::isfinite(r);
+}
+bool mp_add(const MPoly &a, const MPoly &b, double sb, MPoly &z, int D) {
+    z = MPoly{};
+    bool ok = a.ok && b.ok && ex_add(a.c0, sb * b.c0, z.c0);
+    for (int i = 0; i < D && ok; i++) {
+        ok &= ex_add(a.l[i], sb * b.l[i], z.l[i]);
+        for (int j = i; j < D && ok; j++) ok &= ex_add(a.q[i][j], sb * b.q[i][j], z.q[i][j]);
+    }
+    z.deg = std::max(a.deg, b.deg);
+    z.ok = ok;
+    return ok;
+}
+bool mp_mul(const MPoly &a, const MPoly &b, MPoly &z, int D) {
+    z = MPoly{};
+    if (!a.ok || !b.ok || a.deg + b.deg > 2) return false;
+    bool ok = ex_mul(a.c0, b.c0, z.c0);
+    auto acc = [&](double &t, double u, double v) {
+        double p, s;
+        ok &= ex_mul(u, v, p) && ex_add(t, p, s);
+        t = s;
+    };
+    for (int i = 0; i < D && ok; i++) {
+        acc(z.l[i], a.c0, b.l[i]);
+        acc(z.l[i], b.c0, a.l[i]);
+        for (int j = i; j < D && ok; j++) {
+            acc(z.q[i][j], a.c0, b.q[i][j]);
+            acc(z.q[i][j], b.c0, a.q[i][j]);
+        }
+        for (int j = 0; j < D && ok; j++) acc(z.q[std::min(i, j)][std::max(i, j)], a.l[i], b.l[j]);
+    }
+    z.deg = a.deg + b.deg;
+    z.ok = ok;
+    return ok;
+}
+}  // namespace
+
+void plan_mandel(Type4::Impl &I) {
+    static const bool off = getenv("PARROCHA_NOMANDEL") != nullptr;
+    for (Program &pr : I.programs) {
+        pr.mandel = MandelStep{};
+        const int D = pr.din;
+        if (off || !pr.has_if || !pr.identity_on_false || D < 4 || D > 16 || pr.out_then.size() != size_t(D) ||
+            pr.pre.size() + pr.then_.size() > 64)
+            continue;
+        const size_t NR = size_t(I.max_regs) + I.consts.size();
+        std::vector<MPoly> P(NR);
+        std::vector<u8> cmp_le(NR, 2);  // a comparison's result: 0 Lt, 1 Le, 2 none
+        std::vector<u16> cmp_a(NR, 0);
+        std::vector<MPoly> cmp_pa(NR), cmp_pb(NR);
+        for (int s = 0; s < D; s++) P[size_t(s)].ok = true, P[size_t(s)].l[s] = 1, P[size_t(s)].deg = 1;
+        for (size_t k = 0; k < I.consts.size(); k++) P[I.max_regs + k].ok = true, P[I.max_regs + k].c0 = I.consts[k];
+        bool fine = true;
+        auto run = [&](const std::vector<Instr> &code) {
+            for (const Instr &in : code) {
+                if (in.op >= Op::IAdd) { fine = false; return; }
+                MPoly kb;
+                kb.ok = true, kb.c0 = in.kb;
+                const MPoly &a = P[in.a], &b = in.bimm ? kb : P[in.b];
+                MPoly z;
+                cmp_le[in.dst] = 2;
+                switch (in.op) {
+                case Op::Const: z.ok = true, z.c0 = in.k; break;
+                case Op::Add: mp_add(a, b, 1, z, D); break;
+                case Op::Sub: mp_add(a, b, -1, z, D); break;
+                case Op::Mul: mp_mul(a, b, z, D); break;
+                case Op::Neg: { MPoly zero; zero.ok = true; mp_add(zero, a, -1, z, D); break; }
+                case Op::MulAddK: {
+                    MPoly p;
+                    kb.c0 = in.kb;
+                    if (mp_mul(a, P[in.b], p, D)) mp_add(p, kb, 1, z, D);
+                    break;
+                }
+                case Op::Lt: case Op::Le:
+                    cmp_le[in.dst] = in.op == Op::Le;
+                    cmp_a[in.dst] = in.a;
+                    cmp_pa[in.dst] = a, cmp_pb[in.dst] = b;
+                    break;
+                default: break;  // not a polynomial: z.ok stays false
+                }
+                P[in.dst] = z;
+            }
+        };
+        run(pr.pre);
+        if (!fine || cmp_le[pr.cond] == 2) continue;
+        const MPoly pa = cmp_pa[pr.cond], pb = cmp_pb[pr.cond];
+        const bool le = cmp_le[pr.cond] == 1;
+        const u16 sreg = cmp_a[pr.cond];
+        run(pr.then_);
+        if (!fine) continue;
+        auto out = [&](int o) -> const MPoly & { return P[pr.out_then[size_t(o)]]; };
+        // q, l, c0 equal to the given terms and zero elsewhere.
+        auto is = [&](const MPoly &p, std::initializer_list<std::tuple<int, int, double>> qs, std::initializer_list<std::pair<int, double>> ls, double c0) {
+            if (!p.ok || p.c0 != c0) return false;
+            for (int i = 0; i < D; i++) {
+                double want = 0;
+                for (auto [s, v] : ls) if (s == i) want = v;
+                if (p.l[i] != want) return false;
+                for (int j = i; j < D; j++) {
+                    double wq = 0;
+                    for (auto [s, t, v] : qs) if (std::min(s, t) == i && std::max(s, t) == j) wq += v;
+                    if (p.q[i][j] != wq) return false;
+                }
+            }
+            return true;
+        };
+        auto lin_slot = [&](const MPoly &p, int not1, int not2) {  // the single slot with linear coefficient 1
+            int r = -1;
+            for (int i = 0; i < D; i++)
+                if (p.l[i] != 0) {
+                    if (p.l[i] != 1 || r >= 0 || i == not1 || i == not2) return -1;
+                    r = i;
+                }
+            return r;
+        };
+        MandelStep m;
+        for (int X = 0; X < D && !m.ok; X++)
+            for (int Y = 0; Y < D && !m.ok; Y++) {
+                if (X == Y || !out(X).ok || !out(Y).ok) continue;
+                const int cx = lin_slot(out(X), X, Y), cy = lin_slot(out(Y), X, Y);
+                if (cx < 0 || cy < 0 || cx == cy) continue;
+                if (!is(out(X), {{X, X, 1}, {Y, Y, -1}}, {{cx, 1}}, 0) || !is(out(Y), {{X, Y, 2}}, {{cy, 1}}, 0)) continue;
+                if (!is(pa, {{X, X, 1}, {Y, Y, 1}}, {}, 0) || !pb.ok || pb.deg != 0 || !(pb.c0 > 0)) continue;
+                bool rest = true;
+                for (int o = 0; o < D && rest; o++) {
+                    if (o == X || o == Y) continue;
+                    const bool cnt = (pr.counters >> o & 1) && o < int(pr.count_k.size());
+                    rest = is(out(o), {}, {{o, 1}}, cnt ? pr.count_k[size_t(o)] : 0.0);
+                }
+                if (!rest) continue;
+                m.ok = true, m.le = le, m.x = u8(X), m.y = u8(Y), m.cx = u8(cx), m.cy = u8(cy), m.K = pb.c0;
+            }
+        if (!m.ok) continue;
+        // Roundings: per register a bound M on the exact value and E on the computed value's distance from it.
+        std::vector<double> Mg(NR, INFINITY), Eg(NR, INFINITY);
+        for (int s = 0; s < D; s++) Mg[size_t(s)] = INFINITY, Eg[size_t(s)] = 0;
+        Mg[m.x] = Mg[m.y] = MandelStep::ZB, Mg[m.cx] = Mg[m.cy] = MandelStep::CB;
+        for (size_t k = 0; k < I.consts.size(); k++) Mg[I.max_regs + k] = std::fabs(I.consts[k]), Eg[I.max_regs + k] = 0;
+        constexpr double u = 0x1p-53;
+        double ecmp = INFINITY;
+        auto mag = [&](const std::vector<Instr> &code) {
+            for (const Instr &in : code) {
+                const double ma = Mg[in.a], ea = Eg[in.a];
+                const double mb = in.bimm ? std::fabs(in.kb) : Mg[in.b], eb = in.bimm ? 0 : Eg[in.b];
+                double M = INFINITY, E = INFINITY;
+                switch (in.op) {
+                case Op::Const: M = std::fabs(in.k), E = 0; break;
+                case Op::Add: case Op::Sub: M = ma + mb, E = ea + eb + u * (ma + ea + mb + eb); break;
+                case Op::Mul: M = ma * mb, E = ma * eb + mb * ea + ea * eb + u * (ma + ea) * (mb + eb); break;
+                case Op::Neg: M = ma, E = ea; break;
+                case Op::MulAddK: {
+                    const double m2 = Mg[in.b], e2 = Eg[in.b], pm = ma * m2, pe = ma * e2 + m2 * ea + ea * e2 + u * (ma + ea) * (m2 + e2);
+                    M = pm + std::fabs(in.kb), E = pe + u * (pm + pe + std::fabs(in.kb));
+                    break;
+                }
+                case Op::Lt: case Op::Le:
+                    if (in.dst == pr.cond) ecmp = ea + eb;
+                    break;
+                default: break;
+                }
+                Mg[in.dst] = M, Eg[in.dst] = E;
+            }
+        };
+        mag(pr.pre);
+        mag(pr.then_);
+        (void)sreg;
+        const double ex = Eg[pr.out_then[m.x]], ey = Eg[pr.out_then[m.y]];
+        if (!(ex < 1e-6 && ey < 1e-6 && ecmp < 1e-6)) continue;
+        m.eta = std::hypot(ex, ey) * (1 + 1e-12);
+        m.eta_cond = ecmp * (1 + 1e-12);
+        pr.mandel = m;
+    }
+}
+
+// Impl::live, backwards from the outputs (the final stack's slots): a unit reads its condition's slots and, for
+// each output slot read later, the slots that output reads. Not computed for very long sequences (memory).
+void plan_live(Type4::Impl &I, int nout) {
+    static const bool off = getenv("PARROCHA_NOMANDEL") != nullptr;
+    I.live.clear();
+    const size_t N = I.seq.size();
+    if (off || N > (size_t(1) << 20)) return;
+    I.live.resize(N + 1);
+    I.live[N] = nout >= 64 ? ~u64(0) : (u64(1) << nout) - 1;
+    for (size_t p = N; p-- > 0;) {
+        const Program &pr = I.programs[I.seq[p]];
+        const u64 out = I.live[p + 1];
+        u64 in = pr.dep_cond;
+        if (pr.dep_out.size() != pr.out_then.size()) in = ~u64(0);
+        else
+            for (size_t o = 0; o < pr.dep_out.size(); o++)
+                if (out >> std::min<size_t>(o, 63) & 1) in |= pr.dep_out[o];
+        I.live[p] = in;
+    }
+}
+
 void plan_skip(Type4::Impl &I) {
 #if !PARROCHA_AVX2
     (void)I;  // the bounds and the exact evaluation are written for AVX2 only
@@ -3267,7 +3564,7 @@ void jit_programs(Type4::Impl &I) {
 // Per lane this is the batch path's arithmetic and the same Brent (tortoise at the run start, power-of-two
 // restarts, bit-for-bit comparison of the non-counter slots, counters advanced by whole cycles): same result.
 // Lanes [0, n) of `cur` (stride Type4::LANES) are read and overwritten with the state after the run.
-struct StreamOut { u64 lane_units = 0, cycles = 0; };
+struct StreamOut { u64 lane_units = 0, cycles = 0, boxed = 0, box_tries = 0; };
 
 
 #if PARROCHA_AVX2
@@ -3529,9 +3826,378 @@ bool counters_exact(u64 counters, size_t D, size_t units, const double *cur, int
     }
     return true;
 }
+
+// ---- Closing a lane early: escape-time iterations of z² + c ----------------------------------------------------
+// A run whose one changing pair of slots (zx, zy) is the quadratic step z ← z² + c of the escape-time fractals
+// (Program::mandel: recognised from the polynomials `then` computes, whatever the spelling), taken while
+// zx² + zy² < K, with a counter adding a constant per step and c in two slots no unit changes, and whose z is not
+// read after the run (Impl::live, through the tail: see BoxTail), needs only the counter from each lane. A lane
+// whose c lies inside the main cardioid or the period-2 disc of the Mandelbrot set is attracted to a fixed point
+// or a 2-cycle; once its z is near it, two discs D_a, D_b around the cycle's points (one disc for a fixed point)
+// can be shown to map into each other under the step as exec_blk computes it:
+//   |fl step(z) − ẑ_b| <= |z − ẑ_a|·|z + ẑ_a| + |ẑ_a² + c − ẑ_b| + η <= r_a·(2|ẑ_a| + r_a) + res_ab + η <= r_b,
+// with η a bound on the step's roundings (Program::mandel_eta, from its instructions) and res_ab the cycle
+// estimate's residual. On both discs the escape test then holds (the largest |z|² plus its rounding below K),
+// and every other program of the period and of the tail is shown false (box_affine on the discs' bounding boxes:
+// the trap tests of orbit-trap renderings), so every remaining period takes the step and the counter gains
+// exactly remaining·k (integers: counters_exact). Nothing is approximated: the bounds hold for the computed
+// orbit, roundings included. Lanes on or near the boundary (c = 1/4, −3/4, ...: the multiplier near 1) fail the
+// inequalities and run as before; so do lanes whose z is not yet near the cycle, which try again later. A try is
+// a few dozen operations (a few hundred with trap tests), tried when the lane should be close enough.
+
+// First try after this many periods of a lane (most lanes that escape have by then); later tries when the lane
+// should have come close enough (box_certify's retry), or each time its age doubles.
+constexpr u64 BOX_AGE0 = 8;
+
+// An affine form: c + Σ a[i]·ε_i + e·η, ε_i the box's coordinates and η anything, all in [-1, 1]. It encloses
+// every value exec_blk can compute for the register from a state in the box.
+template <int NS>
+struct BoxAff {
+    double c, e;
+    double a[NS];
+};
+
+struct BoxPlan {
+    std::vector<const Program *> prs;  // one period
+    const Program *step = nullptr;     // the z² + c program among prs (Program::mandel)
+    const double *consts = nullptr;
+    size_t nconsts = 0;
+    u16 max_regs = 0;
+    size_t D = 0;
+    u64 counters = 0;      // the run's counters
+    std::vector<i64> inc;  // per slot: a counter's increment per period (the step's)
+    // Programs that must be false on the discs: the period's others and the tail's (BoxTail::q).
+    std::vector<const Program *> falseq;
+    std::vector<double> A;  // scratch registers (BoxAff<2>)
+    // Lanes closed by an earlier run's certificate that holds over this whole run (the run lies within that run's
+    // tail, with the same step): their state is still in its discs, so they close as they load.
+    u32 pid = 0, end = 0, dead = 0;
+    u32 *until = nullptr, *upid = nullptr;  // Scratch::mandel_until, mandel_pid
+    // Closes lane li (its counters gain add) if an earlier certificate covers this run; marks it after a new one.
+    bool covered(int li) const { return until[li] >= end && upid[li] == pid + 1; }
+    void mark(int li) { until[li] = dead, upid[li] = pid + 1; }
+};
+
+// The operations box_affine models.
+inline bool box_op_ok(Op op) {
+    switch (op) {
+    case Op::Const: case Op::Add: case Op::Sub: case Op::Mul: case Op::MulAddK: case Op::Neg: case Op::Abs:
+    case Op::Sin: case Op::Cos: case Op::Lt: case Op::Le: case Op::Eq: case Op::Ne: case Op::Select:
+        return true;
+    default:
+        return false;
+    }
+}
+inline bool box_prog_ok(const Program &pr, size_t D) {
+    if (pr.din != D || !pr.has_if || !pr.identity_on_false || pr.out_then.size() != D || pr.dep_out.size() != D) return false;
+    for (const auto *code : {&pr.pre, &pr.then_})
+        for (const Instr &in : *code)
+            if (!box_op_ok(in.op)) return false;
+    return true;
+}
+
+BoxTail box_tail(const Type4::Impl &I, size_t end, u64 changing, u64 counters, i64 own, size_t D) {
+    BoxTail t;
+    u64 fixed = (u64(1) << D) - 1;  // slots constant over the tail: not changing, not counters
+    fixed &= ~changing & ~counters;
+    for (size_t p = end;; p++) {
+        if (!(I.live[p] & changing)) { t.dead = p; break; }
+        if (p >= I.seq.size()) return t;
+        const u32 pid = I.seq[p];
+        if (i64(pid) == own || std::find(t.q.begin(), t.q.end(), pid) != t.q.end()) continue;
+        const Program &pr = I.programs[pid];
+        if (t.q.size() >= 4 || !box_prog_ok(pr, D) || (pr.dep_cond & ~(changing | fixed))) return t;
+        t.q.push_back(pid);
+    }
+    t.ok = true;
+    return t;
+}
+
+// A plan for the run of programs `prs` (one period) ending at position `end`, or false where the certificate
+// does not apply. The caller has checked counters_exact for the run.
+bool box_plan(const Type4::Impl &I, const std::vector<const Program *> &prs, u64 counters, size_t end, BoxPlan &bp) {
+    static const bool no_trap = getenv("PARROCHA_NOMANDELTRAP") != nullptr;
+    if (I.live.size() <= end) return false;
+    const size_t D = prs[0]->din;
+    if (D > 16) return false;
+    u64 keep = (u64(1) << D) - 1;
+    const Program *step = nullptr;
+    for (const Program *pr : prs) {
+        if (!box_prog_ok(*pr, D)) return false;
+        keep &= pr->keep;
+        if (pr->mandel.ok) {
+            if (step) return false;
+            step = pr;
+        }
+    }
+    if (!step) return false;
+    const MandelStep &ms = step->mandel;
+    const u64 changing = ((u64(1) << D) - 1) & ~counters & ~keep;
+    const u64 fixed = ((u64(1) << D) - 1) & ~counters & ~changing;
+    if (changing != ((u64(1) << ms.x) | (u64(1) << ms.y)) || !(fixed >> ms.cx & 1) || !(fixed >> ms.cy & 1)) return false;
+    bp.falseq.clear();
+    for (const Program *pr : prs)
+        if (pr != step) {
+            if (pr->dep_cond & ~(changing | fixed)) return false;
+            bp.falseq.push_back(pr);
+        }
+    const i64 own = i64(step - I.programs.data());
+    BoxTail tail;
+    {
+        std::lock_guard<std::mutex> lk(I.box_mu);
+        const auto key = std::make_pair(end, own);
+        auto it = I.box_tails.find(key);
+        if (it == I.box_tails.end()) it = I.box_tails.emplace(key, box_tail(I, end, changing, counters, own, D)).first;
+        tail = it->second;
+    }
+    if (!tail.ok) return false;
+    for (u32 pid : tail.q)
+        if (std::find(bp.falseq.begin(), bp.falseq.end(), &I.programs[pid]) == bp.falseq.end()) bp.falseq.push_back(&I.programs[pid]);
+    if (no_trap && !bp.falseq.empty()) return false;
+    bp.pid = u32(own);
+    bp.end = u32(end);
+    bp.dead = u32(tail.dead);
+    bp.prs = prs;
+    bp.step = step;
+    bp.consts = I.consts.data();
+    bp.nconsts = I.consts.size();
+    bp.max_regs = I.max_regs;
+    bp.D = D;
+    bp.counters = counters;
+    bp.inc.assign(D, 0);
+    for (size_t o = 0; o < D; o++)
+        if ((counters >> o & 1) && (step->counters >> o & 1)) bp.inc[o] = i64(step->count_k[o]);
+    const size_t NR = size_t(I.max_regs) + I.consts.size();
+    bp.A.assign(NR * sizeof(BoxAff<2>) / sizeof(double), 0.0);
+    return true;
+}
+
+// One unit of `pr` on the affine registers A (slots in 0..din-1): false where a condition is not the same on
+// the whole box, an operation is not modelled or a value may not be finite. taken: the then branch was taken.
+// pre_only: stop after the condition.
+//
+// Each result's e grows by U·M + TINY, M a bound on the magnitudes of the terms the operation adds: this covers
+// exec_blk's own rounding of the result (2^-53 of it), this evaluation's roundings of c and each a[i] (2^-53 of
+// their terms) and of e (sums of terms below M), with room to spare (U = 2^-49), and underflow (TINY, large
+// enough that no product of two error terms is subnormal).
+template <int NS>
+bool box_affine(const Program &pr, BoxAff<NS> *__restrict A, bool &taken, bool pre_only = false, double *gap = nullptr) {
+    using F = BoxAff<NS>;
+    constexpr double U = 0x1p-49, TINY = 1e-150, BIG = 1e150;
+    // π/180: K for the coefficients (as deg_lane), KH an upper bound of the true value for the error terms.
+    constexpr double K = 3.14159265358979323846 / 180.0, KH = 0.0174532925199433;
+    // sincos_lane(deg_lane(x)) is within ES of sin (cos) of x degrees for |x| < 2^40: see skip_approx_all.
+    constexpr double ES = 1e-14;
+    auto rad = [](const F &x) {
+        double s = x.e;
+        for (int i = 0; i < NS; i++) s += std::fabs(x.a[i]);
+        return s * (1 + 0x1p-48);  // the sum's own roundings
+    };
+    auto set_pt = [](F &z, double v) { z.c = v, z.e = 0; for (int i = 0; i < NS; i++) z.a[i] = 0; };
+    auto is_pt = [](const F &x) {
+        bool p = x.e == 0;
+        for (int i = 0; i < NS; i++) p &= x.a[i] == 0;
+        return p;
+    };
+    // x + sy·y (sy = ±1) into z; false if it may not be finite.
+    auto add = [&](const F &x, const F &y, double sy, F &z) {
+        const double M = std::fabs(x.c) + rad(x) + std::fabs(y.c) + rad(y);
+        const double c = x.c + sy * y.c, e = x.e + y.e + (U * M + TINY);
+        for (int i = 0; i < NS; i++) z.a[i] = x.a[i] + sy * y.a[i];
+        z.c = c, z.e = e;
+        return M < BIG;
+    };
+    auto mul = [&](const F &x, const F &y, F &z) {
+        const double rx = rad(x), ry = rad(y), M = (std::fabs(x.c) + rx) * (std::fabs(y.c) + ry);
+        const double xc = x.c, yc = y.c, e = std::fabs(xc) * y.e + std::fabs(yc) * x.e + rx * ry + (U * M + TINY);
+        double a[NS];
+        for (int i = 0; i < NS; i++) a[i] = xc * y.a[i] + yc * x.a[i];
+        z.c = xc * yc, z.e = e;
+        for (int i = 0; i < NS; i++) z.a[i] = a[i];
+        return M < BIG;
+    };
+    // The sign of y - x on the whole box: 1 (> 0), -1 (< 0), 0 (undecided or not finite). g: its distance from 0
+    // at the centre and its spread, for the condition's comparison (gap).
+    auto sign_diff = [&](const F &x, const F &y, double *g = nullptr) {
+        F d;
+        if (!add(y, x, -1.0, d)) return 0;
+        const double r = rad(d);
+        if (g) g[0] = std::fabs(d.c), g[1] = r;
+        return d.c > r ? 1 : d.c < -r ? -1 : 0;
+    };
+    auto run = [&](const std::vector<Instr> &code) {
+        for (const Instr &in : code) {
+            const F &a = A[in.a];
+            F kb, z;
+            if (in.bimm) set_pt(kb, in.kb);
+            const F &b = in.bimm ? kb : A[in.b];
+            switch (in.op) {
+            case Op::Const: set_pt(z, in.k); break;
+            case Op::Add: if (!add(a, b, 1.0, z)) return false; break;
+            case Op::Sub: if (!add(a, b, -1.0, z)) return false; break;
+            case Op::Mul: if (!mul(a, b, z)) return false; break;
+            case Op::MulAddK: {  // the rounded product, then the sum (fp-contract is off)
+                F p;
+                set_pt(kb, in.kb);
+                if (!mul(a, A[in.b], p) || !add(p, kb, 1.0, z)) return false;
+                break;
+            }
+            case Op::Neg: case Op::Abs: {
+                double s = -1;
+                if (in.op == Op::Abs) {
+                    const double r = rad(a);
+                    if (a.c > r) s = 1;
+                    else if (!(a.c < -r)) return false;  // may change sign on the box
+                }
+                z.c = s * a.c, z.e = a.e;
+                for (int i = 0; i < NS; i++) z.a[i] = s * a.a[i];
+                break;
+            }
+            case Op::Sin: case Op::Cos: {
+                // exec_blk's f(x) = S + C'·K·(x − c) + error, with S, C' its own sin and cos (or cos and −sin)
+                // at c: the true functions' Taylor remainder (K·r)²/2 and ES for each of the three evaluations.
+                const double r = rad(a);
+                if (!(std::fabs(a.c) + r < 0x1p40)) return false;
+                double sn, cs;
+                sincos_pair(deg_lane(a.c), sn, cs);
+                const double v = in.op == Op::Sin ? sn : cs, dv = (in.op == Op::Sin ? cs : -sn) * K;
+                z.c = v;
+                for (int i = 0; i < NS; i++) z.a[i] = dv * a.a[i];
+                z.e = std::fabs(dv) * (KH / K) * a.e + 2 * ES + ES * KH * r + 0.5 * (KH * r) * (KH * r) + (U * (1 + KH * r) + TINY);
+                break;
+            }
+            case Op::Lt: case Op::Le: {
+                const int sg = sign_diff(a, b, in.dst == pr.cond ? gap : nullptr);  // b − a: Lt and Le alike, as neither may be 0 on the box
+                if (!sg) return false;
+                set_pt(z, sg > 0 ? 1.0 : 0.0);
+                break;
+            }
+            case Op::Eq: case Op::Ne:
+                if (!sign_diff(a, A[in.b])) return false;  // equal somewhere, or undecided
+                set_pt(z, in.op == Op::Ne ? 1.0 : 0.0);
+                break;
+            case Op::Select:
+                if (!is_pt(a)) return false;
+                z = a.c != 0 ? A[in.b] : A[in.c];
+                break;
+            default: return false;
+            }
+            A[in.dst] = z;
+        }
+        return true;
+    };
+    if (!run(pr.pre)) return false;
+    const F &c = A[pr.cond];
+    if (!is_pt(c)) return false;
+    taken = c.c != 0;
+    if (taken && !pre_only) {
+        if (!run(pr.then_)) return false;
+        F t[16];
+        for (size_t o = 0; o < pr.din; o++) t[o] = A[pr.out_then[o]];
+        std::copy(t, t + pr.din, A);
+    }
+    return true;
+}
+
+// Tries to close a lane with state x (slots 0..D-1) and rem periods of its run left: true when the disc
+// certificate holds (see above), with add[o] (each counter slot o) the exact sum of the increments of those
+// periods. Otherwise retry: periods to wait before trying again (0: the default; rem: never, c is outside the
+// regions the certificate covers).
+bool box_certify(BoxPlan &bp, const double *x, u64 rem, i64 *add, u64 &retry) {
+    using C = std::complex<double>;
+    // |v|, rounded up by at most a few ulps (SL covers them); no hypot (slow), and squares that underflow
+    // replaced by the larger component times 1.5 (> √2).
+    auto mod = [](C v) {
+        const double ax = std::fabs(v.real()), ay = std::fabs(v.imag()), m = std::max(ax, ay);
+        return m < 1e-140 ? 1.5 * m : std::sqrt(ax * ax + ay * ay);
+    };
+    const MandelStep &ms = bp.step->mandel;
+    retry = 0;
+    const double cx = x[ms.cx], cy = x[ms.cy];
+    if (!(std::fabs(cx) <= MandelStep::CB && std::fabs(cy) <= MandelStep::CB)) { retry = rem; return false; }
+    // Outside the box around the cardioid ([-0.75, 0.375] x [-0.65, 0.65]) and the disc: never.
+    if (!((cx >= -0.76 && cx <= 0.38 && std::fabs(cy) <= 0.66) || (cx + 1) * (cx + 1) + cy * cy < 0.0626)) { retry = rem; return false; }
+    const C c(cx, cy), z(x[ms.x], x[ms.y]);
+    // Rounding slack on the few operations below (|.|, the residuals): relative, generously.
+    constexpr double SL = 1 + 1e-12;
+    C za, zb;
+    if (mod(4.0 * (c + 1.0)) < 1) {  // period-2 disc: the 2-cycle's points
+        const C w = std::sqrt(-3.0 - 4.0 * c);
+        za = (-1.0 + w) / 2.0, zb = (-1.0 - w) / 2.0;
+        if (mod(z - zb) < mod(z - za)) std::swap(za, zb);
+    } else {
+        za = zb = (1.0 - std::sqrt(1.0 - 4.0 * c)) / 2.0;  // main cardioid: the fixed point (|2ẑ| < 1 inside)
+        if (!(mod(2.0 * za) < 1)) { retry = rem; return false; }
+    }
+    auto res = [&](C p, C q) {  // |p² + c − q|, rounded up
+        const C v = p * p + c - q;
+        return mod(v) * SL + 1e-15 * (mod(p) * mod(p) + mod(c) + mod(q) + 1e-300);
+    };
+    const double ma = mod(za) * SL, mb = mod(zb) * SL, rab = res(za, zb), rba = res(zb, za), eta = ms.eta;
+    const double da = mod(z - za) * SL + 1e-300;
+    // The smallest discs that hold z and the roundings (the smaller, the more trap tests are decided): the
+    // fixed point's r solves r(2|ẑ| + r) + res + η <= r near its small root; a 2-cycle's the same through both.
+    const double lam = mod(4.0 * za * zb);
+    double ra = std::max(da, 4 * (std::max(rab, rba) + eta) * (1 + 2 * std::max(ma, mb)) / std::max(1e-300, 1 - lam));
+    double rb = 0;
+    bool ok = false;
+    for (int t = 0; t < 3 && !ok; t++, ra *= 16) {
+        rb = (ra * (2 * ma + ra) + rab + eta) * SL;
+        ok = (rb * (2 * mb + rb) + rba + eta) * SL <= ra;
+    }
+    // z contracts towards the cycle by about lam per two periods (a 2-cycle) or per period (|2ẑ| = lam): wait
+    // until it should be within the largest disc that can work, about (1 − lam)/4.
+    const double rate = za == zb ? lam : std::sqrt(lam);
+    auto wait = [&](double from, double to) {
+        const double n = from > to && rate > 0 ? std::log(to / from) / std::log(rate) : 1;
+        return u64(std::clamp(n + 1, 1.0, double(rem)));
+    };
+    if (!ok) { retry = wait(da, (1 - lam) / 4); return false; }
+    ra /= 16;
+    const double rmin = ra > da ? ra : 0;  // the disc was no larger than the roundings need: z cannot help
+    // The escape test on both discs, and the discs within the bound the step's η assumes.
+    const double ha = ma + ra, hb = mb + rb;
+    if (!(ha <= MandelStep::ZB && hb <= MandelStep::ZB)) { return false; }
+    auto escape_ok = [&](double h) { return ms.le ? h * h * SL + ms.eta_cond <= ms.K : h * h * SL + ms.eta_cond < ms.K; };
+    if (!escape_ok(ha) || !escape_ok(hb)) { return false; }
+    // Every other program false on both discs (their bounding boxes; slots other than z as the lane has them).
+    if (!bp.falseq.empty()) {
+        using F = BoxAff<2>;
+        F *A = reinterpret_cast<F *>(bp.A.data());
+        constexpr double NaN = std::numeric_limits<double>::quiet_NaN();
+        double need = INFINITY;  // the radius the failing test would need, about (its gap over its spread)
+        auto all_false = [&](C ctr, double r) {
+            for (const Program *pq : bp.falseq) {
+                for (size_t g = 0; g < bp.D; g++) A[g] = F{x[g], 0.0, {0.0, 0.0}};
+                A[ms.x] = F{ctr.real(), 0.0, {r * SL, 0.0}};
+                A[ms.y] = F{ctr.imag(), 0.0, {0.0, r * SL}};
+                for (size_t g = bp.D; g < bp.max_regs; g++) A[g].c = NaN;  // temporaries: written before read
+                for (size_t k = 0; k < bp.nconsts; k++) A[bp.max_regs + k] = F{bp.consts[k], 0.0, {0.0, 0.0}};
+                bool tk;
+                double g[2] = {0, 0};
+                if (!box_affine<2>(*pq, A, tk, true, g) || tk) {
+                    need = g[1] > 0 && g[0] > 0 ? r * g[0] / g[1] / 2 : 0;
+                    return false;
+                }
+            }
+            return true;
+        };
+        for (int s = 0; s < (za == zb ? 1 : 2); s++) {
+            if (all_false(s ? zb : za, s ? rb : ra)) continue;
+            // A smaller disc may do once z is closer (about `need`), unless the roundings' disc is already too
+            // large or the test is not false even at the cycle's points.
+            const double nd = need;
+            retry = rmin > 0 || !(nd > 0) || !all_false(za, 0) || !all_false(zb, 0) ? rem : wait(da, std::min(nd, da / 2));
+            return false;
+        }
+    }
+    for (size_t o = 0; o < bp.D; o++) add[o] = (bp.counters >> o & 1) ? i64(rem) * bp.inc[o] : 0;
+    return true;
+}
+
 template <int W>
 StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<double> &consts, u16 max_regs,
-                     size_t count, u64 counters, double *cur, int n, bool fast = false) {
+                     size_t count, u64 counters, double *cur, int n, bool fast = false, BoxPlan *bp = nullptr) {
     constexpr int L = Type4::LANES;
     const size_t D = prs[0]->din, NR = size_t(max_regs) + consts.size();
     std::vector<double> Rv(NR * W, 0.0), tort(D * W), st(D * W), delta(D * W, 0.0);
@@ -3547,8 +4213,9 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
     // steps since the tortoise was saved). evt: the first P at which the slot needs a look without a state match
     // (done reaches count, lam reaches pw; 0 once its cycle is known: every period). Between events a period
     // costs a few vector compares (empty slots as a scalar).
-    u64 s0[W], b0[W], pw[W], rem[W], evt[W];
+    u64 s0[W], b0[W], pw[W], rem[W], evt[W], att[W];
     std::fill_n(evt, W, ~u64(0));
+    // att: the period of the slot's next try at the z² + c certificate (bp; not once its cycle is known).
     double mult[W];
     u8 det[W];
     u64 P = 0, known = 0;  // known: slots whose cycle is known (det)
@@ -3560,15 +4227,29 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
     StreamOut so;
     int next = 0, live = 0;
     int ng = W / 4;  // groups of 4 slots run: every lane sits in the first 4·ng slots
-    auto set_evt = [&](int j) { evt[j] = det[j] ? 0 : std::min(s0[j] + count, b0[j] + pw[j]); };
+    auto set_evt = [&](int j) { evt[j] = det[j] ? 0 : std::min({s0[j] + count, b0[j] + pw[j], att[j]}); };
     auto load = [&](int j) {  // next < n
         const int li = next++;
         lane[j] = li;
         for (size_t k = 0; k < D; k++) R[k * W + size_t(j)] = tort[k * W + size_t(j)] = cur[k * L + size_t(li)];
         s0[j] = P, b0[j] = P, pw[j] = fast ? 8 : 1, det[j] = 0, rem[j] = 0, mult[j] = 0;
+        att[j] = bp ? P + BOX_AGE0 : ~u64(0);
         set_evt(j);
         live++;
         empty &= ~(u64(1) << j);
+    };
+    // Lanes an earlier certificate covers (BoxPlan::covered): final at once, their counters advanced.
+    auto skip_covered = [&]() {
+        if (!bp) return;
+        while (next < n && bp->covered(next)) {
+            for (size_t k = 0; k < D; k++) {
+                double v = cur[k * L + size_t(next)];
+                if (counters >> k & 1) v += double(i64(count) * bp->inc[k]);
+                cur[k * L + size_t(next)] = v;
+            }
+            next++;
+            so.boxed++;
+        }
     };
     auto retire = [&](int j) {  // the state in registers 0..D-1 is final
         const int li = lane[j];
@@ -3631,13 +4312,14 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
             delta[k * W + size_t(j)] = delta[k * W + size_t(h)];
         }
         s0[j] = s0[h], b0[j] = b0[h], pw[j] = pw[h], rem[j] = rem[h], evt[j] = evt[h], mult[j] = mult[h], det[j] = det[h];
+        att[j] = att[h];
         lane[j] = lane[h], lane[h] = -1;
         evt[h] = ~u64(0);
         if (known >> h & 1) known = (known & ~(u64(1) << h)) | u64(1) << j;
         empty = (empty | u64(1) << h) & ~(u64(1) << j);
     };
     for (;;) {
-        while (empty && next < n) load(std::countr_zero(empty));
+        for (skip_covered(); empty && next < n; skip_covered()) load(std::countr_zero(empty));
         if (live == 0) break;
         if (next >= n && (live + 3) / 4 < ng) {
             const int keep = 4 * ((live + 3) / 4);
@@ -3726,6 +4408,23 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
                 if (--rem[j] == 0) retire(j);
                 continue;
             }
+            if (att[j] <= P) {
+                double x[16];
+                i64 add[16];
+                for (size_t k = 0; k < D; k++) x[k] = R[k * W + size_t(j)];
+                so.box_tries++;
+                u64 retry;
+                if (box_certify(*bp, x, count - done, add, retry)) {
+                    for (size_t k = 0; k < D; k++)
+                        if (counters >> k & 1) R[k * W + size_t(j)] += double(add[k]);
+                    so.boxed++;
+                    bp->mark(lane[j]);
+                    retire(j);
+                    continue;
+                }
+                att[j] = P + (retry ? retry : std::max<u64>(BOX_AGE0, done));
+                set_evt(j);
+            }
             bool eq = true;
             for (size_t k = 0; k < D && eq; k++) {
                 if (counters >> k & 1) continue;
@@ -3771,7 +4470,8 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
 // last sum is exact, whatever the cycle and wherever it was seen, when every counter starts as an integer below
 // 2^52 - count·10^6 (a counter adds an integer constant below 10^6 per period, read by nothing else): the caller
 // checks this (counters_exact) and otherwise runs run_stream.
-StreamOut run_stream_loop(const Program &pr, const std::vector<double> &consts, u16 max_regs, size_t count, double *cur, int n) {
+StreamOut run_stream_loop(const Program &pr, const std::vector<double> &consts, u16 max_regs, size_t count, double *cur, int n,
+                          BoxPlan *bp = nullptr) {
     constexpr int L = Type4::LANES, W = JIT_W;
     const size_t D = pr.din, NR = size_t(max_regs) + consts.size();
     const u64 counters = pr.counters;
@@ -3783,7 +4483,7 @@ StreamOut run_stream_loop(const Program &pr, const std::vector<double> &consts, 
     // remainder), mult (whole cycles skipped) and delta (a counter's change over one cycle). Brent's s0, b0, pw,
     // nsave and the tortoise live in ctl, where the kernel updates them.
     int lane[4] = {-1, -1, -1, -1};
-    u64 evt[4] = {};
+    u64 evt[4] = {}, att[4] = {};  // att: as in run_stream
     u8 det[4] = {};
     double mult[4] = {}, delta[16][4] = {};
     StreamOut so;
@@ -3803,18 +4503,26 @@ StreamOut run_stream_loop(const Program &pr, const std::vector<double> &consts, 
     for (;;) {
         for (int j = 0; j < 4 && next < n; j++) {
             if (lane[j] >= 0) continue;
+            if (bp && bp->covered(next)) {  // as run_stream's skip_covered
+                for (size_t k = 0; k < D; k++)
+                    if (counters >> k & 1) cur[k * L + size_t(next)] += double(i64(count) * bp->inc[k]);
+                next++, j--;
+                so.boxed++;
+                continue;
+            }
             const int li = next++;
             lane[j] = li;
             for (size_t k = 0; k < D; k++) R[k * W + size_t(j)] = ctl.tort[k][j] = cur[k * L + size_t(li)];
             ctl.s0[j] = ctl.b0[j] = P, ctl.pw[j] = 8, ctl.nsave[j] = P + 8;
             evt[j] = P + count, det[j] = 0, mult[j] = 0;
+            att[j] = bp ? P + BOX_AGE0 : ~u64(0);
             ctl.live[j] = ctl.seek[j] = ~u64(0);
             live++;
         }
         if (live == 0) break;
         u64 until = ~u64(0);
         for (int j = 0; j < 4; j++)
-            if (lane[j] >= 0) until = std::min(until, evt[j]);
+            if (lane[j] >= 0) until = std::min(until, det[j] ? evt[j] : std::min(evt[j], att[j]));
         ctl.maxp = until - P;  // >= 1: lanes are retired at their evt
         ctl.P = P;
         const u64 k = pr.jloop(R, &ctl);
@@ -3854,13 +4562,31 @@ StreamOut run_stream_loop(const Program &pr, const std::vector<double> &consts, 
         }
         for (int j = 0; j < 4; j++)
             if (lane[j] >= 0 && evt[j] <= P) retire(j);  // the run's end, or a known cycle's remainder run
+        for (int j = 0; j < 4; j++) {
+            if (lane[j] < 0 || det[j] || att[j] > P) continue;
+            double x[16];
+            i64 add[16];
+            for (size_t q = 0; q < D; q++) x[q] = R[q * W + size_t(j)];
+            const u64 done = P - ctl.s0[j];
+            so.box_tries++;
+            u64 retry;
+            if (box_certify(*bp, x, count - done, add, retry)) {
+                for (size_t q = 0; q < D; q++)
+                    if (counters >> q & 1) R[q * W + size_t(j)] += double(add[q]);
+                so.boxed++;
+                bp->mark(lane[j]);
+                retire(j);
+            } else {
+                att[j] = P + (retry ? retry : std::max<u64>(BOX_AGE0, done));
+            }
+        }
     }
     return so;
 }
 
 #endif
 
-static std::atomic<u64> g_lanes{0}, g_cycles{0}, g_units{0}, g_batches{0}, g_lane_units{0};
+static std::atomic<u64> g_lanes{0}, g_cycles{0}, g_units{0}, g_batches{0}, g_lane_units{0}, g_box_tries{0};
 static std::atomic<u64> g_lam_hist[5], g_det_pos{0}, g_det_r{0};
 static std::atomic<u64> g_li_pre{0}, g_li_then{0}, g_li_else{0}, g_li_straight{0}, g_gathers{0};
 static void report_stats() {
@@ -3869,8 +4595,9 @@ static void report_stats() {
     fprintf(stderr, "type4 eval: %llu batches, %llu lanes, %llu cycles found, %llu units executed (%.0f per batch)\n",
             (unsigned long long)g_batches.load(), (unsigned long long)g_lanes.load(), (unsigned long long)g_cycles.load(),
             (unsigned long long)g_units.load(), double(g_units.load()) / double(std::max<u64>(1, g_batches.load())));
-    fprintf(stderr, "type4 eval: %llu lane-units (%.0f per lane)\n", (unsigned long long)g_lane_units.load(),
-            double(g_lane_units.load()) / double(std::max<u64>(1, g_lanes.load())));
+    fprintf(stderr, "type4 eval: %llu lane-units (%.0f per lane); z² + c certificate: %llu lanes closed in %llu tries\n",
+            (unsigned long long)g_lane_units.load(), double(g_lane_units.load()) / double(std::max<u64>(1, g_lanes.load())),
+            (unsigned long long)g_boxed.load(), (unsigned long long)g_box_tries.load());
 }
 
 void Type4::eval(const double *in, double *out, int n_total, Scratch &s) const {
@@ -3908,6 +4635,8 @@ void Type4::eval(const double *in, double *out, int n_total, Scratch &s) const {
     s.frozen.assign(L, 0);
     s.perm.resize(L);
     for (int i = 0; i < L; i++) s.perm[size_t(i)] = u32(i);
+    s.mandel_until.assign(L, 0);
+    s.mandel_pid.assign(L, 0);
     const size_t SD = size_t(I.max_depth) + 1;  // stack slots to move when compacting
     static const bool no_brent = getenv("PARROCHA_NOBRENT") != nullptr;
     // Super-run: a stretch where the program sequence is periodic with period q (q ≤ 4), all programs Brent-
@@ -4005,6 +4734,8 @@ void Type4::eval(const double *in, double *out, int n_total, Scratch &s) const {
         perm_v(s.mult);
         perm_v(s.frozen);
         perm_v(s.perm);
+        perm_v(s.mandel_until);
+        perm_v(s.mandel_pid);
         n = na;
     };
     while (pos < I.seq.size()) {
@@ -4025,14 +4756,20 @@ void Type4::eval(const double *in, double *out, int n_total, Scratch &s) const {
                 }
                 if (!prs.empty()) {
                     StreamOut so;
+                    // The z² + c certificate (box_plan) needs exact counters, as the fast modes do.
+                    static const bool no_box = getenv("PARROCHA_NOMANDEL") != nullptr;
+                    const bool exact = counters_exact(counters, prs[0]->din, (run_end - pos) / q * prs.size(), cur, n);
+                    BoxPlan bplan;
+                    BoxPlan *bp = !no_box && exact && box_plan(I, prs, counters, run_end, bplan) ? &bplan : nullptr;
+                    if (bp) bp->until = s.mandel_until.data(), bp->upid = s.mandel_pid.data();
 #if PARROCHA_X64_JIT
-                    if (prs.size() == 1 && prs[0]->jloop && counters == prs[0]->counters &&
-                        counters_exact(counters, prs[0]->din, run_end - pos, cur, n))
-                        so = run_stream_loop(*prs[0], I.consts, I.max_regs, run_end - pos, cur, n);
+                    if (prs.size() == 1 && prs[0]->jloop && counters == prs[0]->counters && exact)
+                        so = run_stream_loop(*prs[0], I.consts, I.max_regs, run_end - pos, cur, n, bp);
                     else
 #endif
-                    so = run_stream<32>(prs, I.consts, I.max_regs, (run_end - pos) / q, counters, cur, n,
-                                        !no_fast && counters_exact(counters, prs[0]->din, (run_end - pos) / q * prs.size(), cur, n));
+                    so = run_stream<32>(prs, I.consts, I.max_regs, (run_end - pos) / q, counters, cur, n, !no_fast && exact, bp);
+                    g_boxed += so.boxed;
+                    g_box_tries += so.box_tries;
                     s.cycles_found += so.cycles;
                     lane_units += so.lane_units;
                     units_exec += run_end - pos;
