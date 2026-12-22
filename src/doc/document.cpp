@@ -1,6 +1,7 @@
 #include "document.hpp"
 #include "../filter/ccitt.hpp"
 #include "../filter/dct.hpp"
+#include "../base/pool.hpp"
 
 #include <bit>
 #include <cstring>
@@ -21,6 +22,42 @@ namespace parrocha {
 static bool getenv_noreuse() { static const bool v = getenv("PARROCHA_NOREUSE") != nullptr; return v; }
 
 static bool kw(const Token &t, std::string_view s) { return t.t == Tok::Keyword && t.text.sv() == s; }
+
+// Runs f(0) .. f(n - 1) in parallel and waits. On the persistent pool when it is free: a deep page has half a
+// dozen such phases, and starting and joining 16-20 threads took 1-2 ms each (chain_validate's 0.2 ms of work
+// took 2 ms). Workers own their index w (one f(w) at a time); a pool thread may run two of them in turn.
+// PARROCHA_NODOCPOOL=1: a thread per worker, as before.
+static void run_workers(unsigned n, const std::function<void(unsigned)> &f) {
+    static const bool nopool = getenv("PARROCHA_NODOCPOOL") != nullptr;
+    if (!nopool && n > 1 && Pool::get().idle()) {
+        Pool::get().parallel_for(int(n), [&](int i) { f(unsigned(i)); });
+        return;
+    }
+    std::vector<std::thread> ts;
+    for (unsigned i = 0; i < n; i++) ts.emplace_back(f, i);
+    for (auto &t : ts) t.join();
+}
+
+static constexpr u32 word4(const char (&s)[5]) {  // the first 4 bytes of s as a little-endian load reads them
+    return u32(u8(s[0])) | u32(u8(s[1])) << 8 | u32(u8(s[2])) << 16 | u32(u8(s[3])) << 24;
+}
+static inline u32 load4(const u8 *p) { u32 w; memcpy(&w, p, 4); return w; }
+static inline u64 load8(const u8 *p) { u64 w; memcpy(&w, p, 8); return w; }
+// Value of n (1..8) ASCII digits at p; reads p[0, 8).
+static inline u64 swar_digits(const u8 *p, size_t n) {
+    u64 w = (load8(p) & 0x0F0F0F0F0F0F0F0Full) << (8 * (8 - n));  // the digits in the high bytes, zeros before
+    w = (w * 10 + (w >> 8)) & 0x00FF00FF00FF00FFull;
+    w = (w * 100 + (w >> 16)) & 0x0000FFFF0000FFFFull;
+    return (w * 10000 + (w >> 32)) & 0xFFFFFFFFull;
+}
+// Length of the run of ASCII digits at p, if under 8 (8: eight or more); reads p[0, 8). A byte is a digit when
+// its high nibble is 3 and its low nibble + 6 does not carry; a carry out of a non-digit byte only reaches the
+// bytes after it, which do not count.
+static inline size_t swar_digit_run(const u8 *p) {
+    const u64 x = load8(p) ^ 0x3030303030303030ull;
+    const u64 nondigit = (x | (x + 0x0606060606060606ull)) & 0xF0F0F0F0F0F0F0F0ull;
+    return nondigit ? size_t(std::countr_zero(nondigit)) >> 3 : 8;
+}
 
 // ------------------------------------------------------------------------------------------ open
 
@@ -220,28 +257,25 @@ Result<bool> Document::read_xref_stream(u64 off, Obj *trailer) {
         const u64 n = std::min<u64>(u64(sections[0].second), dsize / size_t(rec));
         const u64 fn = file().n;
         unsigned nt = std::max(1u, std::min(16u, cpu_count()));
-        std::vector<std::thread> ts;
-        for (unsigned t = 0; t < nt; t++)
-            ts.emplace_back([&, t] {
-                u64 a = n * t / nt, b = n * (t + 1) / nt;
-                for (u64 k = a; k < b; k++) {
-                    const u8 *q = d + k * u64(rec);
-                    auto fld = [&](int width, u64 dflt) {
-                        if (width == 0) return dflt;
-                        u64 v = 0;
-                        for (int i = 0; i < width; i++) v = (v << 8) | *q++;
-                        return v;
-                    };
-                    u64 ty = fld(ws[0], 1), f2 = fld(ws[1], 0), f3 = fld(ws[2], 0);
-                    u64 num = start + k;
-                    if (num >= xref_.size()) break;
-                    XEntry &e = xref_[size_t(num)];
-                    if (e.type != 0) continue;
-                    if (ty == 1 && f2 < fn) e = XEntry{1, u16(f3), 0, f2};
-                    else if (ty == 2) e = XEntry{2, 0, u32(f3), f2};
-                }
-            });
-        for (auto &th : ts) th.join();
+        run_workers(nt, [&](unsigned t) {
+            u64 a = n * t / nt, b = n * (t + 1) / nt;
+            for (u64 k = a; k < b; k++) {
+                const u8 *q = d + k * u64(rec);
+                auto fld = [&](int width, u64 dflt) {
+                    if (width == 0) return dflt;
+                    u64 v = 0;
+                    for (int i = 0; i < width; i++) v = (v << 8) | *q++;
+                    return v;
+                };
+                u64 ty = fld(ws[0], 1), f2 = fld(ws[1], 0), f3 = fld(ws[2], 0);
+                u64 num = start + k;
+                if (num >= xref_.size()) break;
+                XEntry &e = xref_[size_t(num)];
+                if (e.type != 0) continue;
+                if (ty == 1 && f2 < fn) e = XEntry{1, u16(f3), 0, f2};
+                else if (ty == 2) e = XEntry{2, 0, u32(f3), f2};
+            }
+        });
         if (tr) fprintf(stderr, "xref stream: %zu bytes decoded in %.3fs%s, %llu entries in %.3fs (parallel)\n", dsize, t1 - t0, par ? " (parallel)" : "",
                         (unsigned long long)n, clk() - t1);
         return true;
@@ -523,6 +557,7 @@ Result<Obj> Document::load(i64 num) {
 Result<Obj> Document::load_from_objstm(u64 stm, u32 idx, i64 num) {
     auto it = objstms_.find(stm);
     if (it == objstms_.end()) {
+        const double t_dec0 = now();
         auto os = std::make_unique<ObjStm>();
         auto so = load(i64(stm));
         if (so && so->is(Kind::Stream)) {
@@ -544,6 +579,7 @@ Result<Obj> Document::load_from_objstm(u64 stm, u32 idx, i64 num) {
                 os->ok = true;
             }
         }
+        if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "objstm %llu decoded on demand (object %lld) in %.3f ms\n", (unsigned long long)stm, (long long)num, (now() - t_dec0) * 1e3);
         it = objstms_.emplace(stm, std::move(os)).first;
     }
     ObjStm &os = *it->second;
@@ -683,37 +719,40 @@ Result<bool> Document::decode_all_objstms(const std::function<void(unsigned, u64
     std::vector<u64> nums;
     {
         // Object streams referenced by the xref, found with a byte map over stream numbers (in parallel: the
-        // infinito has 4 M entries; hash lookups per entry cost more than everything else here). The map is then
-        // collected in order.
+        // infinito has 4 M entries; hash lookups per entry cost more than everything else here). The map is
+        // lazily zeroed (a 4 MB memset was a millisecond on this thread), and each number is listed by the thread
+        // that sets its byte, so the map is never read back whole; the lists are merged in order.
         const size_t N = xref_.size();
-        std::unique_ptr<u8[]> is_stm(new u8[N]());
+        LazyTable<u8> is_stm;
+        if (!is_stm.resize(N)) return fail(Err::Budget, "object stream map");
         unsigned nt0 = std::max(1u, std::min(16u, cpu_count()));
-        std::vector<std::thread> ts0;
-        for (unsigned t = 0; t < nt0; t++)
-            ts0.emplace_back([&, t] {
-                for (size_t i = N * t / nt0, e = N * (t + 1) / nt0; i < e; i++) {
-                    const XEntry &x = xref_[i];
-                    // Racy writes of the same value; written only when not yet set, as a store to a line every
-                    // thread keeps writing bounces it between their caches (that took 10 ms here).
-                    if (x.type == 2 && x.off < N && !is_stm[size_t(x.off)]) is_stm[size_t(x.off)] = 1;
-                }
-            });
-        for (auto &th : ts0) th.join();
-        // Collected a word at a time: the map is almost all zeros.
-        size_t i = 0;
-        for (; i + 8 <= N; i += 8) {
-            u64 w;
-            memcpy(&w, &is_stm[i], 8);
-            if (!w) continue;
-            for (size_t j = i; j < i + 8; j++)
-                if (is_stm[j] && !objstms_.count(u64(j))) nums.push_back(u64(j));
-        }
-        for (; i < N; i++)
-            if (is_stm[i] && !objstms_.count(u64(i))) nums.push_back(u64(i));
+        std::vector<std::vector<u64>> found(nt0);
+        run_workers(nt0, [&](unsigned t) {
+            for (size_t i = N * t / nt0, e = N * (t + 1) / nt0; i < e; i++) {
+                const XEntry &x = xref_[i];
+                // Read first: a store to a line every thread keeps writing bounces it between their caches
+                // (that took 10 ms here). The exchange picks the one thread that lists the number.
+                if (x.type == 2 && x.off < N && !std::atomic_ref<u8>(is_stm[size_t(x.off)]).load(std::memory_order_relaxed) &&
+                    !std::atomic_ref<u8>(is_stm[size_t(x.off)]).exchange(1, std::memory_order_relaxed))
+                    found[t].push_back(x.off);
+            }
+        });
+        for (auto &f : found)
+            for (u64 j : f)
+                if (!objstms_.count(j)) nums.push_back(j);
+        std::sort(nums.begin(), nums.end());
     }
     if (trz) fprintf(stderr, "objstms: %zu found in %.3fs\n", nums.size(), clk() - tq0);
     if (nums.size() < 8) return true;
-    unsigned nt = std::max(1u, std::min(32u, cpu_count()));
+    return decode_objstms(nums, visit, nworkers);
+}
+
+Result<bool> Document::decode_objstms(const std::vector<u64> &nums, const std::function<void(unsigned, u64, const ObjStm &)> *visit,
+                                      unsigned *nworkers) {
+    const bool trz = getenv("PARROCHA_TRAZA") != nullptr;
+    auto clk = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    double tq0 = clk();
+    unsigned nt = std::max(1u, std::min<unsigned>({32u, cpu_count(), unsigned(std::min<size_t>(nums.size(), 1u << 20))}));
     if (nworkers) *nworkers = nt;
     std::vector<std::unique_ptr<ObjStm>> built(nums.size());
     std::atomic<u64> c_inf{0}, c_off{0}, c_vis{0}, b_out{0};
@@ -736,6 +775,15 @@ Result<bool> Document::decode_all_objstms(const std::function<void(unsigned, u64
             auto ws = [](u8 c) { return c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '\f' || c == 0; };
             auto plain = [&](i64 *v) -> bool {
                 while (p < e && ws(*p)) p++;
+                // Under 8 digits followed by whitespace (nearly every entry): no loop per digit.
+                if (e - p >= 9) {
+                    const size_t n = swar_digit_run(p);
+                    if (n && n < 8 && ws(p[n])) {
+                        *v = i64(swar_digits(p, n));
+                        p += n;
+                        return true;
+                    }
+                }
                 const u8 *d0 = p;
                 i64 x = 0;
                 while (p < e && *p >= '0' && *p <= '9' && p - d0 < 18) x = x * 10 + (*p++ - '0');
@@ -768,20 +816,24 @@ Result<bool> Document::decode_all_objstms(const std::function<void(unsigned, u64
         if (visit && os->data.capacity() <= (size_t(16) << 20)) tl_out = std::move(os->data);  // keep for the next stream
         else built[ix] = std::move(os);
     };
+    // Each worker's input and (visit mode) output buffers, kept from stream to stream, freed with this call.
+    struct alignas(64) Bufs { std::vector<u8> out, in; };
+    std::vector<Bufs> bufs(nt);
     // Visit mode reads the compressed bytes with pread: faulting the mapping in and dropping it again per stream
     // (madvise) costs a TLB shootdown on every thread of the process each time.
     static const bool use_pread = getenv("PARROCHA_OBJSTM_MAP") == nullptr;
-    // First pass (visit mode): each worker also reads its streams' headers (fast_objstm_header) with pread, so
-    // nothing runs serially before the inflates (2,219 headers parsed one by one took 27 ms in the infinito). The
-    // streams it declines go through the general pass below.
+    // First pass: each worker also reads its streams' headers (fast_objstm_header) with pread, so nothing runs
+    // serially before the inflates (2,219 headers parsed one by one took 27 ms in the infinito). The streams it
+    // declines go through the general pass below (visit mode; a prefetch leaves them to load()).
     std::vector<size_t> rest;
     static const bool nofasthdr = getenv("PARROCHA_NOFASTOBJSTM") != nullptr;
-    if (visit && use_pread && !nofasthdr) {
+    if (!visit && (!use_pread || nofasthdr)) return true;
+    if (use_pread && !nofasthdr) {
         static const std::vector<FilterSpec> flate = [] { FilterSpec f; f.name = n_FlateDecode; return std::vector<FilterSpec>{f}; }();
         std::vector<std::vector<size_t>> declined(nt);
         std::atomic<size_t> next{0};
         auto work = [&](unsigned w) {
-            thread_local std::vector<u8> tl_out, tl_in;
+            std::vector<u8> &tl_out = bufs[w].out, &tl_in = bufs[w].in;
             for (size_t k; (k = next.fetch_add(1)) < nums.size();) {
                 const u64 num = nums[k];
                 const XEntry x = xref_[size_t(num)];
@@ -810,9 +862,7 @@ Result<bool> Document::decode_all_objstms(const std::function<void(unsigned, u64
                 finish(w, k, Bytes{tl_in.data(), size_t(len)}, flate, hn, hfirst, tl_out);
             }
         };
-        std::vector<std::thread> ts;
-        for (unsigned i = 0; i < nt; i++) ts.emplace_back(work, i);
-        for (auto &t : ts) t.join();
+        run_workers(nt, work);
         for (auto &v : declined) rest.insert(rest.end(), v.begin(), v.end());
         std::sort(rest.begin(), rest.end());
         if (trz) fprintf(stderr, "objstms: fast pass done at %.3fs, %zu streams left for the general pass\n", clk() - tq0, rest.size());
@@ -820,7 +870,7 @@ Result<bool> Document::decode_all_objstms(const std::function<void(unsigned, u64
         rest.resize(nums.size());
         for (size_t k = 0; k < nums.size(); k++) rest[k] = k;
     }
-    if (!rest.empty()) {
+    if (!rest.empty() && visit) {
         // Parse the stream headers sequentially (they need the object store), inflate in parallel.
         struct Job { size_t ix; Obj so; std::vector<FilterSpec> specs; i64 hn = -1, hfirst = -1; };
         std::vector<Job> jobs;
@@ -840,8 +890,8 @@ Result<bool> Document::decode_all_objstms(const std::function<void(unsigned, u64
         std::atomic<size_t> next{0};
         Bytes f = file();
         auto work = [&](unsigned w) {
-            thread_local std::vector<u8> tl_out;  // visit mode: each stream is dropped after its visit
-            thread_local std::vector<u8> tl_in;
+            std::vector<u8> &tl_out = bufs[w].out;  // visit mode: each stream is dropped after its visit
+            std::vector<u8> &tl_in = bufs[w].in;
             for (size_t k; (k = next.fetch_add(1)) < jobs.size();) {
                 Job &jb = jobs[k];
                 const StreamInfo &si = st_.stream(jb.so);
@@ -856,9 +906,7 @@ Result<bool> Document::decode_all_objstms(const std::function<void(unsigned, u64
                 if (visit && !pread_ok) file_.release(si.offset, si.length, true);
             }
         };
-        std::vector<std::thread> ts;
-        for (unsigned i = 0; i < nt; i++) ts.emplace_back(work, i);
-        for (auto &t : ts) t.join();
+        run_workers(nt, work);
     }
     if (trz) fprintf(stderr, "objstms: decoded+visited at %.3fs (CPU seconds over all threads: inflate %.3f, offsets %.3f, visit %.3f; %.1f MB out)\n",
                      clk() - tq0, c_inf / 1e9, c_off / 1e9, c_vis / 1e9, b_out / 1e6);
@@ -1195,18 +1243,93 @@ struct PeekClass {
 };
 static constexpr PeekClass kPeek{};
 
-static int fast_peek(Bytes src, size_t pos, NodeInfo *ni) {
+// Name characters end at whitespace, a delimiter or '#' (bit 2: the scanners bail on escapes).
+struct NameStop {
+    u8 c[256] = {};
+    constexpr NameStop() {
+        for (int i = 0; i < 256; i++) c[i] = kPeek.c[i];
+        c[u8('#')] |= 4;
+    }
+};
+static constexpr NameStop kNameStop{};
+
+
+
+// Token boundaries of a 128-byte window as bit masks, so fast_peek's scans (whitespace runs, names, digit runs)
+// are a count of trailing zeros instead of a loop per byte whose exit mispredicts at every token: a page-tree
+// node is ~25 tokens in random order and spacing. Outside the window (or without AVX2) the scans run bytewise.
+// Bit i is byte base[i]: nws, not whitespace; stop, whitespace, delimiter or '#' (kNameStop); ndig, not a digit.
+struct PeekMasks {
+    static constexpr size_t W = 128;
+    const u8 *base = nullptr;
+    size_t n = 0;  // 0: no window
+    u64 nws[2], stop[2], ndig[2];
+    void init(const u8 *p, const u8 *e) {
+#if defined(__AVX2__)
+        if (e - p < ptrdiff_t(W + 8)) return;  // +8: swar_digits may read past a run near the end
+        // Nibble tables: a byte is whitespace or a delimiter when lo[low nibble] & hi[high nibble] != 0. Bits:
+        // 1 whitespace 0x00 0x09 0x0A 0x0C 0x0D; 2 space; 4 # % ( ) /; 8 < >; 16 [ ] { }. Bytes >= 0x80 index
+        // hi with 8..15: 0.
+        const __m256i lo_t = _mm256_setr_epi8(1 | 2, 0, 0, 4, 0, 4, 0, 0, 4, 1 | 4, 1, 16, 1 | 8, 1 | 16, 8, 4,
+                                              1 | 2, 0, 0, 4, 0, 4, 0, 0, 4, 1 | 4, 1, 16, 1 | 8, 1 | 16, 8, 4);
+        const __m256i hi_t = _mm256_setr_epi8(1, 0, 2 | 4, 8, 0, 16, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0,
+                                              1, 0, 2 | 4, 8, 0, 16, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0);
+        const __m256i m4 = _mm256_set1_epi8(0x0F), wsb = _mm256_set1_epi8(1 | 2), z = _mm256_setzero_si256();
+        const __m256i c0 = _mm256_set1_epi8('0'), c9 = _mm256_set1_epi8(9);
+        for (int b = 0; b < 4; b++) {
+            const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + 32 * b));
+            const __m256i cls = _mm256_and_si256(_mm256_shuffle_epi8(lo_t, _mm256_and_si256(v, m4)),
+                                                 _mm256_shuffle_epi8(hi_t, _mm256_and_si256(_mm256_srli_epi16(v, 4), m4)));
+            const u64 s = u32(~_mm256_movemask_epi8(_mm256_cmpeq_epi8(cls, z)));
+            const u64 w = u32(_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(cls, wsb), z)));
+            const __m256i d = _mm256_sub_epi8(v, c0);
+            const u64 g = u32(~_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(d, c9), d)));
+            const int sh = 32 * (b & 1);
+            if (sh == 0) stop[b >> 1] = s, nws[b >> 1] = w, ndig[b >> 1] = g;
+            else stop[b >> 1] |= s << 32, nws[b >> 1] |= w << 32, ndig[b >> 1] |= g << 32;
+        }
+        base = p;
+        n = W;
+#else
+        (void)p; (void)e;
+#endif
+    }
+    // First position >= p (in the window) whose bit is set in m; nullptr when there is none in the window.
+    const u8 *next(const u64 *m, const u8 *p) const {
+        size_t i = size_t(p - base);
+        if (i < 64) {
+            if (u64 x = m[0] >> i) return p + std::countr_zero(x);
+            i = 64;
+        }
+        if (i < W) {
+            if (u64 x = m[1] >> (i - 64)) return base + i + std::countr_zero(x);
+        }
+        return nullptr;
+    }
+    bool in(const u8 *p) const { return n && size_t(p - base) < n; }
+};
+
+static int fast_peek(Bytes src, size_t pos, NodeInfo *ni, bool masks = true) {
     const u8 *p = src.p + pos, *e = src.p + src.n;
+    static const bool nomask = getenv("PARROCHA_NOPEEKMASK") != nullptr;
+    PeekMasks mk;
+    if (masks && !nomask) mk.init(p, e);
+    // Each scan: the window's answer when it has one, else bytewise from where the window ends.
+    auto run = [&](const u8 *q, const u64 *m, auto &&more) -> const u8 * {
+        if (mk.in(q)) {
+            if (const u8 *r = mk.next(m, q)) return r;
+            q = mk.base + mk.n;
+        }
+        while (q < e && more(*q)) q++;
+        return q;
+    };
     auto ws = [](u8 c) { return (kPeek.c[c] & 1) != 0; };
-    auto delim = [](u8 c) { return (kPeek.c[c] & 2) != 0; };
-    auto skip_ws = [&] { while (p < e && ws(*p)) p++; };
+    auto skip_ws = [&] { p = run(p, mk.nws, ws); };
     // A name after '/': regular characters up to whitespace or a delimiter. '#' → bail.
     auto name = [&](std::string_view *out) -> bool {
         const u8 *s0 = ++p;
-        while (p < e && !kPeek.c[*p]) {
-            if (*p == '#') return false;
-            p++;
-        }
+        p = run(p, mk.stop, [](u8 c) { return !kNameStop.c[c]; });
+        if (p < e && *p == '#') return false;
         *out = std::string_view(reinterpret_cast<const char *>(s0), size_t(p - s0));
         return true;
     };
@@ -1216,9 +1339,13 @@ static int fast_peek(Bytes src, size_t pos, NodeInfo *ni) {
         bool neg = q < e && *q == '-';
         if (neg) q++;
         const u8 *d0 = q;
-        i64 x = 0;
-        while (q < e && *q >= '0' && *q <= '9') x = x * 10 + (*q++ - '0');
-        if (q == d0 || q - d0 > 18 || (q < e && !kPeek.c[*q])) return false;
+        q = run(q, mk.ndig, [](u8 c) { return c >= '0' && c <= '9'; });
+        const size_t nd = size_t(q - d0);
+        if (q == d0 || nd > 18 || (q < e && !kPeek.c[*q])) return false;
+        i64 x;
+        if (e - d0 >= 8 && nd <= 16)
+            x = nd <= 8 ? i64(swar_digits(d0, nd)) : i64(swar_digits(d0, nd - 8)) * 100000000 + i64(swar_digits(d0 + nd - 8, 8));
+        else { x = 0; for (const u8 *t = d0; t < q; t++) x = x * 10 + (*t - '0'); }
         *v = neg ? -x : x;
         p = q;
         return true;
@@ -1293,14 +1420,26 @@ static int fast_peek(Bytes src, size_t pos, NodeInfo *ni) {
         if (!name(&key)) return -1;
         skip_ws();
         if (p >= e) return -1;
-        if (key == "Type") {
+        // Keys told apart by length first (one well-predicted branch instead of a chain of compares).
+        enum { kOther, kType, kCount, kKids, kMedia, kCrop, kRotate, kRes } kk = kOther;
+        const u8 *kp = reinterpret_cast<const u8 *>(key.data());
+        switch (key.size()) {
+        case 4: kk = load4(kp) == word4("Type") ? kType : load4(kp) == word4("Kids") ? kKids : kOther; break;
+        case 5: if (key == "Count") kk = kCount; break;
+        case 6: if (key == "Rotate") kk = kRotate; break;
+        case 7: if (key == "CropBox") kk = kCrop; break;
+        case 8: if (load8(kp) == load8(reinterpret_cast<const u8 *>("MediaBox"))) kk = kMedia; break;
+        case 9: if (key == "Resources") kk = kRes; break;
+        default: break;
+        }
+        if (kk == kType) {
             std::string_view v;
             if (*p != '/' || !name(&v)) return -1;
-            ni->typed_page = v == "Page";
+            ni->typed_page = v.size() == 4 && load4(reinterpret_cast<const u8 *>(v.data())) == word4("Page");
             ni->typed_pages = v == "Pages";
-        } else if (key == "Count") {
+        } else if (kk == kCount) {
             if (!integer(&ni->count)) return -1;
-        } else if (key == "Kids") {
+        } else if (kk == kKids) {
             if (*p != '[') return -1;
             p++;
             ni->has_kids = true;
@@ -1318,14 +1457,58 @@ static int fast_peek(Bytes src, size_t pos, NodeInfo *ni) {
                 if (ni->kids.size() > (1u << 20)) return -1;
             }
         } else {
-            if (key == "MediaBox") ni->has_attr |= 1;
-            else if (key == "CropBox") ni->has_attr |= 2;
-            else if (key == "Rotate") ni->has_attr |= 4;
-            else if (key == "Resources") ni->has_attr |= 8;
+            if (kk == kMedia) ni->has_attr |= 1;
+            else if (kk == kCrop) ni->has_attr |= 2;
+            else if (kk == kRotate) ni->has_attr |= 4;
+            else if (kk == kRes) ni->has_attr |= 8;
             if (!skip()) return -1;
         }
     }
 }
+
+// The tree index's prefilter for one object's bytes b[0, len) (b[len, avail) may be read too, never trusted).
+// Bits: Typed, a "/Type" name start; Full, a "/Kids" name start or a '#' anywhere (names may be escaped); NotPlain,
+// a '%' or '(' anywhere or a name starting "/Medi", "/Crop", "/Rota" or "/Reso" (the inheritable attributes'
+// first four letters: wider than the names themselves, so only ever more objects are parsed). A name counts
+// when its four letters lie within the object. Branch-free per name: a typical object has four or five, and
+// which ones follow which is random.
+enum : unsigned { kClsTyped = 1, kClsFull = 2, kClsNotPlain = 4 };
+static unsigned classify_obj(const u8 *b, size_t len, size_t avail) {
+    unsigned typed = 0, full = 0, np = 0;
+    auto at_name = [&](const u8 *n) {  // n: the four bytes after a '/'
+        const u32 w = load4(n);
+        typed |= w == word4("Type");
+        full |= w == word4("Kids");
+        np |= (w == word4("Medi")) | (w == word4("Crop")) | (w == word4("Rota")) | (w == word4("Reso"));
+    };
+    size_t k = 0;
+#if defined(__AVX2__)
+    const __m256i vs = _mm256_set1_epi8('/'), vh = _mm256_set1_epi8('#'), vp = _mm256_set1_epi8('%'), vo = _mm256_set1_epi8('(');
+    // 32 bytes a block while the block and the 4 bytes after it are readable; lanes past the object are masked.
+    for (; k < len && k + 36 <= avail; k += 32) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + k));
+        u32 ms = u32(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vs)));
+        const u32 mh = u32(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vh)));
+        const u32 mp = u32(_mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(v, vp), _mm256_cmpeq_epi8(v, vo))));
+        const size_t r = len - k;  // object bytes from this block on
+        const u32 valid = r >= 32 ? ~u32(0) : (u32(1) << r) - 1;
+        const u32 named = r >= 36 ? ~u32(0) : r >= 5 ? (u32(1) << (r - 4)) - 1 : 0;  // '/' at j with j + 5 <= r
+        full |= (mh & valid) != 0;
+        np |= (mp & valid) != 0;
+        for (ms &= named; ms; ms &= ms - 1) at_name(b + k + size_t(std::countr_zero(ms)) + 1);
+    }
+#endif
+    for (; k < len; k++) {
+        const u8 c = b[k];
+        full |= c == '#';
+        np |= (c == '%') | (c == '(');
+        if (c == '/' && k + 5 <= len) at_name(b + k + 1);
+    }
+    return (typed ? unsigned(kClsTyped) : 0u) | (full ? unsigned(kClsFull) : 0u) | (np ? unsigned(kClsNotPlain) : 0u);
+}
+
+int test_fast_peek(Bytes src, size_t pos, NodeInfo *ni, bool masks) { return fast_peek(src, pos, ni, masks); }
+unsigned test_classify_obj(const u8 *b, size_t len, size_t avail) { return classify_obj(b, len, avail); }
 
 static bool peek_dict(Bytes src, size_t pos, NodeInfo *ni) {
     static const bool noscan = getenv("PARROCHA_NOFASTPEEK") != nullptr;
@@ -1384,8 +1567,8 @@ bool Document::peek_node(i64 num, NodeInfo *ni) {
         ni->typed_page = t.flags & TreeRec::TypedPage;
         ni->count = t.count;
         ni->has_attr = t.attrs;
-        const std::vector<Obj> &pool = tree_kid_pools_[t.pool];
-        ni->kids.assign(pool.begin() + i64(t.kids_off), pool.begin() + i64(t.kids_off) + i64(t.nkids));
+        ni->kids.resize(t.nkids);
+        for (u32 i = 0; i < t.nkids; i++) ni->kids[i] = tree_kid(t, i);
         return true;
     }
     if (state_[size_t(num)] == 2) return false;  // cached: the full path is cheap
@@ -1435,9 +1618,7 @@ Result<bool> Document::build_tree_index() {
         for (size_t lo = 0; lo < xref_.size(); lo += 4096) units.push_back({UINT64_MAX, lo, std::min(xref_.size(), lo + 4096)});
     }
     unsigned nt = std::max(1u, std::min(32u, cpu_count()));  // also decode_all_objstms' worker count
-    // One kid pool per worker, each on its own cache line: their vector headers are written on every insert.
-    struct alignas(64) Pool { std::vector<Obj> v; };
-    std::vector<Pool> kid_pools(nt);
+    tree_pools(nt);  // one kid pool per worker, each its own allocation (their sizes are written on every insert)
     std::atomic<size_t> next{0};
     constexpr unsigned PK = 8;
     struct alignas(64) Pending {  // per worker: chain slots to claim
@@ -1456,14 +1637,9 @@ Result<bool> Document::build_tree_index() {
         if (!ni.has_kids && !ni.typed_page && !ni.typed_pages) return true;  // not page-tree material
         TreeRec t;
         t.flags = TreeRec::Known | (ni.has_kids ? TreeRec::HasKids : 0) | (ni.typed_page ? TreeRec::TypedPage : 0);
-        t.count = i32(std::min<i64>(ni.count, INT32_MAX));
+        t.count = i32(std::clamp<i64>(ni.count, -1, INT32_MAX));  // negative: no count, as in the walk
         t.attrs = ni.has_attr;
-        std::vector<Obj> &pool = kid_pools[w].v;
-        if (pool.size() + ni.kids.size() > UINT32_MAX) return true;
-        t.pool = u8(w);
-        t.kids_off = u32(pool.size());
-        t.nkids = u32(ni.kids.size());
-        pool.insert(pool.end(), ni.kids.begin(), ni.kids.end());
+        if (!store_kids(w, ni.kids, &t)) return true;
         tree_[size_t(num)] = t;  // object numbers are distinct across workers
         if (!ni.has_kids || ni.typed_page) tree_leaf_[size_t(num)] = 1;
         // The slot's line is fetched now and claimed a few nodes later (chain_flush): the compare-exchange
@@ -1500,8 +1676,8 @@ Result<bool> Document::build_tree_index() {
             bool lite = false;
             if (!nofilter) {
                 // Exact prefilter: page-tree material needs a /Kids or /Type key, spelled out unless it uses '#'
-                // escapes. One pass over the object, the same test as memmem("/Kids") || memmem("/Type") ||
-                // memchr('#') without three calls per small object.
+                // escapes. One pass over the whole object (classify_obj), the same test as memmem("/Kids") ||
+                // memmem("/Type") || memchr('#') without three calls per small object.
                 //
                 // It also finds leaves that need no parse: a dict ("<<" ... ">>", in an object stream so not a
                 // stream) with /Type but no "/Kids" bytes is a leaf for the walk (no /Kids key), and with none of
@@ -1509,45 +1685,10 @@ Result<bool> Document::build_tree_index() {
                 // without reading it: a leaf defining nothing. Most pages of a large file look like that, and
                 // parsing them was most of the index's cost. (A malformed dict of that shape is taken as a page;
                 // a parse would reject it.)
-                const char *b = reinterpret_cast<const char *>(src.p + at);
+                const u8 *b = src.p + at;
                 const size_t len = size_t(end - at);
-                bool full = false, typed = false, plain = !nolite;
-                auto at_k = [&](size_t k) {
-                    const char c = b[k];
-                    if (c != '/') {
-                        if (c == '#') full = true;
-                        else plain = false;  // '%' or '('
-                        return;
-                    }
-                    const char *n = b + k + 1;
-                    const size_t r = len - k - 1;  // bytes after the '/'
-                    auto is = [&](std::string_view w) { return r >= w.size() && memcmp(n, w.data(), w.size()) == 0; };
-                    switch (*n) {
-                    case 'K': if (is("Kids")) full = true; break;
-                    case 'T': if (is("Type")) typed = true; break;
-                    case 'M': if (is("MediaBox")) plain = false; break;
-                    case 'C': if (is("CropBox")) plain = false; break;
-                    case 'R': if (is("Rotate") || is("Resources")) plain = false; break;
-                    default: break;
-                    }
-                };
-                // Stops at the first sign that a parse is needed (page-tree nodes usually start with /Kids or
-                // /Type, then a parse follows anyway).
-                auto done = [&] { return full || (typed && !plain); };
-                size_t k = 0;
-#if defined(__AVX2__)
-                // 32 bytes at a time: only '/', '#', '%' and '(' matter. The last block may read past the object
-                // (within the stream: its bytes are masked off).
-                const __m256i vs = _mm256_set1_epi8('/'), vh = _mm256_set1_epi8('#'), vp = _mm256_set1_epi8('%'),
-                              vo = _mm256_set1_epi8('(');
-                for (; k < len && !done() && at + k + 32 <= src.n; k += 32) {
-                    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + k));
-                    u32 m = u32(_mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(_mm256_cmpeq_epi8(v, vs), _mm256_cmpeq_epi8(v, vh)),
-                                                                     _mm256_or_si256(_mm256_cmpeq_epi8(v, vp), _mm256_cmpeq_epi8(v, vo)))));
-                    if (len - k < 32) m &= (u32(1) << (len - k)) - 1;
-                    for (; m && !done(); m &= m - 1) at_k(k + size_t(std::countr_zero(m)));
-                }
-#endif
+                const unsigned cls = classify_obj(b, len, size_t(src.n - at));
+                const bool full = cls & kClsFull, typed = cls & kClsTyped, plain = !nolite && !(cls & kClsNotPlain);
                 if (!full && !typed) continue;
                 if (!full && plain && bounded) {
                     // "<<" first and ">>" last, whitespace aside.
@@ -1628,22 +1769,51 @@ Result<bool> Document::build_tree_index() {
         }
     };
     const double t_scan = now();
-    std::vector<std::thread> ts;
-    for (unsigned i = 0; i < nt; i++) ts.emplace_back(work, i);
-    for (auto &t : ts) t.join();
+    run_workers(nt, work);
     if (getenv("PARROCHA_TRAZA")) {
         fprintf(stderr, "tree index: %zu cached streams indexed in %.3fs\n", units.size(), now() - t_scan);
         size_t n1 = 0, recs = 0;
         for (size_t i = 0; i < xref_.size(); i++) { if (xref_[i].type == 1) { n1++; if (tree_rec(i64(i))) recs++; } }
         fprintf(stderr, "tree index: in-file scan %.3fs over %zu in-file objects, %zu of them tree records\n", now() - t_scan, n1, recs);
     }
-    tree_kid_pools_.resize(nt);
-    for (unsigned i = 0; i < nt; i++) tree_kid_pools_[i] = std::move(kid_pools[i].v);
     tree_workers_ = nt;
     rss_note("end of index build");
     file_.release(0, file().n);
     rss_note("after release");  // the scan touched most of the file; what is needed later refaults
     tree_index_ready_ = true;
+    return true;
+}
+
+void Document::tree_pools(unsigned n) {
+    while (tree_kid_pools_.size() < n) {
+        auto kp = std::make_unique<KidPool>();
+        // Reserved, not touched: 2 M entries (8 MB, so on huge pages) or the worker's share of two kids per
+        // object, whichever is more. Growing past it copies (rare).
+        kp->narrow.set_huge(true);
+        (void)kp->narrow.resize(std::max<size_t>(size_t(2) << 20, xref_.size() * 2 / std::max(1u, n)));
+        tree_kid_pools_.push_back(std::move(kp));
+    }
+}
+
+bool Document::store_kids(unsigned w, const std::vector<Obj> &kids, TreeRec *t) {
+    KidPool &kp = *tree_kid_pools_[w];
+    t->pool = u8(w);
+    t->nkids = u32(kids.size());
+    bool narrow = true;
+    for (const Obj &k : kids) narrow = narrow && k.is(Kind::Ref) && k.a == 0 && k.i >= 0 && k.i < i64(UINT32_MAX);
+    if (narrow) {
+        const size_t n = kp.narrow_n;
+        if (n + kids.size() > UINT32_MAX) return false;
+        if (n + kids.size() > kp.narrow.size() && !kp.narrow.resize(std::max(kp.narrow.size() * 2, n + kids.size()))) return false;
+        for (size_t i = 0; i < kids.size(); i++) kp.narrow[n + i] = u32(kids[i].i);
+        t->kids_off = u32(n);
+        kp.narrow_n = n + kids.size();
+    } else {
+        if (kp.wide.size() + kids.size() > UINT32_MAX) return false;
+        t->flags |= TreeRec::WideKids;
+        t->kids_off = u32(kp.wide.size());
+        kp.wide.insert(kp.wide.end(), kids.begin(), kids.end());
+    }
     return true;
 }
 
@@ -1702,9 +1872,7 @@ bool Document::chain_validate() {
             if (!link) { first_bad[w] = d; break; }
         }
     };
-    std::vector<std::thread> ts;
-    for (unsigned i = 0; i < nt; i++) ts.emplace_back(work, i);
-    for (auto &t : ts) t.join();
+    run_workers(nt, work);
     i64 D = *std::min_element(first_bad.begin(), first_bad.end());
     if (D < 1 || D >= N) return false;
     // The last node: a page-tree node whose kids are all pages.
@@ -1712,9 +1880,10 @@ bool Document::chain_validate() {
     if (!S.node || S.bad) return false;
     const TreeRec *R = tree_rec(i64(S.node) - 1);
     if (!R || !(R->flags & TreeRec::HasKids) || (R->flags & TreeRec::TypedPage)) return false;
-    const Obj *k = tree_kid_pools_[R->pool].data() + R->kids_off;
-    for (u32 i = 0; i < R->nkids; i++)
-        if (!k[i].is(Kind::Ref) || !is_leaf(tree_rec(k[i].i))) return false;
+    for (u32 i = 0; i < R->nkids; i++) {
+        const Obj k = tree_kid(*R, i);
+        if (!k.is(Kind::Ref) || !is_leaf(tree_rec(k.i))) return false;
+    }
     chain_end_ = D;
     chain_state_ = 1;
     if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "chain index: %lld levels validated in %.3fs\n", (long long)D, now() - t0);
@@ -1727,12 +1896,11 @@ void Document::scan_infile_tree() {
     if (chain_state_ == -1) chain_state_ = 0;  // new records: validate again
     const double t0 = now();
     const unsigned nt = std::max(1u, tree_workers_);
-    tree_kid_pools_.resize(nt);
+    tree_pools(nt);
     std::atomic<size_t> next{0};
     const size_t N = xref_.size();
     auto work = [&](unsigned w) {
         NodeInfo ni;
-        std::vector<Obj> &pool = tree_kid_pools_[w];
         u8 hb[4096];
         for (size_t lo; (lo = next.fetch_add(4096)) < N;) {
             for (size_t num = lo; num < std::min(N, lo + 4096); num++) {
@@ -1746,15 +1914,16 @@ void Document::scan_infile_tree() {
                     Token a = lx.next(), b = lx.next(), c = lx.next();
                     bool ok = a.t == Tok::Int && a.i == i64(num) && b.t == Tok::Int && kw(c, "obj") && peek_dict(hbytes, lx.pos(), &ni);
                     if (!ok && small) { small = false; hbytes = Bytes{hb, file_.read_at(e.off, hb, sizeof hb)}; continue; }
-                    if (ok && (ni.has_kids || ni.typed_page || ni.typed_pages) && pool.size() + ni.kids.size() <= UINT32_MAX) {
-                        TreeRec t;
+                    TreeRec t;
+                    if (ok && (ni.has_kids || ni.typed_page || ni.typed_pages)) {
                         t.flags = TreeRec::Known | (ni.has_kids ? TreeRec::HasKids : 0) | (ni.typed_page ? TreeRec::TypedPage : 0);
-                        t.count = i32(std::min<i64>(ni.count, INT32_MAX));
+                        t.count = i32(std::clamp<i64>(ni.count, -1, INT32_MAX));  // negative: no count, as in the walk
                         t.attrs = ni.has_attr;
-                        t.pool = u8(w);
-                        t.kids_off = u32(pool.size());
-                        t.nkids = u32(ni.kids.size());
-                        pool.insert(pool.end(), ni.kids.begin(), ni.kids.end());
+                        ok = store_kids(w, ni.kids, &t);
+                    } else {
+                        ok = false;
+                    }
+                    if (ok) {
                         tree_[num] = t;
                         if (!ni.has_kids || ni.typed_page) tree_leaf_[num] = 1;
                         chain_place(i64(num), ni);
@@ -1764,9 +1933,7 @@ void Document::scan_infile_tree() {
             }
         }
     };
-    std::vector<std::thread> ts;
-    for (unsigned i = 0; i < nt; i++) ts.emplace_back(work, i);
-    for (auto &t : ts) t.join();
+    run_workers(nt, work);
     file_.release(0, file().n);
     if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "tree index: lazy in-file scan %.3fs\n", now() - t0);
 }
@@ -1802,6 +1969,74 @@ Result<bool> Document::node_info(const Obj &ref, NodeInfo *ni) {
     for (int i = 0; i < 4; i++)
         if (!st_.get(d, keys[i]).is(Kind::Null)) ni->has_attr |= u8(1 << i);
     return true;
+}
+
+void Document::prefetch(const std::vector<i64> &nums) {
+    static const bool off = getenv("PARROCHA_NOPREFETCHOBJ") != nullptr;
+    if (off || encrypted()) return;
+    std::vector<u64> stms;
+    for (i64 n : nums) {
+        if (n < 0 || u64(n) >= xref_.size() || state_[size_t(n)] == 2) continue;
+        const XEntry &e = xref_[size_t(n)];
+        if (e.type != 2 || objstms_.count(e.off) || std::find(stms.begin(), stms.end(), u64(e.off)) != stms.end()) continue;
+        stms.push_back(e.off);
+        if (stms.size() == 64) break;
+    }
+    if (stms.size() < 2) return;  // one stream: its load decodes it as fast, and only if it is needed
+    const double t0 = now();
+    (void)decode_objstms(stms, nullptr);
+    if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "prefetch: %zu object streams in %.3fs\n", stms.size(), now() - t0);
+}
+
+void Document::prefetch_page(const Obj &page, const Obj &resources) {
+    // Only where objects live in object streams (one was read by now if so): elsewhere loads are cheap.
+    static const bool off = getenv("PARROCHA_NOPREFETCHOBJ") != nullptr;
+    if (off || objstms_.empty() || encrypted()) return;
+    // The references reachable from /Contents and the resources (in dicts and arrays three levels into each
+    // object, never /Parent; at most 256 objects): the renderer walks this graph one object at a time (fonts,
+    // descriptors, forms and their resources, graphics states, soft masks, shadings, functions), and an object
+    // in an uncached stream costs a whole stream's inflate. Here, objects that load cheaply (in the file, or in
+    // a cached stream) are loaded and followed at once; the others wait, and each wave of them has its streams
+    // decoded together (prefetch) before they are loaded and followed in turn.
+    constexpr int kWaves = 6;
+    constexpr size_t kMaxObjects = 256;
+    std::unordered_set<i64> seen;
+    std::vector<i64> todo, waiting;
+    auto scan = [&](auto &&self, const Obj &o, int depth) -> void {
+        if (o.is(Kind::Ref)) {
+            if (seen.size() < kMaxObjects && seen.insert(o.i).second) todo.push_back(o.i);
+            return;
+        }
+        if (depth >= 3) return;
+        if (o.is(Kind::Dict) || o.is(Kind::Stream)) {
+            const Obj d = o.is(Kind::Stream) ? st_.stream(o).dict : o;
+            for (const DictEntry &e : st_.dict(d))
+                if (e.key != n_Parent) self(self, e.val, depth + 1);
+        } else if (o.is(Kind::Array)) {
+            for (const Obj &x : st_.array(o)) self(self, x, depth + 1);
+        }
+    };
+    auto cheap = [&](i64 n) {
+        if (n < 0 || u64(n) >= xref_.size() || state_[size_t(n)] == 2) return true;
+        const XEntry &e = xref_[size_t(n)];
+        return e.type != 2 || objstms_.count(e.off) != 0;
+    };
+    scan(scan, page.is(Kind::Dict) ? st_.get(page, n_Contents) : Obj::null(), 0);
+    scan(scan, resources, 0);
+    for (int wave = 0; wave < kWaves; wave++) {
+        while (!todo.empty()) {
+            const i64 n = todo.back();
+            todo.pop_back();
+            if (!cheap(n)) { waiting.push_back(n); continue; }
+            if (auto v = load(n)) scan(scan, *v, 0);
+        }
+        if (waiting.empty()) break;
+        prefetch(waiting);
+        // Loaded now: from memory, or (a lone stream) decoded as the renderer would have.
+        for (i64 n : waiting)
+            if (auto v = load(n)) scan(scan, *v, 0);
+        waiting.clear();
+    }
 }
 
 Result<PageInfo> Document::page(i64 index) {
@@ -1873,13 +2108,13 @@ Result<PageInfo> Document::page(i64 index) {
             bool bail = false;
             while (R && found.is(Kind::Null) && !bail) {
                 if (!(R->flags & TreeRec::HasKids)) return fail(Err::Syntax, "page tree node without /Kids");
-                const std::vector<Obj> &pool = tree_kid_pools_[R->pool];
-                const Obj *kb = pool.data() + R->kids_off, *ke = kb + R->nkids;
                 const i64 left0 = left;
                 const u64 visited0 = visited;
                 const TreeRec *next = nullptr;
                 Obj next_ref;
-                for (const Obj *kp = kb; kp != ke; kp++) {
+                for (u32 ki = 0; ki < R->nkids; ki++) {
+                    const Obj kid_ref = tree_kid(*R, ki);
+                    const Obj *kp = &kid_ref;
                     if (++visited > budget_.max_tree_nodes) return fail(Err::Budget, "page tree too large");
                     const TreeRec *K = rec_of(*kp);
                     if (!K) { bail = true; break; }
@@ -1966,6 +2201,23 @@ Result<PageInfo> Document::page(i64 index) {
     rss_note("after page walk");
     if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "page walk visited %llu nodes (%llu slow), %.3fs since page() start\n", (unsigned long long)visited, (unsigned long long)slow_nodes_, now() - t_start);
     struct Inh { Obj media, crop, rotate, resources; } inh;
+    {
+        // The page and the attribute owners usually sit in different object streams (the index dropped them).
+        std::vector<i64> want;
+        if (found.is(Kind::Ref)) want.push_back(found.i);
+        const u32 akeys[4] = {n_MediaBox, n_CropBox, n_Rotate, n_Resources};
+        for (int i = 0; i < 4; i++) {
+            if (!owner[i].is(Kind::Ref)) continue;
+            want.push_back(owner[i].i);
+            // An owner already loaded (the root, often): its value's object too, the resources for one.
+            const i64 n = owner[i].i;
+            if (n >= 0 && u64(n) < state_.size() && state_[size_t(n)] == 2) {
+                const Obj v = st_.get(cache_[size_t(n)], akeys[i]);
+                if (v.is(Kind::Ref)) want.push_back(v.i);
+            }
+        }
+        prefetch(want);
+    }
     TRY(fd, resolve(found));
     if (!fd.is(Kind::Dict)) return fail(Err::Syntax, "page is not a dictionary");
     const u32 keys[4] = {n_MediaBox, n_CropBox, n_Rotate, n_Resources};
@@ -1998,6 +2250,7 @@ Result<PageInfo> Document::page(i64 index) {
     TRY(uu, get(found, n_UserUnit));
     if (uu.is_num() && uu.num() > 0 && uu.num() < 1e6) pi.user_unit = uu.num();
     pi.resources = inh.resources;
+    prefetch_page(found, pi.resources);
     if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "page() total %.3fs\n", now() - t_start);
     return pi;
 }

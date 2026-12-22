@@ -64,8 +64,14 @@ struct NodeInfo {
     }
 };
 
+// Test hooks (tests/tests.cpp) for the tree index's byte scanners: the page-tree dict scanner with or without
+// its masked token boundaries (-1: not handled, else 1 with *ni filled), and the object prefilter's bits
+// (1 "/Type", 2 "/Kids" or '#', 4 '%', '(' or an inheritable attribute's first four letters).
+int test_fast_peek(Bytes src, size_t pos, NodeInfo *ni, bool masks);
+unsigned test_classify_obj(const u8 *b, size_t len, size_t avail);
+
 struct TreeRec {
-    enum : u8 { Known = 1, HasKids = 2, TypedPage = 4 };
+    enum : u8 { Known = 1, HasKids = 2, TypedPage = 4, WideKids = 8 /* kids in the pool's Obj list */ };
     u8 flags = 0;
     u8 attrs = 0;
     u8 pool = 0;        // which kid pool (index worker) holds the kids
@@ -158,13 +164,35 @@ private:
         return tree_leaf_[size_t(num)] ? &kLeaf : nullptr;
     }
     const bool getenv_noslowwalk_ = getenv("PARROCHA_NOFASTWALK") != nullptr;
-    std::vector<std::vector<Obj>> tree_kid_pools_;
+    // Kids of the indexed nodes, one pool per index worker. Generation-0 references (nearly all) are stored as
+    // 4-byte object numbers in a table reserved up front (virtual: growing a vector of 16-byte objects copied
+    // and refaulted ~60 MB in the infinito); a node with any other kid keeps its Obj list (TreeRec::WideKids).
+    struct KidPool {
+        LazyTable<u32> narrow;
+        size_t narrow_n = 0;
+        std::vector<Obj> wide;
+    };
+    std::vector<std::unique_ptr<KidPool>> tree_kid_pools_;
+    void tree_pools(unsigned n);  // at least n pools
+    bool store_kids(unsigned w, const std::vector<Obj> &kids, TreeRec *t);  // false: no room (no record)
+    Obj tree_kid(const TreeRec &t, u32 i) const {
+        const KidPool &kp = *tree_kid_pools_[t.pool];
+        return t.flags & TreeRec::WideKids ? kp.wide[t.kids_off + i] : Obj::ref(i64(kp.narrow[t.kids_off + i]), 0);
+    }
     bool tree_index_ready_ = false;
     u64 slow_nodes_ = 0;
     // With `visit`, each decoded stream is handed to visit(worker, stream number, stream) on its worker and then
     // dropped (not cached): the tree index reads them once, and keeping 4 M objects' bytes costs ~1 GB.
     struct ObjStm;
     Result<bool> decode_all_objstms(const std::function<void(unsigned, u64, const ObjStm &)> *visit = nullptr, unsigned *nworkers = nullptr);
+    // The streams `nums` in parallel; without `visit`, only those with a plain header, and they are cached.
+    Result<bool> decode_objstms(const std::vector<u64> &nums, const std::function<void(unsigned, u64, const ObjStm &)> *visit,
+                                unsigned *nworkers = nullptr);
+    // Decodes in parallel (and caches) the object streams holding these objects, when two or more are not cached
+    // yet: the loads that follow then parse from memory instead of inflating stream after stream on one thread.
+    void prefetch(const std::vector<i64> &nums);
+    // Before the page is drawn: its contents and resources, a few reference levels deep (bounded), prefetched.
+    void prefetch_page(const Obj &page, const Obj &resources);
 
     Result<bool> setup_crypt();
     Obj decrypt_strings(const Obj &o, i64 num, u32 gen, int depth);
