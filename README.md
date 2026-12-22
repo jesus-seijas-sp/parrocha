@@ -87,7 +87,9 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   together (`PARROCHA_NOTAILZONES=1`), and a huge image samples its few needed bytes straight from the
   window-marker output instead of converting every row it touches to bytes (`PARROCHA_NORAWDELIVER=1`); the
   image's per-pixel averaging runs in the row bands that bucketed its samples, in the same summation order
-  (`PARROCHA_NOPARAVG=1` runs the bands one after another). The result is identical either way. Not yet: JBIG2, JPEG 2000. Standard security handler with the
+  (`PARROCHA_NOPARAVG=1` runs the bands one after another). A streamed content stream takes its window-marker
+  output resolved straight into place, 32 bytes at a time with AVX2 (`PARROCHA_NOFEED16=1`: converted to a
+  scratch piece and copied). The result is identical either way. Not yet: JBIG2, JPEG 2000. Standard security handler with the
   empty user password (RC4 and AES-128, `/V` 1, 2 and 4).
 - **Content**: a pipelined lexer (chunks lexed in parallel, stitched in order; each run of numbers arrives with its
   operator as one token, already converted) feeds the interpreter, which
@@ -96,6 +98,17 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   the dust boxes of strings of sub-pixel glyphs) so the painter only composites, in order
   (`PARROCHA_NOPREP=1`, `PARROCHA_NOTEXTDEFER=1`); a large hairline stroke is deposited on a job thread in
   parallel row bands while the interpreter goes on (`PARROCHA_NOHAIRASYNC=1`). The result is identical either way.
+- **Pages of stray dots**: a streamed page whose first 64 KiB are only dot strokes (`x y m x y l S`, round caps,
+  under ¼ px: see the dot row of the level-of-detail table) and the operators that set their state is scanned in
+  parallel: workers cut the content after an `S` into 2 MiB chunks and parse each into runs of dot points and the
+  operators between them (an own number parser, 8 digits at a time, giving the lexer's doubles); the interpreter
+  applies the operators in order and hands each run to the workers, which count its dots per pixel. A batch's dots
+  all have the same ink area, so its sums are the same added in any order; each batch is painted once counted, in
+  order. Anything else (text, fills, strings, names other than a device colour space, a dot of another size in
+  the same batch, wider dots) ends the scan where its operands start and the interpreter goes on from there as
+  usual, with the open batch handed over. More inflate threads and a longer lead serve the scan
+  (`PARROCHA_DOT_THREADS`, `PARROCHA_DOT_INFLATE`). `PARROCHA_NODOTPIPE=1` turns it off; the result is identical
+  either way.
 - **Rasteriser**: anti-aliased scan conversion into span masks, non-zero and even-odd, with clip intersection
   on spans; 8-bit RGBA compositing with all PDF blend modes (including over transparent backdrops, per
   ISO 32000 §11.3.6), soft masks (with `/BC` and `/TR`) and transparency groups rendered as textures (knockout
