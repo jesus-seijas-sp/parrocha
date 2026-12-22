@@ -3448,12 +3448,12 @@ private:
         return c;
     }
     // Strips per polygon in samp_sat_poly. Each strip is the box of its width at mid-height: its slanted sides
-    // are steps, most of what is left of the error on babel (p1 at 1008 px: 4 strips 0.41, 16 strips 0.24 from
-    // the reference). 16 (PARROCHA_SAMPSTRIPS) in the fills whose filter cost is bounded (periodic or small, see
-    // box_filter); 4 (PARROCHA_SAMPFINESTRIPS) in the fills that read fine tables and for the tables' cells,
-    // where 16 would cost a third more time (babel p2: 0.35 → 0.31).
+    // are steps, most of what is left of the error on babel (p1 at 1008 px: 4 strips 0.41, 8 strips 0.28, 16
+    // strips 0.24 from the reference, at +9 % of the page's CPU time). 8 (PARROCHA_SAMPSTRIPS) in the fills whose
+    // filter cost is bounded (periodic or small, see box_filter); 4 (PARROCHA_SAMPFINESTRIPS) in the fills that
+    // read fine tables and for the tables' cells, where 16 would cost a third more time (babel p2: 0.35 → 0.31).
     int samp_strips() const {
-        static const int k = getenv("PARROCHA_SAMPSTRIPS") ? std::max(1, atoi(getenv("PARROCHA_SAMPSTRIPS"))) : 16;
+        static const int k = getenv("PARROCHA_SAMPSTRIPS") ? std::max(1, atoi(getenv("PARROCHA_SAMPSTRIPS"))) : 8;
         static const int kf = getenv("PARROCHA_SAMPFINESTRIPS") ? std::max(1, atoi(getenv("PARROCHA_SAMPFINESTRIPS"))) : 4;
         return fine_on_ || fine_building() ? kf : k;
     }
