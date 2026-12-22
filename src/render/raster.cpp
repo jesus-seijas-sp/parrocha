@@ -158,11 +158,177 @@ struct Acc {
     }
 };
 
+// Non-zero union of a path whose pieces overlap below pixel scale (Rule::Dust). The cell accumulation gives each
+// pixel the exact signed area S of its pieces, which is the coverage of their union only where no two of them
+// overlap: where they do, the shared ink is counted once per piece (and opposite windings cancel). So the winding
+// number is also followed along sample lines, horizontal and vertical, L per pixel row and per pixel column: the
+// path's crossings of a line, in cells of 1/256 px, summed from the left. Per pixel, GU is the length where the
+// winding is non-zero and GS the winding-weighted length. Both sample the same places, so GU/|GS| is the share of
+// the ink that is not counted twice, and the union's coverage is |S|·GU/|GS| (union_cover). Where nothing overlaps
+// GU = |GS| exactly (whole cells), so a pixel keeps its exact area: shapes that only touch fill solid, with no
+// seam. Where pieces do overlap, what is counted twice is measured, never assumed from the area. Lines in both
+// directions: a sliver lying along one direction, which its lines may miss, is crossed by those of the other.
+//
+// One direction per call, over the canvas rows [y0, y0 + H) of width W: rows (tr false) or columns (tr true, the
+// path with x and y swapped). Adds GU and GS, averaged over the lines, to gu_out/gs_out (H rows of W).
+void union_lines(const Polys &p, bool tr, int y0, int H, int W, float *gu_out, float *gs_out) {
+    static const int L = [] {
+        const char *e = getenv("PARROCHA_UNIONLINES");
+        return e ? std::clamp(atoi(e), 1, 64) : 1;
+    }();
+    // Lines are rows 0..n-1 (line l at y = oy + (l + 0.5) / L), crossed over x in [0, w).
+    const int n = tr ? W : H, w = tr ? H : W;
+    const double oy = tr ? 0.0 : double(y0), ox = tr ? double(y0) : 0.0;
+    const i64 NL = i64(n) * L;
+    // Crossings as keys: the cell (1/2^fb px; one line's cells take at most 2 MiB), then one bit for the direction.
+    int wb = 1;
+    while ((i64(1) << wb) < i64(w)) wb++;
+    const int fb = std::max(2, std::min(8, 19 - wb));
+    const double fx = std::ldexp(1.0, fb);
+    struct E {
+        double x;   // x at line lf
+        float dxl;  // its change per line (x is off by at most 1e-7 of the edge's run)
+        i32 lf;     // lines [lf, ll)
+        i32 ll : 31;
+        u32 up : 1;  // direction bit
+    };
+    // The edges that cross a line, in parallel chunks of the point list.
+    const size_t NP = p.pts.size();
+    if (NP < 2 || p.starts.empty()) return;
+    const int C = int(std::min<size_t>(64, NP / 8192 + 1));
+    std::vector<std::vector<E>> part(static_cast<size_t>(C));
+    {
+        std::atomic<int> nc{0};
+        Pool::get().parallel_for(int(std::min<unsigned>(cpu_count(), unsigned(C))), [&](int) {
+            for (int c; (c = nc.fetch_add(1)) < C;) {
+                const size_t i0 = NP * size_t(c) / size_t(C), i1 = NP * size_t(c + 1) / size_t(C);
+                std::vector<E> &v = part[size_t(c)];
+                size_t s = size_t(std::upper_bound(p.starts.begin(), p.starts.end(), u32(i0)) - p.starts.begin());
+                s = s ? s - 1 : 0;
+                for (size_t i = i0; i < i1; i++) {
+                    while (s + 1 < p.starts.size() && p.starts[s + 1] <= i) s++;
+                    const size_t sb = p.starts[s], se = s + 1 < p.starts.size() ? p.starts[s + 1] : NP;
+                    if (i < sb || se - sb < 2) continue;
+                    const Pt &A0 = p.pts[i], &B0 = p.pts[i + 1 < se ? i + 1 : sb];  // implicit close
+                    const Pt A = tr ? Pt{A0.y - ox, A0.x} : A0, B = tr ? Pt{B0.y - ox, B0.x} : B0;
+                    if (!(std::isfinite(A.x) && std::isfinite(A.y) && std::isfinite(B.x) && std::isfinite(B.y)) || A.y == B.y)
+                        continue;
+                    const Pt &lo = A.y < B.y ? A : B, &hi = A.y < B.y ? B : A;
+                    // Lines with lo.y <= y < hi.y: a vertex shared by two edges is crossed once.
+                    double lf = std::ceil((lo.y - oy) * L - 0.5), ll = std::ceil((hi.y - oy) * L - 0.5);
+                    lf = std::max(lf, 0.0);
+                    ll = std::min(ll, double(NL));
+                    if (!(lf < ll)) continue;
+                    const double dxdy = (hi.x - lo.x) / (hi.y - lo.y), y = oy + (lf + 0.5) / L;
+                    // Swapping x and y reverses the orientation: undone, so both directions count windings alike.
+                    v.push_back({lo.x + (y - lo.y) * dxdy, float(dxdy / L), i32(lf), i32(ll), (A.y < B.y) != tr ? 1u : 0u});
+                }
+            }
+        });
+    }
+    // By first line (counting sort), so a band takes on its edges as it walks down.
+    std::vector<u32> first(size_t(NL) + 1, 0);
+    for (const auto &v : part)
+        for (const E &e : v) first[size_t(e.lf) + 1]++;
+    for (i64 l = 0; l < NL; l++) first[size_t(l) + 1] += first[size_t(l)];
+    std::vector<E> sorted(first[size_t(NL)]);
+    std::vector<i32> ends(sorted.size());  // sorted[i].ll, compact for the bands' first scan
+    {
+        std::vector<u32> fp(first.begin(), first.end() - 1);
+        for (auto &v : part) {
+            for (const E &e : v) {
+                const u32 k = fp[size_t(e.lf)]++;
+                sorted[k] = e;
+                ends[k] = e.ll;
+            }
+            std::vector<E>().swap(v);
+        }
+    }
+    // Row bands in parallel. A pass takes R rows (at least 4 lines) from one walk over the active edges, which is
+    // what streams most memory; its crossings are listed per line, then added into one line's cells at a time.
+    const int nb = std::min(n, 64), R = std::max(1, 4 / L), RL = R * L;
+    std::atomic<int> next{0};
+    Pool::get().parallel_for(int(std::min(cpu_count(), 32u)), [&](int) {
+        std::vector<u32> act;   // edges crossing the lines ahead (indices into sorted, increasing)
+        std::vector<u32> keys;  // RL lists of act.size() slots: an edge crosses a line once
+        u32 *kend[64];
+        std::vector<i32> grid(size_t(w) << fb, 0);  // one line: winding change per cell
+        std::vector<i64> gu(static_cast<size_t>(w)), gs(static_cast<size_t>(w));
+        const double wd = double(w), sc = 1.0 / (fx * L);
+        const u32 cmax = (u32(w) << fb) - 1;
+        for (int k; (k = next.fetch_add(1)) < nb;) {
+            const int ra = int(i64(n) * k / nb), rb = int(i64(n) * (k + 1) / nb);
+            const i64 la = i64(ra) * L;
+            act.clear();
+            for (u32 i = 0; i < first[size_t(la)]; i++)  // begun before the band, still running at its first line
+                if (ends[i] > la) act.push_back(i);
+            u32 nx = first[size_t(la)];
+            for (int r0 = ra; r0 < rb; r0 += R) {
+                const int r1 = std::min(rb, r0 + R);
+                const i64 l0 = i64(r0) * L, l1 = i64(r1) * L;
+                for (; nx < first[size_t(l1)]; nx++) act.push_back(nx);
+                const size_t cap = act.size();
+                if (keys.size() < cap * size_t(RL)) keys.resize(cap * size_t(RL));
+                for (int j = 0; j < RL; j++) kend[j] = keys.data() + size_t(j) * cap;
+                size_t na = 0;
+                for (size_t i = 0; i < act.size(); i++) {
+                    const u32 ei = act[i];
+                    const E e = sorted[ei];
+                    if (e.ll <= l0) continue;  // finished: dropped
+                    act[na++] = ei;
+                    const i64 a = std::max<i64>(e.lf, l0), b = std::min<i64>(e.ll, l1);
+                    for (i64 l = a; l < b; l++) {
+                        const double x = e.x + double(l - e.lf) * double(e.dxl);
+                        if (!(x < wd)) continue;  // right of the canvas: changes no visible pixel
+                        const u32 xi = x > 0 ? std::min(u32(x * fx), cmax) : 0u;  // left of it: from the start
+                        *kend[l - l0]++ = xi << 1 | e.up;
+                    }
+                }
+                act.resize(na);
+                for (int r = r0; r < r1; r++) {
+                    std::fill(gu.begin(), gu.end(), 0);
+                    std::fill(gs.begin(), gs.end(), 0);
+                    for (int j = 0; j < L; j++) {
+                        const int jj = (r - r0) * L + j;
+                        for (const u32 *q = keys.data() + size_t(jj) * cap; q < kend[jj]; q++) grid[*q >> 1] += i32(*q & 1) * 2 - 1;
+                        i64 wn = 0;  // the winding number: the changes, summed from the left
+                        for (int px = 0; px < w; px++) {
+                            i32 *c = grid.data() + (size_t(px) << fb);
+                            i64 u = 0, g = 0;
+                            for (int q = 0; q < (1 << fb); q++) {
+                                wn += c[q];
+                                c[q] = 0;
+                                u += wn != 0;
+                                g += wn;
+                            }
+                            gu[size_t(px)] += u;
+                            gs[size_t(px)] += g;
+                        }
+                    }
+                    for (int x = 0; x < w; x++) {
+                        const size_t o = tr ? size_t(x) * size_t(W) + size_t(r) : size_t(r) * size_t(W) + size_t(x);
+                        gu_out[o] += float(double(gu[size_t(x)]) * sc);
+                        gs_out[o] += float(double(gs[size_t(x)]) * sc);
+                    }
+                }
+            }
+        }
+    });
+}
+
+// The union's coverage from the exact signed area S and the line samples GU, GS (union_lines). Where the lines
+// cross no ink there is nothing to correct; where windings of both signs meet (|GS| < GU: they cancel in S) the
+// ink lost to the cancellation is added back instead.
+inline double union_cover(double S, float GU, float GS) {
+    const double a = std::fabs(S), u = GU, g = std::fabs(double(GS));
+    if (u == g) return a;  // no overlap seen (or no ink on the lines): S is the union
+    if (g > u) return a * (u / g);
+    return a + (u - g) / 2;  // GU, GS sum two directions
+}
+
 inline float apply_rule(double sum, Rule rule) {
     double c = std::fabs(sum);
-    if (rule == Rule::Dust) {
-        c = -std::expm1(-c);
-    } else if (rule == Rule::EvenOdd) {
+    if (rule == Rule::EvenOdd) {
         c = std::fmod(c, 2.0);
         if (c > 1) c = 2 - c;
     } else if (c > 1) {
@@ -294,11 +460,11 @@ SpanMask rasterize(const Polys &p, Rule rule, int W, int H) {
     if (big_trace) fprintf(stderr, "rasterize big: %zu edges, est %.0f cells, walk %.4fs\n", edges, est, std::chrono::duration<double>(std::chrono::steady_clock::now() - rt0).count());
     RT rt_rest{std::chrono::steady_clock::now(), "dust check + spans", big_trace};
     int h = acc.h;
+    std::vector<float> ugu, ugs;  // Rule::Dust: per pixel, GU and GS of union_lines
     if (acc.stride && dust_candidate) {
-        // Dust: pieces overlap below pixel scale, so pixels accumulate arbitrary area sums S and almost never exactly
-        // one full layer. A solid shape (even with millions of edges) has interior pixels at exactly |S| = 1. For dust,
-        // S is mapped to the expected union 1 − e^(−S) of randomly placed pieces instead of min(1, S).
-        // Documented approximation (README, "Level of detail").
+        // Dust: pieces overlap below pixel scale, so many pixels sum areas S above one layer, and min(1, |S|) would
+        // count their shared ink twice. Such a path (overlaps in at least 1 pixel in 20 it covers) gets its union
+        // followed on sample lines (union_lines); a path whose pieces only touch keeps the plain sum.
         u64 covered = 0, unit = 0, over = 0;
         for (int r = 0; r < h; r++) {
             const float *row = acc.dense.data() + size_t(r) * acc.stride;
@@ -314,11 +480,17 @@ SpanMask rasterize(const Polys &p, Rule rule, int W, int H) {
                 else if (a > 1.01) over++;
             }
         }
-        if (covered && unit * 50 < covered && over * 20 > covered) {
+        if (covered && over * 20 > covered) {
             rule = Rule::Dust;
-            if (getenv("PARROCHA_TRAZA"))
-                fprintf(stderr, "dust path: %zu edges, %.1f px², %llu covered, %llu unit, %llu over\n", edges, abs_area,
-                        (unsigned long long)covered, (unsigned long long)unit, (unsigned long long)over);
+            auto t0 = std::chrono::steady_clock::now();
+            ugu.assign(size_t(h) * size_t(W), 0.f);
+            ugs.assign(size_t(h) * size_t(W), 0.f);
+            union_lines(p, false, y0, h, W, ugu.data(), ugs.data());
+            union_lines(p, true, y0, h, W, ugu.data(), ugs.data());
+            if (trace)
+                fprintf(stderr, "dust path: %zu edges, %.1f px², %llu covered, %llu unit, %llu over; union lines %.4fs\n",
+                        edges, abs_area, (unsigned long long)covered, (unsigned long long)unit, (unsigned long long)over,
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         }
     }
     if (acc.stride) {
@@ -330,11 +502,13 @@ SpanMask rasterize(const Polys &p, Rule rule, int W, int H) {
             m.row[size_t(r)] = first;
             const float *row = acc.dense.data() + size_t(r) * acc.stride;
             const float *rr = acc.ddp ? acc.ddp + size_t(r) * acc.stride : nullptr;
+            const float *cu = ugu.empty() ? nullptr : ugu.data() + size_t(r) * size_t(W);
+            const float *cs = cu ? ugs.data() + size_t(r) * size_t(W) : nullptr;
             double sum = 0, run = 0;
             for (i32 x = 0; x < W; x++) {
                 if (rr) run += rr[x];
                 sum += row[x] + run;
-                float a = apply_rule(sum, rule);
+                float a = apply_rule(cu ? union_cover(sum, cu[x], cs[x]) : sum, rule);
                 if (a <= 0.f) continue;
                 if (m.spans.size() > first && m.spans.back().x1 == x && m.spans.back().a == a) m.spans.back().x1 = x + 1;
                 else m.spans.push_back({x, x + 1, a});

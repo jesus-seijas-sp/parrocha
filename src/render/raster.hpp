@@ -13,7 +13,7 @@
 
 namespace parrocha {
 
-enum class Rule : u8 { NonZero, EvenOdd, Dust };  // Dust: internal LOD, see raster.cpp
+enum class Rule : u8 { NonZero, EvenOdd, Dust };  // Dust: internal, non-zero with overlaps measured (raster.cpp)
 
 struct Span {
     i32 x0, x1;  // [x0, x1)

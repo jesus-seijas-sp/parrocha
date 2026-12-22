@@ -130,7 +130,7 @@ on device-space size alone (never on recognising a file) and can be turned off f
 | Stroke < ¼ px wide | its ink area along the pixels each segment crosses (joins and caps dropped; dashes as alpha); a round-capped zero-length subpath, its dot's ink area in the pixel it sits in | `PARROCHA_NOHAIR=1` |
 | Dot (round-capped zero-length stroke) < ¼ px wide | a run of such strokes with the same colour, alpha and clip as one mask: the dots' ink areas summed per pixel, capped at 1 | `PARROCHA_NODOTS=1` (one mask per stroke) |
 | Stroke < ½ px wide | joins dropped, caps as square extensions | — |
-| Path of ≥ 10,000 edges enclosing ≤ 1 px² each | per pixel, the expected union 1 − e^(−S) of randomly placed pieces of total area S | — |
+| Path of ≥ 10,000 edges enclosing ≤ 1 px² each, overlapping itself in ≥ 1 pixel in 20 | per pixel, its non-zero union: the exact area S of its pieces times the share of it not counted twice, measured where the winding number is followed along one line per pixel row and one per column (in cells of 1/256 px); exact where pieces only touch | — (`PARROCHA_UNIONLINES=n`: n lines each way) |
 | Shape inside a 2×2 px box | per pixel, the summed area of its pieces, capped at 1 | — |
 
 ## Acknowledgements
