@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <array>
+#include <bit>
 #include <atomic>
 #include <thread>
 #include <unordered_map>
@@ -3635,6 +3636,15 @@ private:
         }
         if (out->n < 3) out->n = 0;
     }
+    // A polygon's few vertex heights in order (insertion sort: a call to std::sort costs more at these sizes).
+    static void sort_few(double *v, int n) {
+        for (int i = 1; i < n; i++) {
+            const double x = v[i];
+            int j = i;
+            for (; j > 0 && x < v[j - 1]; j--) v[j] = v[j - 1];
+            v[j] = x;
+        }
+    }
     static double samp_cut() {
         static const double c = getenv("PARROCHA_SAMPCUT") ? atof(getenv("PARROCHA_SAMPCUT")) : 0.25;
         return c;
@@ -3727,20 +3737,24 @@ private:
         N.sat.p.store(p, std::memory_order_release);
         return p;
     }
+    // A box side in a summed-area table (f in cells of the node): whole cells k, grid cell i and the fraction t
+    // across it.
+    struct SatAx { double k, t; int i; };
+    static SatAx sat_axis(double f) {
+        constexpr int R = PatternCtx::SampSat::R;
+        const double k = std::floor(f), u = (f - k) * R;
+        const int i = std::min(int(u), R - 1);
+        return SatAx{k, u - i, i};
+    }
     // Adds the integral of n's (periodic) content over the box [x0, x1) × [y0, y1) to acc, from its table: with
     // Φ(X, Y) the integral over [bx0, X) × [by0, Y), Φ = φ(u, v) + kx·φ(R, v) + ky·φ(u, R) + kx·ky·φ(R, R) for X, Y in
-    // cell (kx, ky) at grid position (u, v), φ bilinear inside a grid cell (as if each were uniform).
-    static void sat_box(const PatternCtx::SampNode &N, const PatternCtx::SampSat &T, double x0, double y0, double x1, double y1, double acc[4]) {
+    // cell (kx, ky) at grid position (u, v), φ bilinear inside a grid cell (as if each were uniform). The sides
+    // come as their sat_axis.
+    static void sat_box(const PatternCtx::SampNode &N, const PatternCtx::SampSat &T, const SatAx &X0, const SatAx &Y0, const SatAx &X1,
+                        const SatAx &Y1, double acc[4]) {
         constexpr int R = PatternCtx::SampSat::R;
         constexpr size_t RS = (R + 1) * 4;  // a row of the table
-        struct Ax { double k, t; int i; };
-        auto axis = [](double f) {
-            const double k = std::floor(f), u = (f - k) * R;
-            const int i = std::min(int(u), R - 1);
-            return Ax{k, u - i, i};
-        };
-        const Ax X0 = axis((x0 - N.bx0) * N.ixs), X1 = axis((x1 - N.bx0) * N.ixs);
-        const Ax Y0 = axis((y0 - N.by0) * N.iys), Y1 = axis((y1 - N.by0) * N.iys);
+        using Ax = SatAx;
         const double *phi = T.phi.data();
         double o[4] = {0, 0, 0, 0};
         auto corner = [&](const Ax &a, const Ax &b, double sg) {
@@ -3771,7 +3785,15 @@ private:
     // the vertices' heights (trapezoids), each cut into a few, every one taken as the box of its width at
     // mid-height (the same area).
     static void samp_sat_poly(const PatternCtx::SampNode &N, const PatternCtx::SampSat &T, const APoly &P, double acc[4], int K) {
-        sat_strips(N, P, K, [&](double x0, double y0, double x1, double y1) { sat_box(N, T, x0, y0, x1, y1, acc); });
+        // A strip's lower side is mostly the upper side of the strip before (the same bits): its axis is kept.
+        u64 last_bits = ~u64(0);
+        SatAx last{0, 0, 0};
+        sat_strips(N, P, K, [&](double x0, double y0, double x1, double y1) {
+            const SatAx Y0 = std::bit_cast<u64>(y0) == last_bits ? last : sat_axis((y0 - N.by0) * N.iys);
+            last = sat_axis((y1 - N.by0) * N.iys);
+            last_bits = std::bit_cast<u64>(y1);
+            sat_box(N, T, sat_axis((x0 - N.bx0) * N.ixs), Y0, sat_axis((x1 - N.bx0) * N.ixs), last, acc);
+        });
     }
     template <class Box>
     static void sat_strips(const PatternCtx::SampNode &N, const APoly &P, int K, const Box &box) {
@@ -3782,7 +3804,7 @@ private:
         double ys[APoly::CAP];
         int ny = 0;
         for (int i = 0; i < P.n; i++) ys[ny++] = P.y[i];
-        std::sort(ys, ys + ny);
+        sort_few(ys, ny);
         for (int e = 0; e + 1 < ny; e++) {
           const double ea = ys[e], eb = ys[e + 1];
           if (!(eb > ea)) continue;
@@ -3810,6 +3832,10 @@ private:
         const auto &N = pc_->samp[size_t(n)];
         // Cells below the sampler's level of detail: from the cell's table (their detail is finer than the pixel).
         if (!(std::max(N.xs, N.ys) >= samp_lod() * pix)) {
+            if (const auto *F = fine_on_ && std::max(N.xs, N.ys) >= fine_low() * pix ? N.fine.p.load(std::memory_order_acquire) : nullptr; F && F->ok && F->pix < 2 * pix && pix < 2 * F->pix) {
+                if (!fine_conv(N, *F, P, acc)) fine_poly(N, *F, P, acc);
+                return true;
+            }
             const auto *T = samp_sat(n);
             if (!T || !T->ok) return false;
             samp_sat_poly(N, *T, P, acc, samp_strips());
@@ -3827,6 +3853,10 @@ private:
     // each cell of it the exact box integral of the content (samp_area_cells, once per table cell) instead of
     // cutting each pixel's footprint by the cell's ops and children. Built before a fill is shaded for the
     // nodes that fill reaches at those sizes (fine_prepare), in parallel over the table's rows.
+    static double fine_low() {
+        static const double f = getenv("PARROCHA_SAMPFINELOW") ? atof(getenv("PARROCHA_SAMPFINELOW")) : 1e300;
+        return f;
+    }
     static double fine_px() {
         static const double f = getenv("PARROCHA_SAMPFINE") ? atof(getenv("PARROCHA_SAMPFINE")) : 20;
         return f;
@@ -3846,7 +3876,7 @@ private:
     void fine_nodes(int n, double pix, const Mat &J, int depth, std::vector<FineReq> &out, std::vector<FineReq> &seen) const {
         const auto &N = pc_->samp[size_t(n)];
         const double sz = std::max(N.xs, N.ys);
-        if (depth > 96 || !(sz >= samp_lod() * pix) || seen.size() >= 1024) return;
+        if (depth > 96 || !(sz >= std::min(fine_low(), samp_lod()) * pix) || seen.size() >= 1024) return;
         const Pt e1 = J.apply_vec({1, 0}), e2 = J.apply_vec({0, 1});
         const FineReq q{n, depth, pix, {e1.x, e1.y, e2.x, e2.y}};
         for (const auto &v : seen)
@@ -4156,7 +4186,7 @@ private:
         const double sx = N.ixs * R, sy = N.iys * R;
         double px[APoly::CAP], py[APoly::CAP], ys[APoly::CAP];
         for (int i = 0; i < P.n; i++) { px[i] = (P.x[i] - ox) * sx; ys[i] = py[i] = (P.y[i] - oy) * sy; }
-        std::sort(ys, ys + P.n);
+        sort_few(ys, P.n);
         const double hy = N.ys * iR;
         // Adds w × F(row, u + i) to acc[i] for every i (F: the row's integral up to u grid cells, see fine_poly).
         auto run = [&](const float *row, double u, double w) {
@@ -4239,7 +4269,7 @@ private:
         const double sx = N.ixs * R, sy = N.iys * R;
         double px[APoly::CAP], py[APoly::CAP], ys[APoly::CAP];
         for (int i = 0; i < P.n; i++) { px[i] = (P.x[i] - ox) * sx; ys[i] = py[i] = (P.y[i] - oy) * sy; }
-        std::sort(ys, ys + P.n);
+        sort_few(ys, P.n);
         const float *fx = T.fx.data();
         float o[4] = {0, 0, 0, 0};
         // Adds w × the row's integral from the cell's left edge to u (grid cells, any number of periods along).
