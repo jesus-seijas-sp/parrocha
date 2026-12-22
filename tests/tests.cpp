@@ -492,6 +492,82 @@ static void type4_mandel_runs() {
         }
 }
 
+// The cycle certificate (box_cycle) for the components of period 3 and 4: around their centres, inside, near
+// the boundary and outside, the counts are those of iterating, and lanes inside close early. The colouring of the
+// count (a program reading the counter only) is looked up per value in a full batch (Type4::eval's table) and
+// computed directly in batches of one lane: the same bits.
+static void type4_mandel_cycles() {
+    const std::string step = " { 2 copy mul 2 mul 4 index add 3 1 roll dup mul exch dup mul exch sub 4 index add exch "
+                             "3 2 roll 1 add 3 1 roll } if\n";
+    const std::string esc = "1 index dup mul 1 index dup mul add 4 lt";
+    const int N = 3000;
+    const double centres[][2] = {{-0.1225611668766536, 0.7448617666197442}, {-1.7548776662466927, 0},
+                                 {-1.3107026413368328, 0}, {0.2822713907669139, 0.5300606175785253}};
+    std::vector<std::pair<double, double>> cs;
+    for (const auto &c0 : centres)
+        for (double r : {0.0, 1e-4, 1e-3, 3e-3, 1e-2, 2e-2, 4e-2, 8e-2})
+            for (int a = 0; a < 24; a++)
+                cs.push_back({c0[0] + r * std::cos(a * 0.2617993877991494 + r), c0[1] + r * std::sin(a * 0.2617993877991494 + r)});
+    const int n = int(cs.size());
+    std::vector<double> in(size_t{2} * Type4::LANES), out(size_t{3} * Type4::LANES), one(size_t{3} * Type4::LANES);
+    for (int i = 0; i < n; i++) in[size_t(i)] = cs[size_t(i)].first, in[size_t(Type4::LANES) + size_t(i)] = cs[size_t(i)].second;
+    std::string body = "{ 0 0 0\n";
+    for (int i = 0; i < N; i++) body += esc + step;
+    const double dom[4] = {-2.5, 2.5, -2.5, 2.5};
+    // Counts.
+    {
+        const std::string code = body + "pop pop 3 1 roll pop pop }";
+        auto f = compile_type4(Bytes{reinterpret_cast<const u8 *>(code.data()), code.size()}, 2, 1, dom);
+        CHECK(f.has_value());
+        if (!f) return;
+        Type4 &ty = **f;
+        ty.range[0] = -1e300, ty.range[1] = 1e300;
+        auto s = ty.make_scratch();
+        const u64 before = Type4::lanes_closed(), mbefore = Type4::lanes_margin();
+        ty.eval(in.data(), out.data(), n, *s);
+        const u64 closed = Type4::lanes_closed() - before - (Type4::lanes_margin() - mbefore);  // not by the margin
+        int bad = 0;
+        for (int i = 0; i < n; i++) {
+            const double cx = cs[size_t(i)].first, cy = cs[size_t(i)].second;
+            double zx = 0, zy = 0, k = 0;
+            for (int u = 0; u < N; u++)
+                if (zx * zx + zy * zy < 4) {
+                    const double y = zx * zy * 2 + cy;
+                    zx = (zx * zx - zy * zy) + cx;
+                    zy = y;
+                    k += 1;
+                }
+            if (out[size_t(i)] != k && bad < 6) printf("    c %.17g %.17g: k %.17g out %.17g\n", cx, cy, k, out[size_t(i)]);
+            bad += out[size_t(i)] != k;
+        }
+        CHECK(bad == 0);
+        if (bad) printf("  mandel cycles: %d of %d lanes differ\n", bad, n);
+        const bool off = getenv("PARROCHA_NOMANDEL") || getenv("PARROCHA_NOMANDELCYCLE");
+        CHECK(off ? closed == 0 : closed > 30);  // the slow ones (Brent finds most cycles first)
+    }
+    // Colours.
+    {
+        const std::string code = body + "pop pop 3 1 roll pop pop dup 3000 ge { pop 0 0 0 } { sqrt 46.6 mul dup 135 add sin 1 exch "
+                                        "add 2 div 2 1 roll dup 180 add sin 1 add 2 div exch 251 add sin 1 add 2 div } ifelse }";
+        auto f = compile_type4(Bytes{reinterpret_cast<const u8 *>(code.data()), code.size()}, 2, 3, dom);
+        CHECK(f.has_value());
+        if (!f) return;
+        Type4 &ty = **f;
+        for (int k = 0; k < 3; k++) ty.range[2 * k] = 0, ty.range[2 * k + 1] = 1;
+        auto s = ty.make_scratch();
+        ty.eval(in.data(), out.data(), n, *s);
+        int bad = 0;
+        std::vector<double> in1(size_t{2} * Type4::LANES);
+        for (int i = 0; i < n; i++) {
+            in1[0] = in[size_t(i)], in1[size_t(Type4::LANES)] = in[size_t(Type4::LANES) + size_t(i)];
+            ty.eval(in1.data(), one.data(), 1, *s);
+            for (int k = 0; k < 3; k++) bad += std::memcmp(&one[size_t(k) * Type4::LANES], &out[size_t(k) * Type4::LANES + size_t(i)], 8) != 0;
+        }
+        CHECK(bad == 0);
+        if (bad) printf("  mandel colours: %d values differ\n", bad);
+    }
+}
+
 // mod of an overflowed square is NaN in the lane executor (inf - trunc(inf/7)*7): the comparisons after it may
 // see a NaN, so the two spellings must not merge, and each keeps its own NaN behaviour.
 static void type4_nan_merge_mod() {
@@ -605,6 +681,7 @@ int main() {
     type4_nan_merge_mod();
     type4_orbit_runs();
     type4_mandel_runs();
+    type4_mandel_cycles();
     token_pipe();
     numbers();
     lexer_numbers();

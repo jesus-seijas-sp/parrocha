@@ -37,6 +37,13 @@ public:
         // Per lane, once the z² + c certificate closed it (see box_certify): the unit position up to which its
         // state stays in the certificate's discs, and the step program (0: none).
         std::vector<u32> mandel_until, mandel_pid;
+        // Results of a program that reads one stack slot (Program::memo_slot), by that slot's value when it is a
+        // small non-negative integer: memo_val[o · memo_cap + v] is output o, valid where memo_have[v] == 1.
+        const void *memo_key = nullptr;  // the program the table belongs to
+        size_t memo_cap = 0;
+        std::vector<double> memo_val;
+        std::vector<u8> memo_have;
+        std::vector<u32> memo_ix;  // per lane: its value (the table index)
         u64 cycles_found = 0;
     };
 

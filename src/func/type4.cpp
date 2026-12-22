@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <chrono>
 #include <cmath>
+#include <array>
 #include <complex>
 #include <limits>
 #include <map>
@@ -755,6 +756,9 @@ struct Program {
     std::vector<double> count_k;
     MandelStep mandel;  // plan_mandel
     TrapTest trap;      // plan_trap
+    // The condition and every output read only this stack slot (< 63; -1: not so). Then the outputs are a pure
+    // function of that slot's value, and Type4::eval looks them up per value (the colouring of an escape count).
+    int memo_slot = -1;
 };
 
 // The tail of a run: the units after it up to where no changing slot is live. Each is the run's program (a
@@ -1475,24 +1479,61 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
     {
         // div and idiv by a non-zero number literal keep a zero's sign as the only difference (±0 / c = ±0)
         bool sens = false;
-        std::string_view prev;  // the previous token, read as a number only before div / idiv
-        for (size_t k = i; k < code.n && !sens;) {
-            const u8 ch = code.p[k];
-            if (is_white(ch) || ch == '{' || ch == '}') { k++; continue; }
-            size_t e = k;
-            while (e < code.n && !is_white(code.p[e]) && code.p[e] != '{' && code.p[e] != '}') e++;
-            const std::string_view w(reinterpret_cast<const char *>(code.p) + k, e - k);
+        auto sens_word = [&](std::string_view w, std::string_view prev) {
             if (w == "div" || w == "idiv") {
                 const std::string ps(prev);
                 char *end = nullptr;
                 const double v = std::strtod(ps.c_str(), &end);
                 const bool num = end && *end == 0 && !ps.empty();
-                sens = !(num && v != 0);
-            } else if (w == "atan" || w == "exp") {
-                sens = true;
+                return !(num && v != 0);
             }
-            prev = w;
-            k = e;
+            return w == "atan" || w == "exp";
+        };
+        static const bool slow_scan = getenv("PARROCHA_NOFASTSCAN") != nullptr;
+        if (slow_scan) {
+            std::string_view prev;  // the previous token, read as a number only before div / idiv
+            for (size_t k = i; k < code.n && !sens;) {
+                const u8 ch = code.p[k];
+                if (is_white(ch) || ch == '{' || ch == '}') { k++; continue; }
+                size_t e = k;
+                while (e < code.n && !is_white(code.p[e]) && code.p[e] != '{' && code.p[e] != '}') e++;
+                const std::string_view w(reinterpret_cast<const char *>(code.p) + k, e - k);
+                sens = sens_word(w, prev);
+                prev = w;
+                k = e;
+            }
+        } else {
+            // The same verdict without tokenizing megabytes: every token that can set it holds one of the byte
+            // pairs "iv" (div, idiv), "an" (atan) or "xp" (exp). Blocks of 64 bytes are screened for those pairs
+            // (vectorised); only the tokens around a hit are cut out and judged as above, with the token before.
+            const u8 *p = code.p;
+            const size_t n = code.n;
+            auto dl = [&](u8 c) { return is_white(c) || c == '{' || c == '}'; };
+            size_t done = i;  // tokens ending before this were judged
+            for (size_t b = i; b + 1 < n && !sens; b += 64) {
+                const size_t e = std::min(b + 64, n - 1);
+                u8 acc = 0;
+                for (size_t k = b; k < e; k++) {
+                    const u8 c = p[k], d = p[k + 1];
+                    acc |= u8((c == 'i') & (d == 'v')) | u8((c == 'a') & (d == 'n')) | u8((c == 'x') & (d == 'p'));
+                }
+                if (!acc) continue;
+                for (size_t k = b; k < e && !sens; k++) {
+                    const u8 c = p[k], d = p[k + 1];
+                    if (!((c == 'i' && d == 'v') || (c == 'a' && d == 'n') || (c == 'x' && d == 'p'))) continue;
+                    if (k < done) continue;
+                    size_t ts = k, te = k + 1;
+                    while (ts > i && !dl(p[ts - 1])) ts--;
+                    while (te < n && !dl(p[te])) te++;
+                    size_t ps = ts;  // the previous token: [ps, pe)
+                    while (ps > i && dl(p[ps - 1])) ps--;
+                    const size_t pe = ps;
+                    while (ps > i && !dl(p[ps - 1])) ps--;
+                    sens = sens_word(std::string_view(reinterpret_cast<const char *>(p) + ts, te - ts),
+                                     std::string_view(reinterpret_cast<const char *>(p) + ps, pe - ps));
+                    done = te;
+                }
+            }
         }
         C.zero_sign_free = !sens;
     }
@@ -1509,7 +1550,14 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
     // by a delimiter, as the tokenizer would end the token there.
     struct Seen { size_t depth, out_depth; u32 pid; };
     std::unordered_map<std::string_view, std::vector<Seen>> by_text;
-    std::vector<std::string_view> recent;  // distinct unit texts ending in if/ifelse, most recent first (<= 8)
+    struct Recent { std::string_view t; const std::vector<Seen> *seen; };  // seen: by_text[t] (nodes are stable)
+    std::vector<Recent> recent;  // distinct unit texts ending in if/ifelse, most recent first (<= 8)
+    auto remember = [&](std::string_view text) {
+        for (const Recent &x : recent)
+            if (x.t == text) return;
+        recent.insert(recent.begin(), Recent{text, &by_text[text]});
+        if (recent.size() > 8) recent.pop_back();
+    };
     auto delim = [&](size_t k) {
         if (k >= code.n) return true;
         const u8 c = code.p[k];
@@ -1526,9 +1574,9 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
     while (!closed) {
         bool hit = false;
         for (size_t r = 0; r < recent.size() && !hit; r++) {
-            const std::string_view t = recent[r];
+            const std::string_view t = recent[r].t;
             if (code.n - i < t.size() || std::memcmp(code.p + i, t.data(), t.size()) != 0 || !delim(i + t.size())) continue;
-            for (const Seen &x : by_text[t])
+            for (const Seen &x : *recent[r].seen)
                 if (x.depth == depth) {
                     apply(x);
                     i += t.size();
@@ -1553,10 +1601,7 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
                     if (x.depth == depth) sn = &x;
                 if (sn) {
                     apply(*sn);
-                    if (std::find(recent.begin(), recent.end(), text) == recent.end()) {
-                        recent.insert(recent.begin(), text);
-                        if (recent.size() > 8) recent.pop_back();
-                    }
+                    remember(text);
                     continue;
                 }
             }
@@ -1670,10 +1715,7 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
         if (depth > 1000) return fail(Err::Budget, "type 4: stack too deep");
         if (has_if) {
             by_text[text].push_back({depth_in, depth, pid});
-            if (std::find(recent.begin(), recent.end(), text) == recent.end()) {
-                recent.insert(recent.begin(), text);
-                if (recent.size() > 8) recent.pop_back();
-            }
+            remember(text);
         }
         // Keep the graph from growing without bound across distinct units.
         if (g.nodes.size() > (1u << 24)) return fail(Err::Budget, "type 4: program too large");
@@ -2050,6 +2092,12 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
         if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "type4: %zu instructions in int32\n", nint);
     }
 
+    for (Program &pr : I.programs) {
+        if (pr.dep_out.empty()) continue;
+        u64 d = pr.has_if ? pr.dep_cond : 0;
+        for (u64 x : pr.dep_out) d |= x;
+        if (d && !(d & (d - 1)) && d != (u64(1) << 63)) pr.memo_slot = std::countr_zero(d);
+    }
     jit_programs(I);
     plan_skip(I);
     plan_mandel(I);
@@ -4186,11 +4234,123 @@ bool box_affine(const Program &pr, BoxAff<NS> *__restrict A, bool &taken, bool p
     return true;
 }
 
+// Attracting cycles of any period (the components of the interior beyond the main cardioid and the period-2
+// disc, and lanes there that box_certify's fixed point and 2-cycle do not cover), in a run with nothing but the
+// step (no other test on the discs). The lane's orbit is followed from z for a period p (its first return within
+// 1e-2), Newton on f^p(w) − w gives the cycle's points w_0..w_{p−1} (estimates only: what follows measures their
+// residuals), and discs D(w_k, r_k) are proven to map into each other with the roundings: for z in D(w_k, r_k),
+// |z² + c − w_{k+1}| <= (2|w_k| + r_k)·r_k + |w_k² + c − w_{k+1}|, plus the step's rounding η, must be <= r_{k+1},
+// around the cycle back to r_0; and the escape test holds on every disc. A lane whose z lies in one of them then
+// stays in them for every later period and never escapes: its count is the run's, as iterating gives, bit for bit.
+// The lane's own orbit decides nothing beyond being in a disc. PARROCHA_NOMANDELCYCLE=1 turns it off.
+constexpr u64 CYCLE_AGE0 = 256;  // first try (periods since the lane's load): most lanes that escape have by then
+bool box_cycle(const BoxPlan &bp, const double *x, u64 rem, u64 done, i64 *add, u64 &retry) {
+    using C = std::complex<double>;
+    constexpr int PMAX = 64;
+    constexpr double SL = 1 + 1e-12;
+    auto mod = [](C v) {
+        const double ax = std::fabs(v.real()), ay = std::fabs(v.imag()), m = std::max(ax, ay);
+        return m < 1e-140 ? 1.5 * m : std::sqrt(ax * ax + ay * ay);
+    };
+    if (done < CYCLE_AGE0) { retry = CYCLE_AGE0 - done; return false; }
+    auto later = [&]() { retry = std::max<u64>(CYCLE_AGE0, done); return false; };  // when its age has doubled
+    const MandelStep &ms = bp.step->mandel;
+    const C c(x[ms.cx], x[ms.cy]), z(x[ms.x], x[ms.y]);
+    if (!(std::isfinite(z.real()) && std::isfinite(z.imag()))) { retry = rem; return false; }
+    // Period: the first return of z's orbit within 1e-2 (each coordinate).
+    int p = 0;
+    {
+        double wr = z.real(), wi = z.imag();
+        for (int k = 1; k <= PMAX; k++) {
+            const double r2 = wr * wr, i2 = wi * wi;
+            if (r2 + i2 > 4) { retry = rem; return false; }  // about to escape: no cycle to find
+            wi = 2 * wr * wi + c.imag();
+            wr = r2 - i2 + c.real();
+            if (std::fabs(wr - z.real()) <= 1e-2 && std::fabs(wi - z.imag()) <= 1e-2) { p = k; break; }
+        }
+    }
+    if (!p) return later();
+    // Newton on f^p(w) − w from z (plain doubles: std::complex's product calls __muldc3).
+    double wr = z.real(), wi = z.imag();
+    bool conv = false;
+    for (int it = 0; it < 12 && !conv; it++) {
+        double vr = wr, vi = wi, dr = 1, di = 0;
+        for (int k = 0; k < p; k++) {
+            const double ndr = 2 * (dr * vr - di * vi);
+            di = 2 * (dr * vi + di * vr);
+            dr = ndr;
+            const double nvr = vr * vr - vi * vi + c.real();
+            vi = 2 * vr * vi + c.imag();
+            vr = nvr;
+        }
+        const double gr = vr - wr, gi = vi - wi, er = dr - 1, ei = di, den = er * er + ei * ei;
+        if (!(den > 1e-30) || !std::isfinite(gr * gr + gi * gi)) return later();
+        const double sr = (gr * er + gi * ei) / den, si = (gi * er - gr * ei) / den;
+        wr -= sr, wi -= si;
+        conv = sr * sr + si * si < 1e-30 * std::max(1.0, wr * wr + wi * wi);
+    }
+    const C w(wr, wi);
+    if (!conv || !(mod(w) <= MandelStep::ZB)) return later();
+    // The cycle's points, from the one nearest z (the lane's phase), and its multiplier.
+    std::array<C, PMAX> wc;
+    wc[0] = w;
+    for (int k = 1; k < p; k++) {
+        const double ar = wc[size_t(k - 1)].real(), ai = wc[size_t(k - 1)].imag();
+        wc[size_t(k)] = C(ar * ar - ai * ai + c.real(), 2 * ar * ai + c.imag());
+    }
+    int k0 = 0;
+    double dz = INFINITY;
+    for (int k = 0; k < p; k++) {
+        const double dk = mod(z - wc[size_t(k)]);
+        if (dk < dz) dz = dk, k0 = k;
+    }
+    std::rotate(wc.begin(), wc.begin() + k0, wc.begin() + p);
+    double lam_abs = 1;
+    for (int k = 0; k < p; k++) lam_abs *= 2 * mod(wc[size_t(k)]) * SL;
+    if (!(lam_abs < 1)) { retry = rem; return false; }  // repelling (or neutral): the lane is not in this component
+    const double eta = ms.eta;
+    auto escape_ok = [&](double h) { return ms.le ? h * h * SL + ms.eta_cond <= ms.K : h * h * SL + ms.eta_cond < ms.K; };
+    // r_p from r_0 around the cycle; false when some disc fails the escape test or leaves |z| <= ZB.
+    double resv[PMAX], mw[PMAX];
+    for (int k = 0; k < p; k++) {
+        const C a = wc[size_t(k)], b = wc[size_t((k + 1) % p)];
+        const C v(a.real() * a.real() - a.imag() * a.imag() + c.real() - b.real(), 2 * a.real() * a.imag() + c.imag() - b.imag());
+        mw[k] = mod(a) * SL;
+        resv[k] = mod(v) * SL + 1e-15 * (mod(a) * mod(a) + mod(c) + mod(b) + 1e-300);
+    }
+    auto around = [&](double r0) -> double {
+        double r = r0;
+        for (int k = 0; k < p; k++) {
+            const double h = mw[k] + r;
+            if (!(h <= MandelStep::ZB) || !escape_ok(h)) return double(INFINITY);
+            r = ((2 * mw[k] + r) * r + resv[k] + eta) * SL * SL;
+        }
+        return r;
+    };
+    // The roundings' floor: r_0 at least about the bias carried once around, over the contraction left.
+    const double bias = around(0);
+    if (!std::isfinite(bias)) { retry = rem; return false; }
+    const double rlo = 2 * bias / (1 - lam_abs);
+    const double r0 = std::max(dz * SL + 1e-300, rlo);
+    if (around(r0) <= r0) {
+        for (size_t o = 0; o < bp.D; o++) add[o] = (bp.counters >> o & 1) ? i64(rem) * bp.inc[o] : 0;
+        return true;
+    }
+    // z is not close enough yet (or no disc works): wait until it should be, about (1 − |λ|)/8 per p steps of
+    // contraction by |λ|, if some disc works at all.
+    double rhi = std::max(rlo, (1 - lam_abs) / 8);
+    for (int t = 0; t < 6 && !(around(rhi) <= rhi); t++) rhi /= 4;
+    if (!(rhi >= rlo) || !(around(rhi) <= rhi)) { retry = rem; return false; }
+    const double steps = dz > rhi && lam_abs > 0 ? double(p) * std::log(rhi / dz) / std::log(lam_abs) : double(p);
+    retry = u64(std::clamp(steps + double(p), double(p), double(std::max<u64>(rem, 1))));
+    return false;
+}
+
 // Tries to close a lane with state x (slots 0..D-1) and rem periods of its run left: true when the disc
 // certificate holds (see above), with add[o] (each counter slot o) the exact sum of the increments of those
 // periods, and x's z possibly moved (into the disc the tail's tests are decided on: the caller stores it). Otherwise retry: periods to wait before trying again (0: the default; rem: never, c is outside the
 // regions the certificate covers).
-bool box_certify(BoxPlan &bp, double *x, u64 rem, i64 *add, u64 &retry) {
+bool box_certify(BoxPlan &bp, double *x, u64 rem, i64 *add, u64 &retry, u64 done = 0) {
     using C = std::complex<double>;
     // |v|, rounded up by at most a few ulps (SL covers them); no hypot (slow), and squares that underflow
     // replaced by the larger component times 1.5 (> √2).
@@ -4225,7 +4385,14 @@ bool box_certify(BoxPlan &bp, double *x, u64 rem, i64 *add, u64 &retry) {
     const double cx = x[ms.cx], cy = x[ms.cy];
     if (!(std::fabs(cx) <= MandelStep::CB && std::fabs(cy) <= MandelStep::CB)) { retry = rem; return false; }
     // Outside the box around the cardioid ([-0.75, 0.375] x [-0.65, 0.65]) and the disc: never.
-    if (!((cx >= -0.76 && cx <= 0.38 && std::fabs(cy) <= 0.66) || (cx + 1) * (cx + 1) + cy * cy < 0.0626)) { retry = rem; return false; }
+    static const bool no_cycle = getenv("PARROCHA_NOMANDELCYCLE") != nullptr;
+    const bool cyc = !no_cycle && bp.nrun == 0 && bp.falseq.empty();
+    if (!((cx >= -0.76 && cx <= 0.38 && std::fabs(cy) <= 0.66) || (cx + 1) * (cx + 1) + cy * cy < 0.0626)) {
+        if (cyc && done < CYCLE_AGE0) { retry = CYCLE_AGE0 - done; return false; }  // box_cycle's first try
+        if (cyc) return box_cycle(bp, x, rem, done, add, retry);
+        retry = rem;
+        return false;
+    }
     const C c(cx, cy), z(x[ms.x], x[ms.y]);
     // Rounding slack on the few operations below (|.|, the residuals): relative, generously.
     constexpr double SL = 1 + 1e-12;
@@ -4242,7 +4409,11 @@ bool box_certify(BoxPlan &bp, double *x, u64 rem, i64 *add, u64 &retry) {
         if (mod(z - zb) < mod(z - za)) std::swap(za, zb);
     } else {
         za = zb = (1.0 - csqrt(1.0 - 4.0 * c)) / 2.0;  // main cardioid: the fixed point (|2ẑ| < 1 inside)
-        if (!(mod(2.0 * za) < 1)) { retry = rem; return false; }
+        if (!(mod(2.0 * za) < 1)) {
+            if (cyc) return box_cycle(bp, x, rem, done, add, retry);
+            retry = rem;
+            return false;
+        }
     }
     auto res = [&](C p, C q) {  // |p² + c − q|, rounded up
         const C v = p * p + c - q;
@@ -4372,6 +4543,22 @@ bool box_load(BoxPlan &bp, double *cur, int li, u64 count, i64 *add, u64 &first,
         so.margin++;
         bp.mark(li);
         return true;
+    }
+    // On the critical orbit with c clearly outside the main cardioid and the period-2 disc (1e-9 beyond their
+    // boundaries), box_certify fails as surely (a repelling fixed point, no 2-cycle disc) and only schedules
+    // box_cycle's first try: done here without its square roots.
+    {
+        const MandelStep &ms = bp.step->mandel;
+        const double cr = x[ms.cx], ci = x[ms.cy], zr = x[ms.x], zi = x[ms.y];
+        static const bool no_cycle = getenv("PARROCHA_NOMANDELCYCLE") != nullptr;
+        if (!no_cycle && bp.nrun == 0 && bp.falseq.empty() && ((zr == cr && zi == ci) || (zr == 0 && zi == 0)) &&
+            std::fabs(cr) <= MandelStep::CB && std::fabs(ci) <= MandelStep::CB) {
+            const double xq = cr - 0.25, y2 = ci * ci, q = xq * xq + y2, x1 = cr + 1.0;
+            if (q * (q + xq) > 0.25 * y2 + 1e-9 && x1 * x1 + y2 > 0.0625 + 1e-9) {
+                first = CYCLE_AGE0;
+                return false;
+            }
+        }
     }
     so.box_tries++;
     u64 retry;
@@ -4603,7 +4790,7 @@ StreamOut run_stream(const std::vector<const Program *> &prs, const std::vector<
                 for (size_t k = 0; k < D; k++) x[k] = R[k * W + size_t(j)];
                 so.box_tries++;
                 u64 retry;
-                if (box_certify(*bp, x, count - done, add, retry)) {
+                if (box_certify(*bp, x, count - done, add, retry, done)) {
                     for (size_t k = 0; k < D; k++)
                         R[k * W + size_t(j)] = counters >> k & 1 ? R[k * W + size_t(j)] + double(add[k]) : x[k];
                     so.boxed++;
@@ -4689,12 +4876,50 @@ StreamOut run_stream_loop(const Program &pr, const std::vector<double> &consts, 
         ctl.live[j] = ctl.seek[j] = 0;
         live--;
     };
+    // box_load's two common verdicts for the whole batch at once (vectorised, the same operations as box_margin
+    // and box_load's test): 1 closed by the margin, 2 open with box_cycle's first try at CYCLE_AGE0; 0: ask
+    // box_load (covered lanes, and the rest).
+    static thread_local std::vector<u8> qv;
+    static const bool no_quick = getenv("PARROCHA_NOQUICKLOAD") != nullptr;
+    const bool quick = bp && !no_quick && bp->nrun == 0;
+    if (quick) {
+        static const bool no_cycle = getenv("PARROCHA_NOMANDELCYCLE") != nullptr;
+        qv.resize(size_t(n));
+        const MandelStep &ms = bp->step->mandel;
+        const double *CR = cur + size_t(ms.cx) * L, *CI = cur + size_t(ms.cy) * L, *ZR = cur + size_t(ms.x) * L,
+                     *ZI = cur + size_t(ms.y) * L;
+        const u32 *un = bp->until, *up = bp->upid;
+        const u32 end = bp->end, pid1 = bp->pid + 1;
+        const u8 marg = bp->margin, pre = !no_cycle && bp->falseq.empty();
+        u8 *__restrict q8 = qv.data();
+        for (int i = 0; i < n; i++) {
+            const double cr = CR[i], ci = CI[i], zr = ZR[i], zi = ZI[i];
+            const u8 crit = u8((zr == cr) & (zi == ci)) | u8((zr == 0) & (zi == 0));
+            const double xq = cr - 0.25, y2 = ci * ci, q = xq * xq + y2, x1 = cr + 1.0, card = q * (q + xq), disk = x1 * x1 + y2;
+            const u8 in_m = u8(card + 2.0e-12 < 0.25 * y2) | u8(disk + 2.0e-12 < 0.0625);
+            const u8 far = u8(card > 0.25 * y2 + 1e-9) & u8(disk > 0.0625 + 1e-9) & u8(std::fabs(cr) <= MandelStep::CB) &
+                           u8(std::fabs(ci) <= MandelStep::CB);
+            const u8 cov = u8(un[i] >= end) & u8(up[i] == pid1);
+            const u8 m1 = marg & crit & in_m, m2 = pre & crit & far;
+            q8[i] = cov ? 0 : m1 ? 1 : m2 ? 2 : 0;
+        }
+    }
     for (;;) {
         for (int j = 0; j < 4 && next < n; j++) {
             if (lane[j] >= 0) continue;
             u64 first = BOX_AGE0;
             i64 add[16];
-            if (bp && box_load(*bp, cur, next, count, add, first, so)) {  // as run_stream's skip_covered
+            if (quick && qv[size_t(next)] == 1) {  // box_load's margin verdict
+                for (size_t k = 0; k < D; k++)
+                    if (counters >> k & 1) cur[k * L + size_t(next)] += double(i64(count) * bp->inc[k]);
+                so.margin++;
+                bp->mark(next);
+                next++, j--;
+                so.boxed++;
+                continue;
+            }
+            if (quick && qv[size_t(next)] == 2) first = CYCLE_AGE0;
+            else if (bp && box_load(*bp, cur, next, count, add, first, so)) {  // as run_stream's skip_covered
                 for (size_t k = 0; k < D; k++)
                     if (counters >> k & 1) cur[k * L + size_t(next)] += double(add[k]);
                 next++, j--;
@@ -4761,7 +4986,7 @@ StreamOut run_stream_loop(const Program &pr, const std::vector<double> &consts, 
             const u64 done = P - ctl.s0[j];
             so.box_tries++;
             u64 retry;
-            if (box_certify(*bp, x, count - done, add, retry)) {
+            if (box_certify(*bp, x, count - done, add, retry, done)) {
                 for (size_t q = 0; q < D; q++)
                     R[q * W + size_t(j)] = counters >> q & 1 ? R[q * W + size_t(j)] + double(add[q]) : x[q];
                 so.boxed++;
@@ -4979,6 +5204,83 @@ void Type4::eval(const double *in, double *out, int n_total, Scratch &s) const {
         if (pr.has_if && pr.identity_on_false && s.false_at[pid] == version) {
             pos = (brent && q > 1) ? pos + 1 : I.run_end[pos];
             continue;
+        }
+        // A program reading one slot: its outputs by that slot's value, each value evaluated once per thread.
+        // The missing values run the program below on gathered lanes (each lane computes what it would in
+        // place: the operations are per lane), so the outputs are the same bits.
+        static const bool no_memo = getenv("PARROCHA_NOMEMO") != nullptr;
+        if (pr.memo_slot >= 0 && !no_memo && !brent && !any_frozen && n >= 256 && !I.has_int) {
+            constexpr size_t CAP = 1 << 16;
+            const double *key = cur + size_t(pr.memo_slot) * L;
+            double vmax = -1;
+            u8 good = 1;
+            for (int i = 0; i < n; i++) {  // branch-free: vectorised
+                const double v = key[i];
+                u64 b;
+                std::memcpy(&b, &v, 8);
+                good &= u8(v >= 0) & u8(v < double(CAP)) & u8(v == std::trunc(v)) & u8((b >> 63) == 0);
+                vmax = std::max(vmax, v);
+            }
+            if (good) {
+                const size_t no = pr.out_then.size();
+                if (s.memo_key != &pr) {
+                    s.memo_key = &pr;
+                    s.memo_cap = 0;
+                    s.memo_have.clear();
+                }
+                if (size_t(vmax) >= s.memo_cap) {  // grow: room up to vmax (doubling), re-laid out
+                    const size_t cap = std::min(CAP, std::max<size_t>(size_t(vmax) + 1, 2 * s.memo_cap));
+                    std::vector<double> nv(no * cap);
+                    for (size_t o = 0; o < no; o++)
+                        std::memcpy(nv.data() + o * cap, s.memo_val.data() + o * s.memo_cap, sizeof(double) * s.memo_cap);
+                    s.memo_val = std::move(nv);
+                    s.memo_have.resize(cap, 0);
+                    s.memo_cap = cap;
+                }
+                const size_t cap = s.memo_cap;
+                u8 *have = s.memo_have.data();
+                u32 *ix = s.idx.data();
+                if (s.memo_ix.size() < size_t(L)) s.memo_ix.resize(size_t(L));
+                u32 *kx = s.memo_ix.data();
+                for (int i = 0; i < n; i++) kx[i] = u32(i32(key[i]));
+                int m = 0;
+                for (int i = 0; i < n; i++) {
+                    const size_t v = kx[i];
+                    if (have[v]) continue;
+                    have[v] = 2;  // pending: the first lane with this value computes it
+                    ix[m++] = u32(i);
+                }
+                if (m) {
+                    double *R2 = s.regs2.data();
+                    for (size_t k = 0; k < size_t(pr.din); k++)
+                        for (int j = 0; j < m; j++) R2[k * L + size_t(j)] = cur[k * L + ix[j]];
+                    const bool cnd = pr.has_if;
+                    if (cnd) exec(pr.pre, R2, m);
+                    const double *c = cnd ? R2 + size_t(pr.cond) * L : nullptr;
+                    int ntrue = 0;
+                    for (int j = 0; cnd && j < m; j++) ntrue += c[j] != 0;
+                    if (!cnd || ntrue) exec(pr.then_, R2, m, nullptr, cnd ? 0 : pr.exec_block);
+                    if (cnd && ntrue < m) exec(pr.else_, R2, m);
+                    for (size_t o = 0; o < no; o++) {
+                        const double *t = R2 + size_t(pr.out_then[o]) * L;
+                        const double *e = cnd ? R2 + size_t(pr.out_else[o]) * L : t;
+                        double *tab = s.memo_val.data() + o * cap;
+                        for (int j = 0; j < m; j++) tab[kx[ix[j]]] = cnd && c[j] == 0 ? e[j] : t[j];
+                    }
+                    for (int j = 0; j < m; j++) have[kx[ix[j]]] = 1;
+                }
+                for (size_t o = 0; o < no; o++) {
+                    const double *__restrict tab = s.memo_val.data() + o * cap;
+                    double *__restrict d = nxt + o * L;
+                    for (int i = 0; i < n; i++) d[i] = tab[kx[i]];
+                }
+                std::swap(cur, nxt);
+                version++;
+                pos++;
+                units_exec++;
+                lane_units += u64(n);
+                continue;
+            }
         }
         // Only the active lanes: after compaction n can be far below L.
         if (n == L) std::memcpy(R, cur, sizeof(double) * size_t(pr.din) * L);
