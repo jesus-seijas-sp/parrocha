@@ -6834,7 +6834,9 @@ private:
         // Samples: source (row, col) for each of the 16 sub-positions of every pixel, bucketed by row.
         const size_t npx = size_t(w) * size_t(h);
         std::vector<u32> cnt(size_t(IH) + 1, 0);
-        std::vector<u32> scol, spix;
+        // Uninitialised: the fill pass writes every entry, so its threads fault the pages in (zeroing ~100 MB on
+        // this thread first cost gigapixel ~25 ms).
+        std::vector<u32, NoInitAlloc<u32>> scol, spix;
         auto sample_rc = [&](int px, int py, int k, i64 *row, i64 *col) {
             Pt u = inv.apply({px + (k % 4 + 0.5) / 4.0, py + (k / 4 + 0.5) / 4.0});
             if (!(u.x >= 0 && u.x < 1 && u.y > 0 && u.y <= 1)) return false;
@@ -6843,14 +6845,15 @@ private:
             return true;
         };
         // Two passes over the device rows, split statically across threads (deterministic order): count per
-        // (thread, source row), prefix in (row, thread) order, then fill.
+        // (thread, source row), prefix in (row, thread) order, then fill. Afterwards tc[t][r] is the end of
+        // thread t's samples in row r (they start where thread t - 1's end, or at cnt[r]).
+        const int NT = int(std::max(1u, std::min({32u, cpu_count(), unsigned(h)})));
+        std::vector<std::vector<u32>> tc(static_cast<size_t>(NT));
+        auto rows_of = [&](int t, int *a0, int *a1) {
+            *a0 = y0 + int(i64(h) * t / NT);
+            *a1 = y0 + int(i64(h) * (t + 1) / NT);
+        };
         {
-            const int NT = int(std::max(1u, std::min({32u, cpu_count(), unsigned(h)})));
-            std::vector<std::vector<u32>> tc(static_cast<size_t>(NT));
-            auto rows_of = [&](int t, int *a0, int *a1) {
-                *a0 = y0 + int(i64(h) * t / NT);
-                *a1 = y0 + int(i64(h) * (t + 1) / NT);
-            };
             Pool::get().parallel_for(NT, [&](int t) {
                 std::vector<u32> &c = tc[size_t(t)];
                 c.assign(size_t(IH), 0);
@@ -6895,8 +6898,13 @@ private:
         if (trc) fprintf(stderr, "image %lldx%lld: %zu samples bucketed in %.3fs\n", (long long)IW, (long long)IH, scol.size(), clk() - ti0);
         // Each sample owns nc byte slots: deliveries (possibly concurrent, any order, any split) copy the
         // bytes of the samples they cover. No shared accumulation, so no races.
-        std::vector<u8> sbytes(scol.size() * size_t(nc), 0);
-        auto deliver = [&](u64 pos, const u8 *p, size_t n) {
+        std::vector<u8, NoInitAlloc<u8>> sbytes(scol.size() * size_t(nc));
+        Pool::get().parallel_for(NT, [&](int t) {
+            const size_t a = sbytes.size() * size_t(t) / size_t(NT), b = sbytes.size() * size_t(t + 1) / size_t(NT);
+            std::memset(sbytes.data() + a, 0, b - a);
+        });
+        // get(k): byte pos + k of the decoded stream.
+        auto put = [&](u64 pos, size_t n, auto &&get) {
             if (!n) return;
             u64 end = pos + n;
             i64 r0 = i64(pos / rowbytes), r1 = std::min<i64>(IH - 1, i64((end - 1) / rowbytes));
@@ -6909,13 +6917,19 @@ private:
                     u64 b0 = rb + u64(scol[i]) * u64(nc);
                     u8 *dst = sbytes.data() + size_t(i) * size_t(nc);
                     if (whole || (b0 >= pos && b0 + u64(nc) <= end)) {
-                        std::memcpy(dst, p + (b0 - pos), size_t(nc));
+                        for (int k = 0; k < nc; k++) dst[k] = get(b0 - pos + u64(k));
                     } else {
                         for (int k = 0; k < nc; k++)
-                            if (b0 + u64(k) >= pos && b0 + u64(k) < end) dst[k] = p[b0 + u64(k) - pos];
+                            if (b0 + u64(k) >= pos && b0 + u64(k) < end) dst[k] = get(b0 + u64(k) - pos);
                     }
                 }
             }
+        };
+        auto deliver = [&](u64 pos, const u8 *p, size_t n) { put(pos, n, [p](u64 k) { return p[k]; }); };
+        // Parallel inflate's marker form, read in place: only the sampled bytes are ever resolved (a few % of a
+        // huge image), instead of converting every wanted 64 KiB piece to bytes first.
+        std::function<void(u64, const u16 *, size_t, const u8 *)> deliver16 = [&](u64 pos, const u16 *p, size_t n, const u8 *win) {
+            put(pos, n, [p, win](u64 k) { const u16 v = p[k]; return v < 256 ? u8(v) : win[v - 256]; });
         };
         const u64 total = u64(rowbytes) * u64(IH);
         if (!direct) {
@@ -6934,8 +6948,8 @@ private:
                         i64 r0 = i64(pos / rowbytes), r1 = std::min<i64>(IH - 1, i64((pos + n - 1) / rowbytes));
                         return r0 < IH && cnt[size_t(r1) + 1] > cnt[size_t(r0)];
                     };
-                    streamed = !getenv("PARROCHA_NOPINFLATE") && inflate_parallel(raw, nt, deliver, want, true);
-                    if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "image: parallel inflate %s\n", streamed ? "yes" : "no");
+                    streamed = !getenv("PARROCHA_NOPINFLATE") && inflate_parallel(raw, nt, deliver, want, true, nullptr, 0, &deliver16);
+                    if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "image: parallel inflate %s at %.3fs\n", streamed ? "yes" : "no", clk() - ti0);
                     if (!streamed) {
                         u64 pos = 0;
                         std::function<void(const u8 *, size_t)> sink = [&](const u8 *p, size_t n) {
@@ -7008,34 +7022,50 @@ private:
             cv_.blend = 0;
             return true;
         }
-        // Per pixel: average of its samples.
+        // Per pixel: average of its samples. Thread t takes the device rows whose samples it bucketed: their
+        // samples are exactly its sub-range of every source row, visited in the same order as one pass over all
+        // samples, so each pixel sums the same values in the same order (identical floats), with no races.
         std::vector<float> acc(npx * 3, 0.f);
         std::vector<u8> nsm(npx, 0);
-        for (size_t i = 0; i < scol.size(); i++) {
-            const u8 *pz = sbytes.data() + i * size_t(nc);
-            float v[4];
-            for (int k = 0; k < nc; k++) v[k] = dlo[k] + dsc[k] * (float(pz[k]) * (1.f / 255.f));
-            float rgb[3];
-            if (nc == 1) rgb[0] = rgb[1] = rgb[2] = v[0];
-            else if (nc == 3) { rgb[0] = v[0]; rgb[1] = v[1]; rgb[2] = v[2]; }
-            else { double c4[4] = {v[0], v[1], v[2], v[3]}; cmyk_rgb(c4, rgb); }
-            float *a = acc.data() + size_t(spix[i]) * 3;
-            a[0] += rgb[0]; a[1] += rgb[1]; a[2] += rgb[2];
-            nsm[spix[i]]++;
-        }
         std::vector<float> img(npx * 3);
         std::vector<u8> valid(npx);
-        for (size_t i = 0; i < npx; i++) {
-            if (!nsm[i]) continue;
-            float inv_n = 1.f / float(nsm[i]);
-            img[i * 3] = acc[i * 3] * inv_n;
-            img[i * 3 + 1] = acc[i * 3 + 1] * inv_n;
-            img[i * 3 + 2] = acc[i * 3 + 2] * inv_n;
-            valid[i] = nsm[i] >= 8;
-        }
+        static const bool avg_serial = getenv("PARROCHA_NOPARAVG") != nullptr;  // the same bands, one after another
+        auto average = [&](int t) {
+            for (size_t r = 0; r < size_t(IH); r++) {
+                const u32 i0 = t ? tc[size_t(t) - 1][r] : cnt[r], i1 = tc[size_t(t)][r];
+                for (size_t i = i0; i < i1; i++) {
+                    const u8 *pz = sbytes.data() + i * size_t(nc);
+                    float v[4];
+                    for (int k = 0; k < nc; k++) v[k] = dlo[k] + dsc[k] * (float(pz[k]) * (1.f / 255.f));
+                    float rgb[3];
+                    if (nc == 1) rgb[0] = rgb[1] = rgb[2] = v[0];
+                    else if (nc == 3) { rgb[0] = v[0]; rgb[1] = v[1]; rgb[2] = v[2]; }
+                    else { double c4[4] = {v[0], v[1], v[2], v[3]}; cmyk_rgb(c4, rgb); }
+                    float *a = acc.data() + size_t(spix[i]) * 3;
+                    a[0] += rgb[0]; a[1] += rgb[1]; a[2] += rgb[2];
+                    nsm[spix[i]]++;
+                }
+            }
+            int a0, a1;
+            rows_of(t, &a0, &a1);
+            for (size_t i = size_t(a0 - y0) * size_t(w); i < size_t(a1 - y0) * size_t(w); i++) {
+                if (!nsm[i]) continue;
+                float inv_n = 1.f / float(nsm[i]);
+                img[i * 3] = acc[i * 3] * inv_n;
+                img[i * 3 + 1] = acc[i * 3 + 1] * inv_n;
+                img[i * 3 + 2] = acc[i * 3 + 2] * inv_n;
+                valid[i] = nsm[i] >= 8;
+            }
+        };
+        if (avg_serial)
+            for (int t = 0; t < NT; t++) average(t);
+        else
+            Pool::get().parallel_for(NT, average);
+        if (trc) fprintf(stderr, "image: averaged at %.3fs\n", clk() - ti0);
         cv_.blend = g().bm;
         cv_.img_alpha = g().fa;
         cv_.paint_image(x0, y0, w, h, img.data(), valid.data(), clip);
+        if (trc) fprintf(stderr, "image: painted at %.3fs\n", clk() - ti0);
         cv_.blend = 0;
         cv_.img_alpha = 1;
         return true;
