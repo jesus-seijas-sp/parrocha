@@ -3447,10 +3447,20 @@ private:
         static const double c = getenv("PARROCHA_SAMPCUT") ? atof(getenv("PARROCHA_SAMPCUT")) : 0.25;
         return c;
     }
-    // Strips per polygon in samp_sat_poly.
-    static int samp_strips() {
-        static const int k = getenv("PARROCHA_SAMPSTRIPS") ? std::max(1, atoi(getenv("PARROCHA_SAMPSTRIPS"))) : 4;
-        return k;
+    // Strips per polygon in samp_sat_poly. Each strip is the box of its width at mid-height: its slanted sides
+    // are steps, most of what is left of the error on babel (p1 at 1008 px: 4 strips 0.41, 16 strips 0.24 from
+    // the reference). 16 (PARROCHA_SAMPSTRIPS) in the fills whose filter cost is bounded (periodic or small, see
+    // box_filter); 4 (PARROCHA_SAMPFINESTRIPS) in the fills that read fine tables and for the tables' cells,
+    // where 16 would cost a third more time (babel p2: 0.35 → 0.31).
+    int samp_strips() const {
+        static const int k = getenv("PARROCHA_SAMPSTRIPS") ? std::max(1, atoi(getenv("PARROCHA_SAMPSTRIPS"))) : 16;
+        static const int kf = getenv("PARROCHA_SAMPFINESTRIPS") ? std::max(1, atoi(getenv("PARROCHA_SAMPFINESTRIPS"))) : 4;
+        return fine_on_ || fine_building() ? kf : k;
+    }
+    // Set while this thread builds a fine table's cells (fine_prepare).
+    static bool &fine_building() {
+        thread_local bool b = false;
+        return b;
     }
     // The table of node n, built on first use: the cell is cut along every rectangle edge into pieces of one
     // colour each (the topmost op at the piece's centre; children as their means), whose areas are spread over
@@ -3568,8 +3578,8 @@ private:
     // Colour × area of n's content over the convex polygon P (n's units) from its table: horizontal strips between
     // the vertices' heights (trapezoids), each cut into a few, every one taken as the box of its width at
     // mid-height (the same area).
-    static void samp_sat_poly(const PatternCtx::SampNode &N, const PatternCtx::SampSat &T, const APoly &P, double acc[4]) {
-        sat_strips(N, P, samp_strips(), [&](double x0, double y0, double x1, double y1) { sat_box(N, T, x0, y0, x1, y1, acc); });
+    static void samp_sat_poly(const PatternCtx::SampNode &N, const PatternCtx::SampSat &T, const APoly &P, double acc[4], int K) {
+        sat_strips(N, P, K, [&](double x0, double y0, double x1, double y1) { sat_box(N, T, x0, y0, x1, y1, acc); });
     }
     template <class Box>
     static void sat_strips(const PatternCtx::SampNode &N, const APoly &P, int K, const Box &box) {
@@ -3585,18 +3595,20 @@ private:
           const double ea = ys[e], eb = ys[e + 1];
           if (!(eb > ea)) continue;
           const int m = std::max(1, int(std::ceil(K * (eb - ea) / (b.y1 - b.y0))));
+          // Between two vertex heights the sides are two straight lines: found once, at mid-height.
+          const double yc = (ea + eb) / 2;
+          double xl = 1e300, xr = -1e300, sl = 0, sr = 0;
+          for (int i = 0, j = P.n - 1; i < P.n; j = i++) {
+              const double y0 = P.y[j], y1 = P.y[i];
+              if ((y0 <= yc) == (y1 <= yc)) continue;
+              const double sg = (P.x[i] - P.x[j]) / (y1 - y0), x = P.x[j] + (yc - y0) * sg;
+              if (x < xl) { xl = x; sl = sg; }
+              if (x > xr) { xr = x; sr = sg; }
+          }
+          if (!(xr > xl)) continue;
           for (int s = 0; s < m; s++) {
-            const double ya = ea + (eb - ea) * s / m, yb = ea + (eb - ea) * (s + 1) / m, ym = (ya + yb) / 2;
-            double xl = 1e300, xr = -1e300;
-            for (int i = 0, j = P.n - 1; i < P.n; j = i++) {
-                const double y0 = P.y[j], y1 = P.y[i];
-                if ((y0 <= ym) == (y1 <= ym)) continue;
-                const double x = P.x[j] + (ym - y0) * (P.x[i] - P.x[j]) / (y1 - y0);
-                xl = std::min(xl, x);
-                xr = std::max(xr, x);
-            }
-            if (!(xr > xl)) continue;
-            box(xl - ox, ya - oy, xr - ox, yb - oy);
+            const double ya = ea + (eb - ea) * s / m, yb = ea + (eb - ea) * (s + 1) / m, d = (ya + yb) / 2 - yc;
+            box(xl + d * sl - ox, ya - oy, xr + d * sr - ox, yb - oy);
           }
         }
     }
@@ -3608,7 +3620,7 @@ private:
         if (!(std::max(N.xs, N.ys) >= samp_lod() * pix)) {
             const auto *T = samp_sat(n);
             if (!T || !T->ok) return false;
-            samp_sat_poly(N, *T, P, acc);
+            samp_sat_poly(N, *T, P, acc, samp_strips());
             return true;
         }
         // Cells a few pixels across: from their fine table (samp_fine), when it was built at this scale.
@@ -3750,8 +3762,10 @@ private:
                 const auto &N = pc_->samp[size_t(jb.k)];
                 const int R = jb.t->r;
                 const double gx = N.xs / R, gy = N.ys / R;
+                fine_building() = true;
                 if (!jb.op.empty()) {
                     if (!fine_row(jb.k, jb.pix, R, j, jb.gx, jb.gy, jb.op, &jb.cellv[size_t(j) * R * 4])) fail[q] = true;
+                    fine_building() = false;
                     return;
                 }
                 for (int i = 0; i < R && !fail[q].load(std::memory_order_relaxed); i++) {
@@ -3764,6 +3778,7 @@ private:
                     if (!samp_area_cells(jb.k, P, jb.pix, 0, &jb.cellv[(size_t(j) * R + size_t(i)) * 4], budget) || apoly_over())
                         fail[q] = true;
                 }
+                fine_building() = false;
             });
             for (size_t q = g0; q < g1; q++) {
                 Job &jb = jobs[q];

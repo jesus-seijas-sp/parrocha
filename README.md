@@ -162,7 +162,9 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   A pixel whose footprint is not one colour is box-filtered: the exact area-weighted colour over the pixel's
   footprint. The footprint is cut by the cells and rectangles it crosses. Children larger than a quarter pixel
   (`PARROCHA_SAMPCUT`) are followed, and cells below the sampling level of detail are read from a 32×32
-  summed-area table of the cell over 4 strips of each piece (`PARROCHA_SAMPSTRIPS`). On a deep nested zoom this
+  summed-area table of the cell over 16 strips of each piece (`PARROCHA_SAMPSTRIPS`; 4, `PARROCHA_SAMPFINESTRIPS`,
+  in the fills and table cells of the fine tables below): a strip is the box of its width at mid-height, so its
+  slanted sides are steps (babel p1 at 1008 px: 0.41 with 4, 0.24 with 16). On a deep nested zoom this
   is about 4× closer to an exact render than the 16 point samples and costs 2–2.5× the pattern's time, so,
   speed first, it is used where its cost is bounded: periodic fills (one period of pixels is shaded and
   repeated) and fills of up to 16,384 pixels (`PARROCHA_SAMPAREAPX`; 0: every fill). Larger non-periodic fills,
