@@ -162,6 +162,8 @@ struct Canvas {
     // Same result as paint(rasterize(p, rule, w, h), color, alpha, clip), but may be deferred: queued fills are
     // rasterised in parallel and painted in order before any other change to (or read of) the canvas.
     void fill(const Polys &p, Rule rule, const float color[3], float alpha, const std::shared_ptr<SpanMask> &clip);
+    // The same, taking p's points if it is queued (no copy of a big outline).
+    void fill(Polys &&p, Rule rule, const float color[3], float alpha, const std::shared_ptr<SpanMask> &clip);
     // Whether a fill of this colour would continue the current same-colour run (see drain); note_colour records a
     // fill painted outside fill() (a rectangle) as the last one.
     bool joins_run(const float color[3]) const {
@@ -180,6 +182,7 @@ private:
         std::shared_ptr<SpanMask> clip;
     };
     std::vector<QFill> q_;
+    template <class P> void fill_(P &&p, Rule rule, const float color[3], float alpha, const std::shared_ptr<SpanMask> &clip);
     size_t q_pts_ = 0;
     float last_small_c_[3] = {-1.f, -1.f, -1.f};  // colour of the last fill() call
     struct Deferred {
