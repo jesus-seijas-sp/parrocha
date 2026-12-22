@@ -1043,7 +1043,7 @@ SpanMask rasterize(const Polys &p, Rule rule, int W, int H) {
         m.h = h;
         m.row.resize(size_t(h) + 1);
         // Rows [ra, rb) into spans (row[r]: offsets in spans, from 0).
-        auto rows_to_spans = [&](int ra, int rb, std::vector<Span> &spans, u32 *rowo) {
+        auto rows_to_spans = [&](int ra, int rb, auto &spans, u32 *rowo) {
             for (int r = ra; r < rb; r++) {
                 u32 first = u32(spans.size());
                 rowo[r - ra] = first;
