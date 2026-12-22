@@ -12,6 +12,9 @@
 #if defined(__linux__)
 #include <sys/mman.h>
 #endif
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace parrocha {
 namespace {
@@ -19,6 +22,47 @@ namespace {
 struct Cell {
     i32 x;
     float d;
+};
+
+// Canvas rows where painting starts a group of rows (Canvas::drain: its bands' chunks), sorted.
+struct RowGrid {
+    std::vector<int> at;
+    std::vector<int> last;  // per canvas row: index in `at` of the last grid row at or above it (-1: none)
+    void build(int H) {
+        last.assign(size_t(H) + 1, -1);
+        for (size_t k = 0, y = 0; y <= size_t(H); y++) {
+            while (k < at.size() && size_t(at[k]) <= y) k++;
+            last[y] = int(k) - 1;
+        }
+    }
+};
+
+// A sparse path's edges, recorded instead of walked (rasterize with a plan): its cells can then be produced a few
+// rows at a time (plan_rows, plan_runs), each row the same cells as the whole walk gives it, without holding the
+// path's mask. seg() steps x from row to row (x += dxdy·dy); the walk is replayed from a checkpoint of x kept at
+// each grid row the segment crosses, so the painting's row groups start right there.
+struct SparsePlan {
+    bool on = false;  // set by rasterize_plan when it recorded the path
+    int y0 = 0, h = 0;  // the path's window rows (Acc's)
+    double W = 0;
+    Rule rule = Rule::NonZero;
+    struct Seg {
+        double px, py, qy, dxdy, dir;
+        int ystart, yend;
+        u32 ck;  // checkpoints in `ck`: x where the segment enters grid rows k0, k0 + 1, ... (window rows > ystart)
+        int k0;
+    };
+    std::vector<Seg> segs;
+    std::vector<double> ck;
+    const RowGrid *grid = nullptr;
+    void clear() { segs.clear(); ck.clear(); }
+    void checkpoints(const RowGrid &g);
+    // Window row and x of the latest checkpoint (or the start) of s at or above window row r (>= s.ystart).
+    void from(const Seg &s, int r, int &y, double &x) const {
+        y = s.ystart, x = s.px;
+        const int k = grid->last[size_t(y0 + r)];
+        if (k >= s.k0) y = grid->at[size_t(k)] - y0, x = ck[s.ck + u32(k - s.k0)];
+    }
 };
 
 // Signed-area accumulation (font-rs style), but sparse: every "row[x] += d" becomes a cell of its row.
@@ -34,6 +78,7 @@ struct Acc {
     // Optional run buffer beside dp (same layout): a constant c over cells [a, b) of a row is dd[a] += c,
     // dd[b] -= c; the cell values are then dp[x] + (prefix sum of dd up to x). Long shallow edges cost O(1)/row.
     float *ddp = nullptr;
+    SparsePlan *plan = nullptr;  // record the segments (and x checkpoints) instead of walking them
 
     void put(int y, int x, double d) {
         if (stride) {
@@ -81,50 +126,77 @@ struct Acc {
         }
     }
 
+    // x after row y (dy of the row inside [py, qy]), as every row of seg steps it.
+    [[gnu::always_inline]] double next_x(int y, double x, double py, double qy, double dxdy) const {
+        double dy = std::min(double(y + 1), qy) - std::max(double(y), py);
+        return std::clamp(x + dxdy * dy, 0.0, W);
+    }
+
+    // The cells of row y of a segment, x being where it enters the row; x moves on to where it leaves.
+    // (Inlined: seg's loop keeps x in a register; a call per row slowed big dense paths by a fifth.)
+    [[gnu::always_inline]] void step(int y, double &x, double py, double qy, double dxdy, double dir) {
+        step_to(y, x, py, qy, dxdy, dir, [this](int yy, int xx, double d) { put(yy, xx, d); });
+    }
+    template <class P>
+    [[gnu::always_inline]] void step_to(int y, double &x, double py, double qy, double dxdy, double dir, P &&put) {
+        double dy = std::min(double(y + 1), qy) - std::max(double(y), py);
+        double xnext = std::clamp(x + dxdy * dy, 0.0, W);
+        double d = dy * dir;
+        double x0 = std::min(x, xnext), x1 = std::max(x, xnext);
+        double x0f = std::floor(x0);
+        int x0i = int(x0f);
+        int x1i = int(std::ceil(x1));
+        if (x1i <= x0i + 1) {
+            double xmf = 0.5 * (x + xnext) - x0f;
+            put(y, x0i, d - d * xmf);
+            put(y, x0i + 1, d * xmf);
+        } else {
+            double s = 1.0 / (x1 - x0);
+            double x0fr = x0 - x0f;
+            double a0 = 0.5 * s * (1 - x0fr) * (1 - x0fr);
+            double x1f = x1 - std::ceil(x1) + 1;
+            double am = 0.5 * s * x1f * x1f;
+            put(y, x0i, d * a0);
+            if (x1i == x0i + 2) {
+                put(y, x0i + 1, d * (1 - a0 - am));
+            } else {
+                double a1 = s * (1.5 - x0fr);
+                put(y, x0i + 1, d * (a1 - a0));
+                if (ddp && x1i - x0i > 10) {
+                    float *dr = ddp + size_t(y) * stride;
+                    dr[x0i + 2] += float(d * s);
+                    dr[x1i - 1] -= float(d * s);
+                } else {
+                    for (int xi = x0i + 2; xi < x1i - 1; xi++) put(y, xi, d * s);
+                }
+                double a2 = a1 + double(x1i - x0i - 3) * s;
+                put(y, x1i - 1, d * (1 - a2 - am));
+            }
+            put(y, x1i, d * am);
+        }
+        x = xnext;
+    }
+
+    // Rows [r0, r1) of a recorded segment: x from its checkpoint, stepped (without cells) up to r0.
+    void replay(const SparsePlan &pl, const SparsePlan::Seg &s, int r0, int r1) {
+        int y;
+        double x;
+        pl.from(s, std::max(r0, s.ystart), y, x);
+        for (; y < r0; y++) x = next_x(y, x, s.py, s.qy, s.dxdy);
+        for (const int e = std::min(r1, s.yend); y < e; y++) step(y, x, s.py, s.qy, s.dxdy, s.dir);
+    }
+
     void seg(double px, double py, double qx, double qy, double dir) {
         if (qy <= py) return;
         double dxdy = (qx - px) / (qy - py);
         double x = px;
         int yend = std::min(h, int(std::ceil(qy)));
         int ystart = std::max(0, int(std::floor(py)));
-        auto step = [&](int y) {
-            double dy = std::min(double(y + 1), qy) - std::max(double(y), py);
-            double xnext = std::clamp(x + dxdy * dy, 0.0, W);
-            double d = dy * dir;
-            double x0 = std::min(x, xnext), x1 = std::max(x, xnext);
-            double x0f = std::floor(x0);
-            int x0i = int(x0f);
-            int x1i = int(std::ceil(x1));
-            if (x1i <= x0i + 1) {
-                double xmf = 0.5 * (x + xnext) - x0f;
-                put(y, x0i, d - d * xmf);
-                put(y, x0i + 1, d * xmf);
-            } else {
-                double s = 1.0 / (x1 - x0);
-                double x0fr = x0 - x0f;
-                double a0 = 0.5 * s * (1 - x0fr) * (1 - x0fr);
-                double x1f = x1 - std::ceil(x1) + 1;
-                double am = 0.5 * s * x1f * x1f;
-                put(y, x0i, d * a0);
-                if (x1i == x0i + 2) {
-                    put(y, x0i + 1, d * (1 - a0 - am));
-                } else {
-                    double a1 = s * (1.5 - x0fr);
-                    put(y, x0i + 1, d * (a1 - a0));
-                    if (ddp && x1i - x0i > 10) {
-                        float *dr = ddp + size_t(y) * stride;
-                        dr[x0i + 2] += float(d * s);
-                        dr[x1i - 1] -= float(d * s);
-                    } else {
-                        for (int xi = x0i + 2; xi < x1i - 1; xi++) put(y, xi, d * s);
-                    }
-                    double a2 = a1 + double(x1i - x0i - 3) * s;
-                    put(y, x1i - 1, d * (1 - a2 - am));
-                }
-                put(y, x1i, d * am);
-            }
-            x = xnext;
-        };
+        if (plan) {  // checkpoints: SparsePlan::checkpoints, after the walk
+            if (yend > ystart) plan->segs.push_back({px, py, qy, dxdy, dir, ystart, yend, 0, 0});
+            return;
+        }
+        auto step = [&](int y) { this->step(y, x, py, qy, dxdy, dir); };
         int y = ystart;
         // Dense steep runs: whole rows (dy = 1) whose x moves less than one pixel put two or three cells; the same
         // arithmetic as step(), without its per-row branches.
@@ -157,6 +229,48 @@ struct Acc {
         for (; y < yend; y++) step(y);
     }
 };
+
+// x at each grid row of every segment: the rows' steps (Acc::next_x), four segments at a time (each is one long
+// chain of dependent additions; interleaved, they overlap).
+void SparsePlan::checkpoints(const RowGrid &g) {
+    grid = &g;
+    size_t nck = 0;
+    for (Seg &s : segs) {
+        // Grid rows strictly inside the segment's rows (ystart, yend).
+        s.k0 = g.last[size_t(y0 + s.ystart)] + 1;
+        const int k1 = g.last[size_t(y0 + s.yend - 1)] + 1;
+        s.ck = u32(nck);
+        nck += size_t(std::max(0, k1 - s.k0));
+    }
+    ck.resize(nck);
+    const Acc a{0, 0, W, {}, {}, {}, 0};
+    const int ng_at = int(g.at.size());
+    for (size_t gi = 0; gi < segs.size(); gi += 4) {
+        const size_t ng = std::min<size_t>(4, segs.size() - gi);
+        int y[4], e[4], k[4], tg[4];
+        double x[4];
+        int top = 0;
+        for (size_t j = 0; j < 4; j++) {
+            const Seg &s = segs[gi + std::min(j, ng - 1)];
+            y[j] = s.ystart, e[j] = j < ng ? s.yend : s.ystart, x[j] = s.px, k[j] = s.k0;
+            tg[j] = k[j] < ng_at ? g.at[size_t(k[j])] - y0 : INT32_MAX;
+            top = std::max(top, e[j] - y[j]);
+        }
+        for (int i = 0; i < top; i++) {
+            for (size_t j = 0; j < 4; j++) {
+                if (y[j] >= e[j]) continue;
+                const Seg &s = segs[gi + j];
+                if (y[j] == tg[j]) {
+                    ck[s.ck + u32(k[j] - s.k0)] = x[j];
+                    k[j]++;
+                    tg[j] = k[j] < ng_at ? g.at[size_t(k[j])] - y0 : INT32_MAX;
+                }
+                x[j] = a.next_x(y[j], x[j], s.py, s.qy, s.dxdy);
+                y[j]++;
+            }
+        }
+    }
+}
 
 // Non-zero union of a path whose pieces overlap below pixel scale (Rule::Dust). The cell accumulation gives each
 // pixel the exact signed area S of its pieces, which is the coverage of their union only where no two of them
@@ -545,7 +659,54 @@ static bool sub_holds_box(std::span<const Pt> sp, double X0, double Y0, double X
 
 }  // namespace
 
-SpanMask rasterize(const Polys &p, Rule rule, int W, int H) {
+// One row of a sparse path: its cells sorted by x, summed from the left; emit(x0, x1, a) for each covered run,
+// left to right (touching runs may have the same coverage).
+// libstdc++'s std::sort of 16 elements or fewer is a plain insertion sort, which keeps equal x in put order; other
+// libraries may order them otherwise (their sum, in double, could then round differently), so they get std::sort.
+#if defined(__GLIBCXX__)
+constexpr bool kStableSmallSort = true;
+#else
+constexpr bool kStableSmallSort = false;
+#endif
+
+template <class E>
+void sparse_runs(Cell *b, Cell *e, int W, Rule rule, E &&emit) {
+    if (kStableSmallSort && e - b <= 16) {
+        // What std::sort does here, without its calls: rows of a thin path have a few cells, mostly in order.
+        for (Cell *i = b + 1; i < e; i++) {
+            const Cell v = *i;
+            Cell *j = i;
+            for (; j > b && v.x < j[-1].x; j--) *j = j[-1];
+            *j = v;
+        }
+    } else {
+        std::sort(b, e, [](const Cell &u, const Cell &v) { return u.x < v.x; });
+    }
+    double sum = 0;
+    for (Cell *c = b; c < e;) {
+        i32 x = c->x;
+        while (c < e && c->x == x) sum += (c++)->d;
+        if (x >= W) break;
+        i32 xn = c < e ? c->x : W;
+        float a = apply_rule(sum, rule);
+        i32 sx = std::max(x, 0), ex = std::min(xn, W);
+        if (a > 0.f && ex > sx) emit(sx, ex, a);
+    }
+}
+
+// The same row as spans appended to `out` (those from `first` on are the row's), touching equal runs joined.
+template <class V>
+void sparse_row(Cell *b, Cell *e, int W, Rule rule, V &out, size_t first) {
+    sparse_runs(b, e, W, rule, [&](i32 sx, i32 ex, float a) {
+        if (out.size() > first && out.back().x1 == sx && out.back().a == a)
+            out.back().x1 = ex;
+        else
+            out.push_back({sx, ex, a});
+    });
+}
+
+// rasterize; with a plan, a path that would take the sparse walk only has its segments recorded (plan->on).
+SpanMask rasterize_plan(const Polys &p, Rule rule, int W, int H, SparsePlan *plan, const RowGrid *grid) {
     SpanMask m;
     if (p.pts.empty() || !(p.bbox.x1 >= p.bbox.x0) || !(p.bbox.y1 >= p.bbox.y0)) return m;
     if (p.bbox.x1 < 0 || p.bbox.x0 > W) return m;  // closed paths entirely left/right of the canvas
@@ -655,6 +816,18 @@ SpanMask rasterize(const Polys &p, Rule rule, int W, int H) {
             }
         }
     };
+    if (plan && !acc.stride) {
+        plan->clear();
+        plan->y0 = y0;
+        plan->h = y1 - y0;
+        plan->W = double(W);
+        plan->rule = rule;
+        acc.plan = plan;
+        walk(acc);
+        plan->checkpoints(*grid);
+        plan->on = true;
+        return m;
+    }
     // Big dense paths: row bands accumulate in parallel, each into its own rows of the buffer (every edge is
     // clipped to the band by line(); the band edge only re-derives x at its first row).
     static const bool noband = getenv("PARROCHA_NOBAND") != nullptr;
@@ -763,26 +936,110 @@ SpanMask rasterize(const Polys &p, Rule rule, int W, int H) {
     for (int r = 0; r < h; r++) {
         u32 first = u32(m.spans.size());
         m.row[size_t(r)] = first;
-        Cell *b = sorted.data() + start[size_t(r)], *e = sorted.data() + start[size_t(r) + 1];
-        std::sort(b, e, [](const Cell &u, const Cell &v) { return u.x < v.x; });
-        double sum = 0;
-        for (Cell *c = b; c < e;) {
-            i32 x = c->x;
-            while (c < e && c->x == x) sum += (c++)->d;
-            if (x >= W) break;
-            i32 xn = c < e ? c->x : W;
-            float a = apply_rule(sum, rule);
-            i32 sx = std::max(x, 0), ex = std::min(xn, W);
-            if (a > 0.f && ex > sx) {
-                if (m.spans.size() > first && m.spans.back().x1 == sx && m.spans.back().a == a)
-                    m.spans.back().x1 = ex;
-                else
-                    m.spans.push_back({sx, ex, a});
-            }
-        }
+        sparse_row(sorted.data() + start[size_t(r)], sorted.data() + start[size_t(r) + 1], W, rule, m.spans, first);
     }
     m.row[size_t(h)] = u32(m.spans.size());
     return m;
+}
+
+SpanMask rasterize(const Polys &p, Rule rule, int W, int H) { return rasterize_plan(p, rule, W, H, nullptr, nullptr); }
+
+// Rows [ya, yb) (canvas rows) of a planned path, as rasterize would give them: spans appended to `spans`, row
+// offsets (yb − ya + 1 entries, relative to spans' size on entry) to `row`. Scratch is per thread.
+void plan_rows(const SparsePlan &pl, int ya, int yb, std::vector<Span> &spans, std::vector<u32> &row) {
+    const int r0 = std::max(0, ya - pl.y0), r1 = std::min(pl.h, yb - pl.y0);
+    const size_t base = spans.size();
+    row.assign(size_t(std::max(0, yb - ya)) + 1, 0);
+    if (r1 <= r0) return;
+    thread_local Acc acc{0, 0, 0, {}, {}, {}, 0};
+    thread_local std::vector<Cell> sorted;
+    thread_local std::vector<u32> start;
+    acc.y0 = pl.y0;
+    acc.h = pl.h;
+    acc.W = pl.W;
+    acc.cells.clear();
+    acc.row_of.clear();
+    for (const SparsePlan::Seg &sg : pl.segs)
+        if (sg.yend > r0 && sg.ystart < r1) acc.replay(pl, sg, r0, r1);
+    // The same per-row order as rasterize: cells counting-sorted by row, in the order they were put.
+    const int n = r1 - r0;
+    start.assign(size_t(n) + 1, 0);
+    for (u32 r : acc.row_of) start[r - u32(r0) + 1]++;
+    for (int r = 0; r < n; r++) start[size_t(r) + 1] += start[size_t(r)];
+    sorted.resize(acc.cells.size());
+    {
+        thread_local std::vector<u32> fillp;
+        fillp.assign(start.begin(), start.end() - 1);
+        for (size_t i = 0; i < acc.cells.size(); i++) sorted[fillp[acc.row_of[i] - u32(r0)]++] = acc.cells[i];
+    }
+    const int lead = pl.y0 + r0 - ya;  // rows of [ya, yb) before the path's first
+    for (int r = 0; r < lead; r++) row[size_t(r) + 1] = 0;
+    for (int r = 0; r < n; r++) {
+        const size_t first = spans.size();
+        sparse_row(sorted.data() + start[size_t(r)], sorted.data() + start[size_t(r) + 1], int(pl.W), pl.rule, spans, first);
+        row[size_t(lead + r) + 1] = u32(spans.size() - base);
+    }
+    for (size_t r = size_t(lead + n) + 1; r < row.size(); r++) row[r] = row[size_t(lead + n)];
+}
+
+// Rows [ya, yb) of a planned path row by row, without spans: f(y, x0, x1, a) for each covered run of canvas row y,
+// left to right, as plan_rows' spans (before joining). Each row's cells are put by its segments in path order,
+// the order the whole walk puts them in.
+template <class F>
+void plan_runs(const SparsePlan &pl, int ya, int yb, F &&f) {
+    const int r0 = std::max(0, ya - pl.y0), r1 = std::min(pl.h, yb - pl.y0);
+    if (r1 <= r0) return;
+    thread_local Acc acc{0, 0, 0, {}, {}, {}, 0};
+    struct Live {
+        const SparsePlan::Seg *s;
+        double x;
+    };
+    thread_local std::vector<Live> live;
+    acc.y0 = pl.y0;
+    acc.h = pl.h;
+    acc.W = pl.W;
+    live.clear();
+    for (const SparsePlan::Seg &sg : pl.segs) {
+        if (sg.yend <= r0 || sg.ystart >= r1) continue;
+        // x where the segment enters row max(r0, ystart): from its checkpoint, as replay steps it.
+        int y;
+        double x;
+        pl.from(sg, std::max(r0, sg.ystart), y, x);
+        for (; y < r0; y++) x = acc.next_x(y, x, sg.py, sg.qy, sg.dxdy);
+        live.push_back({&sg, x});
+    }
+    const int W = int(pl.W);
+    // A row's cells; a segment's step puts at most W + 2 (x in [0, W]): room for that is made before each step.
+    thread_local std::vector<Cell> cells;
+    const size_t room = size_t(W) + 3;
+    if (cells.size() < 4 * room) cells.resize(4 * room);
+    Cell tmp[16];
+    for (int r = r0; r < r1; r++) {
+        Cell *cb = cells.data(), *ce = cb, *mid = nullptr;
+        int runs = 0;
+        for (Live &l : live)
+            if (r >= l.s->ystart && r < l.s->yend) {
+                if (size_t(ce - cb) + room > cells.size()) {
+                    const size_t used = size_t(ce - cb), m = mid ? size_t(mid - cb) : 0;
+                    cells.resize(2 * cells.size() + room);
+                    cb = cells.data(), ce = cb + used, mid = mid ? cb + m : nullptr;
+                }
+                if (++runs == 2) mid = ce;
+                acc.step_to(r, l.x, l.s->py, l.s->qy, l.s->dxdy, l.s->dir, [&](int, int x, double d) { *ce++ = {x, float(d)}; });
+            }
+        if (ce == cb) continue;
+        // Each segment puts its cells left to right, so a row of two segments is two sorted runs: merged with
+        // ties to the first, they come out as sparse_runs' (stable) insertion sort leaves them.
+        if (kStableSmallSort && runs == 2 && ce - cb <= 16 && mid > cb && mid < ce && mid->x < mid[-1].x) {
+            const long na = mid - cb;
+            std::copy(cb, mid, tmp);
+            Cell *a = tmp, *ae = tmp + na, *b = mid, *o = cb;
+            while (a < ae && b < ce) *o++ = b->x < a->x ? *b++ : *a++;
+            while (a < ae) *o++ = *a++;
+        }
+        const int y = pl.y0 + r;
+        sparse_runs(cb, ce, W, pl.rule, [&](i32 x0, i32 x1, float a) { f(y, x0, x1, a); });
+    }
 }
 
 // Pixel coverage of A ∩ B is unknown from the two coverages alone; it lies in [max(0, a+b−1), min(a, b)].
@@ -1211,21 +1468,80 @@ void Canvas::drain() {
     static const bool tr = getenv("PARROCHA_TRAZA") != nullptr;
     const double dt0 = tr ? now() : 0;
     std::vector<SpanMask> masks(n);
+    // Sparse fills without a clip keep only their plan (their edges) here and are rasterised by the painting bands
+    // below, each band its own rows: the same spans, but no mask per fill (a thousand page-long strokes made
+    // ~40 MB of masks, written once and read once, most of the time their page faults).
+    static const bool noplan = getenv("PARROCHA_NOBANDRASTER") != nullptr;
+    std::vector<SparsePlan> plans(noplan ? 0 : n);
+    RowGrid grid;  // where the bands' row chunks start (built below, before any fill is planned)
     auto one = [&](size_t i) {
-        SpanMask m = rasterize(q[i].p, q[i].rule, w, h);
+        SpanMask m = rasterize_plan(q[i].p, q[i].rule, w, h, noplan || q[i].clip ? nullptr : &plans[i], &grid);
         masks[i] = q[i].clip && !m.empty() ? intersect(m, *q[i].clip) : std::move(m);
     };
-    unsigned nt = std::min<unsigned>({cpu_count(), 32u, unsigned(n)});
-    if (nt <= 1) {
-        for (size_t i = 0; i < n; i++) one(i);
-    } else {
-        std::atomic<size_t> next{0};
-        Pool::get().parallel_for(int(nt), [&](int) {
-            for (size_t i; (i = next.fetch_add(1)) < n;) one(i);
-        });
+    auto planned = [&](size_t k) { return !plans.empty() && plans[k].on; };
+    // Rows [ya, yb) of fill k: its mask's, or rasterised now from its plan into this thread's scratch (valid until
+    // the next call).
+    struct Rows {
+        const Span *sp;
+        const u32 *row;
+        int y0, h;
+        std::span<const Span> at(int y) const {
+            const int r = y - y0;
+            return {sp + row[size_t(r)], sp + row[size_t(r) + 1]};
+        }
+    };
+    auto rows_of = [&](size_t k, int ya, int yb) -> Rows {
+        if (!planned(k)) {
+            const SpanMask &m = masks[k];
+            return {m.spans.data(), m.row.data(), m.y0, m.h};
+        }
+        thread_local std::vector<Span> sp;
+        thread_local std::vector<u32> row;
+        sp.clear();
+        plan_rows(plans[k], ya, yb, sp, row);
+        return {sp.data(), row.data(), ya, yb - ya};
+    };
+    auto y0_of = [&](size_t k) { return planned(k) ? plans[k].y0 : masks[k].y0; };
+    auto h_of = [&](size_t k) { return planned(k) ? plans[k].h : masks[k].h; };
+    // Rasterising (or planning) the fills and painting the bands are one parallel job: a worker takes fills
+    // first, then bands, waiting only on a fill not yet done (they are taken in order). One wake-up of the
+    // workers, not two, and no idle gap between the phases.
+    // A few small fills (a run of short ones ended by something else) are done here: waking the workers costs more.
+    // Work: pixels of the fills' boxes (on the canvas) and their points.
+    double work = 0;
+    for (size_t i = 0; i < n && work < 65536; i++) {
+        const Rect &b = q[i].p.bbox;
+        const double rows = std::fmin(b.y1, double(h)) - std::fmax(b.y0, 0.0), cols = std::fmin(b.x1, double(w)) - std::fmax(b.x0, 0.0);
+        work += (rows > 0 && cols > 0 ? (rows + 1) * (cols + 2) : 0.0) + 16 * double(q[i].p.pts.size());
     }
-    const double dt1 = tr ? now() : 0;
-    struct DT { bool on; double t0, t1; size_t n; ~DT() { if (on) fprintf(stderr, "drain %zu fills: raster %.4fs, paint %.4fs\n", n, t1 - t0, now() - t1); } } dtr{tr, dt0, dt1, n};
+    static const bool no_serial = getenv("PARROCHA_NOSERIALDRAIN") != nullptr;
+    const unsigned nt = work < 65536 && !no_serial ? 1u : std::min<unsigned>({cpu_count(), 32u, unsigned(n)});
+    // Bands of rows painted as one job each, and chunks of CH rows within a band (see band).
+    constexpr int CH = 16;
+    const int nb = nt <= 1 ? 1 : int(nt) * 4;
+    auto band_y = [&](int k) { return int(i64(h) * k / nb); };
+    if (!plans.empty()) {
+        for (int k = 0; k < nb; k++)
+            for (int c = band_y(k); c < band_y(k + 1); c += CH) grid.at.push_back(c);
+        grid.build(h);
+    }
+    std::atomic<size_t> next{0};
+    std::unique_ptr<std::atomic<bool>[]> ready(new std::atomic<bool>[n]);
+    for (size_t i = 0; i < n; i++) ready[i].store(false, std::memory_order_relaxed);
+    auto prepare = [&] {
+        for (size_t i; (i = next.fetch_add(1)) < n;) {
+            one(i);
+            ready[i].store(true, std::memory_order_release);
+            ready[i].notify_all();
+        }
+    };
+    // A fill still being rasterised is waited for asleep after a short spin: its worker may have been preempted
+    // (the machine is shared), and spinning or yielding workers would keep it off the cores.
+    auto wait = [&](size_t k) {
+        for (int spins = 0; !ready[k].load(std::memory_order_acquire); spins++)
+            if (spins > 256) ready[k].wait(false, std::memory_order_acquire);
+    };
+    struct DT { bool on; double t0; size_t n; ~DT() { if (on) fprintf(stderr, "drain %zu fills: %.4fs\n", n, now() - t0); } } dtr{tr, dt0, n};
     // Paint in queue order; rows are independent, so row bands paint in parallel with the same result.
     // Consecutive fills of one colour paint together: where their coverages at a pixel add up to at most 1 they
     // cannot overlap there, so their ink adds (Σ c·α, exact for shapes that only touch, with no seam where
@@ -1234,28 +1550,33 @@ void Canvas::drain() {
     std::vector<size_t> run_end(n);
     for (size_t i = n; i-- > 0;)
         run_end[i] = i + 1 < n && !noseam && std::memcmp(q[i].c, q[i + 1].c, sizeof q[i].c) == 0 ? run_end[i + 1] : i + 1;
+    // A run's inks are blended straight into an opaque canvas (paint_row's arithmetic, no spans).
+    static const bool noink = getenv("PARROCHA_NOINKROW") != nullptr || getenv("PARROCHA_NOPAINT") != nullptr;
+    const bool direct = !noink && alpha.empty() && !knockout;
     auto band = [&](int ya, int yb) {
         std::vector<float> sc, sa, pr;  // per row: Σ coverage, Σ coverage·alpha, Π(1 − coverage·alpha)
+        std::vector<float> inkb;
         std::vector<i32> cx0, cx1, ctouch;
         std::vector<Span> out;
         for (size_t i = 0; i < n;) {
             const size_t j = run_end[i];
             if (j - i == 1) {
-                const SpanMask &m = masks[i];
-                int a = std::max(ya, m.y0), b = std::min(yb, m.y0 + m.h);
-                for (int y = a; y < b; y++) paint_row(y, m.at_row(y), q[i].c, q[i].a);
+                wait(i);
+                int a = std::max(ya, y0_of(i)), b = std::min(yb, y0_of(i) + h_of(i));
+                if (b > a) {
+                    const Rows m = rows_of(i, a, b);
+                    for (int y = a; y < b; y++) paint_row(y, m.at(y), q[i].c, q[i].a);
+                }
                 i = j;
                 continue;
             }
-            int a = yb, b = ya;
-            for (size_t k = i; k < j; k++) {
-                a = std::min(a, std::max(ya, masks[k].y0));
-                b = std::max(b, std::min(yb, masks[k].y0 + masks[k].h));
-            }
+            // The whole band (rows no fill touches are skipped below): waiting for every fill of the run to
+            // find its rows would hold the band until the last fill is rasterised.
+            const int a = ya, b = yb;
             // Mask-major over chunks of rows: each mask's rows are read in order (per row, every mask of the
             // run would otherwise be visited, one cache miss each); per pixel the fills still add in queue order.
-            constexpr int CH = 16;
             if (sc.empty()) {
+                if (direct) inkb.resize(size_t(w));
                 sc.assign(size_t(w) * CH, 0.f), sa.assign(size_t(w) * CH, 0.f), pr.assign(size_t(w) * CH, 1.f);
                 cx0.assign(CH, 0), cx1.assign(CH, 0), ctouch.assign(CH, 0);
             }
@@ -1263,31 +1584,113 @@ void Canvas::drain() {
                 const int c1 = std::min(b, c0 + CH);
                 for (int r = 0; r < c1 - c0; r++) cx0[size_t(r)] = w, cx1[size_t(r)] = 0, ctouch[size_t(r)] = 0;
                 for (size_t k = i; k < j; k++) {
-                    const SpanMask &m = masks[k];
-                    const int ra = std::max(c0, m.y0), rb = std::min(c1, m.y0 + m.h);
+                    wait(k);
+                    const int ra = std::max(c0, y0_of(k)), rb = std::min(c1, y0_of(k) + h_of(k));
+                    if (rb <= ra) continue;
                     const float ga = q[k].a;
+                    auto add = [&](size_t r, i32 x0, i32 x1, float c) {
+                        float *scr = sc.data() + r * size_t(w), *sar = sa.data() + r * size_t(w), *prr = pr.data() + r * size_t(w);
+                        cx0[r] = std::min(cx0[r], x0);
+                        cx1[r] = std::max(cx1[r], x1);
+                        const float ca = c * ga;
+                        for (i32 x = x0; x < x1; x++) {
+                            scr[x] += c;
+                            sar[x] += ca;
+                            prr[x] *= 1.f - ca;
+                        }
+                    };
+                    if (planned(k)) {
+                        // Straight from the plan's rows: no spans stored (a row counts once, at its first run).
+                        int last = -1;
+                        plan_runs(plans[k], ra, rb, [&](int y, i32 x0, i32 x1, float c) {
+                            const size_t r = size_t(y - c0);
+                            if (y != last) ctouch[r]++, last = y;
+                            add(r, x0, x1, c);
+                        });
+                        continue;
+                    }
+                    const Rows m = rows_of(k, ra, rb);
                     for (int y = ra; y < rb; y++) {
-                        auto row = m.at_row(y);
+                        auto row = m.at(y);
                         if (row.empty()) continue;
                         const size_t r = size_t(y - c0);
                         ctouch[r]++;
-                        float *scr = sc.data() + r * size_t(w), *sar = sa.data() + r * size_t(w), *prr = pr.data() + r * size_t(w);
-                        for (const Span &sp : row) {
-                            cx0[r] = std::min(cx0[r], sp.x0);
-                            cx1[r] = std::max(cx1[r], sp.x1);
-                            const float c = sp.a, ca = c * ga;
-                            for (i32 x = sp.x0; x < sp.x1; x++) {
-                                scr[x] += c;
-                                sar[x] += ca;
-                                prr[x] *= 1.f - ca;
-                            }
-                        }
+                        for (const Span &sp : row) add(r, sp.x0, sp.x1, sp.a);
                     }
                 }
                 for (int y = c0; y < c1; y++) {
                     const size_t r = size_t(y - c0);
                     if (ctouch[r] == 0) continue;
                     float *scr = sc.data() + r * size_t(w), *sar = sa.data() + r * size_t(w), *prr = pr.data() + r * size_t(w);
+                    if (direct) {
+                        // What paint_row does with these one-pixel spans, pixel by pixel: the deferred run is
+                        // written where the row is painted (the larger side left of it stays deferred), then
+                        // each pixel blends its ink.
+                        Deferred &d = def_[size_t(y)];
+                        if (d.x1 > d.x0 && cx0[r] < d.x1 && cx1[r] > d.x0) {
+                            const i32 oa = std::max(cx0[r], d.x0), ob = std::min(cx1[r], d.x1);
+                            materialize(y, oa, ob);
+                            if (oa - d.x0 >= d.x1 - ob) {
+                                materialize(y, ob, d.x1);
+                                d.x1 = oa;
+                            } else {
+                                materialize(y, d.x0, oa);
+                                d.x0 = ob;
+                            }
+                        }
+                        const float *col = q[i].c;
+                        const i32 x0 = cx0[r], nx = cx1[r] - x0;
+                        // Inks first (no ink: 0, which leaves the pixel as it is), the accumulators reset.
+                        float *ib = inkb.data();
+                        for (i32 t = 0; t < nx; t++) {
+                            const i32 x = x0 + t;
+                            const float c = scr[x];
+                            const float ink = c <= 1.0001f ? std::min(1.f, sar[x]) : 1.f - prr[x];
+                            ib[t] = ink > 0.f ? std::min(ink, 1.f) : 0.f;
+                            scr[x] = 0.f;
+                            sar[x] = 0.f;
+                            prr[x] = 1.f;
+                        }
+                        float *p = rgb.data() + (size_t(y) * size_t(w) + size_t(x0)) * 3;
+                        i32 t = 0;
+#if defined(__AVX2__)
+                        // Eight pixels (24 floats) at a time: each ink spread over its pixel's 3 channels.
+                        {
+                            const __m256i i0 = _mm256_setr_epi32(0, 0, 0, 1, 1, 1, 2, 2), i1 = _mm256_setr_epi32(2, 3, 3, 3, 4, 4, 4, 5),
+                                          i2 = _mm256_setr_epi32(5, 5, 6, 6, 6, 7, 7, 7);
+                            const __m256 c0 = _mm256_setr_ps(col[0], col[1], col[2], col[0], col[1], col[2], col[0], col[1]),
+                                         c1 = _mm256_setr_ps(col[2], col[0], col[1], col[2], col[0], col[1], col[2], col[0]),
+                                         c2 = _mm256_setr_ps(col[1], col[2], col[0], col[1], col[2], col[0], col[1], col[2]);
+                            const __m256 solid = _mm256_set1_ps(SOLID);
+                            auto blend = [&](float *at, __m256 c, __m256 k) {
+                                const __m256 v = _mm256_loadu_ps(at);
+                                const __m256 o = _mm256_add_ps(v, _mm256_mul_ps(_mm256_sub_ps(c, v), k));
+                                _mm256_storeu_ps(at, _mm256_blendv_ps(o, c, _mm256_cmp_ps(k, solid, _CMP_GE_OQ)));
+                            };
+                            for (; t + 8 <= nx; t += 8) {
+                                const __m256 k = _mm256_loadu_ps(ib + t);
+                                float *at = p + size_t(t) * 3;
+                                blend(at, c0, _mm256_permutevar8x32_ps(k, i0));
+                                blend(at + 8, c1, _mm256_permutevar8x32_ps(k, i1));
+                                blend(at + 16, c2, _mm256_permutevar8x32_ps(k, i2));
+                            }
+                        }
+#endif
+                        for (; t < nx; t++) {
+                            const float ink = ib[t];
+                            float *px = p + size_t(t) * 3;
+                            if (ink >= SOLID) {
+                                px[0] = col[0];
+                                px[1] = col[1];
+                                px[2] = col[2];
+                            } else {
+                                px[0] += (col[0] - px[0]) * ink;
+                                px[1] += (col[1] - px[1]) * ink;
+                                px[2] += (col[2] - px[2]) * ink;
+                            }
+                        }
+                        continue;
+                    }
                     out.clear();
                     for (i32 x = cx0[r]; x < cx1[r]; x++) {
                         const float c = scr[x];
@@ -1307,13 +1710,14 @@ void Canvas::drain() {
         }
     };
     if (nt <= 1) {
+        prepare();
         band(0, h);
         return;
     }
-    const int nb = int(nt) * 4;
     std::atomic<int> nextb{0};
     Pool::get().parallel_for(int(nt), [&](int) {
-        for (int k; (k = nextb.fetch_add(1)) < nb;) band(int(i64(h) * k / nb), int(i64(h) * (k + 1) / nb));
+        prepare();
+        for (int k; (k = nextb.fetch_add(1)) < nb;) band(band_y(k), band_y(k + 1));
     });
 }
 

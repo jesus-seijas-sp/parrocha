@@ -94,6 +94,14 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   Consecutive fills of one colour paint together: where their coverages at a pixel add up to at most 1 they
   cannot overlap there, so their ink adds instead of compositing, and shapes that only touch leave no seam
   where their anti-aliased edges meet (`PARROCHA_NOSEAMLESS=1` composites each fill on its own).
+  Queued fills are rasterised and painted in one parallel job over row bands. A fill that takes the sparse
+  walk and has no clip keeps only its edges, with x checkpoints where the bands' row chunks start: each band
+  produces that fill's rows itself, the same cells in the same order as the whole walk, and adds them straight
+  to the run's per-pixel sums, with no span mask per fill (a thousand page-long dashed strokes made ~40 MB of
+  them; `PARROCHA_NOBANDRASTER=1` keeps the masks). A run's inks are blended into an opaque canvas pixel by
+  pixel, eight at a time with AVX2, instead of through one-pixel spans (`PARROCHA_NOINKROW=1`: spans). A queue
+  of a few small fills (under 64k pixels of boxes) is drained without waking the workers
+  (`PARROCHA_NOSERIALDRAIN=1`: on the pool).
 - **Nested clips**: a page made of many nested clips, each followed by an opaque fill, is point-sampled: each
   sample takes the colour of the last fill before the clip that removes it (`PARROCHA_NONESTED=1` draws it
   normally). The clips are replayed in parallel row bands. A convex clip is not binned into the bands: each band
@@ -155,7 +163,9 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   `M_TOP_PAD`; also off with `PARROCHA_MALLOC_DEFAULT=1`): every growth of a thread's heap holds the lock that
   page faults wait on, and a thousand strokes rasterised in parallel otherwise grew them hundreds of times.
   The tool starts its worker threads before opening the file rather than at the page's first parallel job
-  (`PARROCHA_NOPOOLWARM=1`: on first use).
+  (`PARROCHA_NOPOOLWARM=1`: on first use). Each worker makes its first allocation when it starts: glibc gives
+  a thread its own heap on first use, and that mmap and mprotect held a page's first parallel job up to a
+  millisecond (`PARROCHA_NOARENAWARM=1`: in the first job).
 
 ## Level of detail
 

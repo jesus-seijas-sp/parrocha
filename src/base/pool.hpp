@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdlib>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -73,6 +74,17 @@ private:
     void loop(int id) {
         in_worker() = true;
         tune_thread();
+        // The worker's first allocation now, not in its first job: glibc gives each thread its own heap on first
+        // use (an mmap and an mprotect, which hold the lock every page fault waits on), and a page's first
+        // parallel job had a few workers stalled ~1 ms on it while the others waited for their items.
+        // PARROCHA_NOARENAWARM: on first use.
+        static const bool no_arena_warm = getenv("PARROCHA_NOARENAWARM") != nullptr;
+        if (!no_arena_warm) {
+            static void *volatile sink = nullptr;
+            void *b = ::operator new(64);
+            sink = b;
+            ::operator delete(b);
+        }
         u64_t seen = 0;
         for (;;) {
             const std::function<void(int)> *job;
