@@ -123,6 +123,12 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   level where a cell is smaller than a pixel, below which a cell contributes its exact average colour.
   When a pattern's step is a whole number of device pixels on both axes (no rotation or shear), one period of
   pixels is sampled and repeated (`PARROCHA_NOPATPERIOD=1` turns it off).
+  In deep zooms, where a few huge cells are drawn straight onto the page, cells whose box misses the filled
+  area are not run at all (`PARROCHA_NOCELLCULL=1` runs them).
+- **Rasterisation**: a path whose every subpath is clear of the window (its box, or one of its edges' lines,
+  keeps it over a pixel away), or all but one convex subpath that holds the whole window, gets its empty or full
+  mask without walking its rows: the same mask, for huge shapes off or around the page (`PARROCHA_NOOFFBOX=1`
+  walks them).
   Forms and patterns too small to see are drawn once per size and reused.
 - **Memory**: on glibc the command-line tool keeps freed blocks in the heap (mmap threshold 32 MiB, trim
   threshold 1 GiB), so the canvases, textures and masks of one page reuse each other's pages instead of

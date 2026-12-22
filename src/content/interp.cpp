@@ -1399,10 +1399,12 @@ struct PatternCtx {
         std::vector<Rect> sub_bb;  // per subpath: a point outside one gets no winding from it
         bool rectset = false;      // the op's area is exactly the union of `rects` (half-open)
         std::vector<Rect> rects;
+        Rect hole{0, 0, 0, 0};     // rectset: a box (half-open) that meets none of `rects`; empty if none
     };
     // What the sampler reads of a SampOp, packed (the ops of a node are contiguous, in the same order).
     struct SampHot {
         Rect b;                // o.p.bbox
+        Rect hole;             // rectset: its hole
         const Rect *rects;     // rectset: its rectangles
         const SampOp *op;      // the rest, for the polygons
         float col[4];          // the constant colour, alpha 1
@@ -2384,6 +2386,7 @@ private:
                     }
                 }
             }
+            if (so.rectset) so.hole = rectset_hole(so.rects, so.p.bbox);
             // One axis-aligned rectangle: the bbox test alone is exact (half-open edges as poly_inside).
             if (so.p.subpaths() == 1 && (so.p.pts.size() == 4 || (so.p.pts.size() == 5 && so.p.pts[4].x == so.p.pts[0].x && so.p.pts[4].y == so.p.pts[0].y))) {
                 bool r = true;
@@ -2402,12 +2405,36 @@ private:
         }
         n.hot.reserve(n.ops.size());
         for (const auto &so : n.ops)
-            n.hot.push_back({so.p.bbox, so.rects.data(), &so, {so.col[0], so.col[1], so.col[2], 1.f}, so.child, u32(so.rects.size()),
+            n.hot.push_back({so.p.bbox, so.hole, so.rects.data(), &so, {so.col[0], so.col[1], so.col[2], 1.f}, so.child, u32(so.rects.size()),
                              so.rect ? PatternCtx::SampHot::RectOp : so.rectset ? PatternCtx::SampHot::RectSet : PatternCtx::SampHot::Poly});
         int idx = int(pc_->samp.size());
         pc_->samp.push_back(std::move(n));
         pc_->samp_idx[key] = idx;
         return idx;
+    }
+    // The largest cell of the grid of the rectangles' edges (within `bb`) that no rectangle covers: every rectangle
+    // edge is a grid line, so each cell is wholly in one rectangle or in none, and a point or box inside the hole
+    // (half-open) is in none and touches none. A stroked frame's hole is its whole inside, where most samples
+    // land: one test instead of one per rectangle.
+    static Rect rectset_hole(const std::vector<Rect> &rs, const Rect &bb) {
+        std::vector<double> gx{bb.x0, bb.x1}, gy{bb.y0, bb.y1};
+        for (const Rect &r : rs) { gx.push_back(r.x0); gx.push_back(r.x1); gy.push_back(r.y0); gy.push_back(r.y1); }
+        std::sort(gx.begin(), gx.end()); gx.erase(std::unique(gx.begin(), gx.end()), gx.end());
+        std::sort(gy.begin(), gy.end()); gy.erase(std::unique(gy.begin(), gy.end()), gy.end());
+        Rect best{0, 0, 0, 0};
+        if (gx.size() * gy.size() * rs.size() > 20000) return best;  // a hint only: not worth a long search
+        double best_a = 0;
+        for (size_t j = 0; j + 1 < gy.size(); j++)
+            for (size_t i = 0; i + 1 < gx.size(); i++) {
+                const Rect c{gx[i], gy[j], gx[i + 1], gy[j + 1]};
+                const double a = (c.x1 - c.x0) * (c.y1 - c.y0);
+                if (!(a > best_a)) continue;
+                bool hit = false;
+                for (const Rect &r : rs)
+                    if (c.x0 < r.x1 && r.x0 < c.x1 && c.y0 < r.y1 && r.y0 < c.y1) { hit = true; break; }
+                if (!hit) { best = c; best_a = a; }
+            }
+        return best;
     }
     // Below this many device pixels a nested cell is its mean colour (the threshold of referencia.py's babel,
     // 0.6 cells per pixel, as kret, BoquitaPDF, Quijote and PDFinitivo also use).
@@ -2572,8 +2599,11 @@ private:
             if (o.kind == PatternCtx::SampHot::RectOp) {
                 in = in_rect4(o.b, u, v) & live;
             } else if (o.kind == PatternCtx::SampHot::RectSet) {
-                for (u32 r = 0; r < o.nrects && (in & live) != live; r++) in |= in_rect4(o.rects[r], u, v);
-                in &= live;
+                // The rectangles lie in the bbox and miss the hole: only lanes in the one and out of the other can
+                // be in a rectangle.
+                const int cand = in_rect4(o.b, u, v) & ~in_rect4(o.hole, u, v) & live;
+                for (u32 r = 0; r < o.nrects && (in & cand) != cand; r++) in |= in_rect4(o.rects[r], u, v);
+                in &= cand;
             } else {
                 if (!stored) { _mm256_store_pd(us, u); _mm256_store_pd(vs, v); stored = true; }
                 for (int i = 0; i < 4; i++)
@@ -2600,59 +2630,74 @@ private:
         for (int i = 0; i < 4; i++)
             if (all >> i & 1) out[i] = acc[i];
     }
-    // samp_uniform with the quad's corners in the lanes of qx, qy.
+    // samp_uniform with the quad's corners in the lanes of qx, qy: the same steps, the descent as a loop.
     bool samp_uniform4(int n, __m256d qx, __m256d qy, double pix, int depth, float out[4], SampPath *st) const {
-        const auto &N = pc_->samp[size_t(n)];
-        const double sx = cell_floor(_mm256_cvtsd_f64(qx) - N.bx0, N.xs, N.ixs) * N.xs, sy = cell_floor(_mm256_cvtsd_f64(qy) - N.by0, N.ys, N.iys) * N.ys;
-        qx = _mm256_sub_pd(qx, _mm256_set1_pd(sx));
-        qy = _mm256_sub_pd(qy, _mm256_set1_pd(sy));
-        // {x0, y0}, {x1, y1}: the quad's box.
-        const __m256d a = _mm256_unpacklo_pd(qx, qy), b = _mm256_unpackhi_pd(qx, qy);
-        const __m256d mn = _mm256_min_pd(a, b), mx = _mm256_max_pd(a, b);
-        const __m128d lo = _mm_min_pd(_mm256_castpd256_pd128(mn), _mm256_extractf128_pd(mn, 1));
-        const __m128d hi = _mm_max_pd(_mm256_castpd256_pd128(mx), _mm256_extractf128_pd(mx, 1));
-        const __m256d lohi = _mm256_set_m128d(hi, lo), hilo = _mm256_set_m128d(lo, hi);
         auto lt = [](__m256d p, const double *r) { return _mm256_movemask_pd(_mm256_cmp_pd(p, _mm256_loadu_pd(r), _CMP_LT_OQ)); };
-        // Against a box {x0, y0, x1, y1}: low corner >= its low and high corner < its high: inside; the high corner
-        // >= its low and the low corner < its high: they touch.
-        const Rect cell{N.bx0, N.by0, N.bx0 + N.xs, N.by0 + N.ys};
-        if (lt(lohi, &cell.x0) != 0xC) return false;
-        for (size_t k = N.hot.size(); k-- > 0;) {
-            const auto &o = N.hot[k];
-            if (lt(hilo, &o.b.x0) != 0xC) continue;  // misses this op entirely
-            if (o.kind == PatternCtx::SampHot::RectSet) {
-                // The rectangles are disjoint (runs of a grid): a quad touching one it is not inside is inside none.
-                u32 r = 0;
-                while (r < o.nrects && lt(hilo, &o.rects[r].x0) != 0xC) r++;
-                if (r == o.nrects) continue;
-                if (lt(lohi, &o.rects[r].x0) != 0xC) return false;
-                if (o.child >= 0) return false;  // a pattern-filled rectangle set: leave it to the samples
-                _mm_storeu_ps(out, _mm_loadu_ps(o.col));
+        // A result inside a child counts only if opaque (else the ops below it show); at the first level it stands.
+        bool nested = false;
+        for (;;) {
+            const auto &N = pc_->samp[size_t(n)];
+            const double sx = cell_floor(_mm256_cvtsd_f64(qx) - N.bx0, N.xs, N.ixs) * N.xs, sy = cell_floor(_mm256_cvtsd_f64(qy) - N.by0, N.ys, N.iys) * N.ys;
+            qx = _mm256_sub_pd(qx, _mm256_set1_pd(sx));
+            qy = _mm256_sub_pd(qy, _mm256_set1_pd(sy));
+            // {x0, y0}, {x1, y1}: the quad's box.
+            const __m256d a = _mm256_unpacklo_pd(qx, qy), b = _mm256_unpackhi_pd(qx, qy);
+            const __m256d mn = _mm256_min_pd(a, b), mx = _mm256_max_pd(a, b);
+            const __m128d lo = _mm_min_pd(_mm256_castpd256_pd128(mn), _mm256_extractf128_pd(mn, 1));
+            const __m128d hi = _mm_max_pd(_mm256_castpd256_pd128(mx), _mm256_extractf128_pd(mx, 1));
+            const __m256d lohi = _mm256_set_m128d(hi, lo), hilo = _mm256_set_m128d(lo, hi);
+            // Against a box {x0, y0, x1, y1}: low corner >= its low and high corner < its high: inside; the high
+            // corner >= its low and the low corner < its high: they touch.
+            const Rect cell{N.bx0, N.by0, N.bx0 + N.xs, N.by0 + N.ys};
+            if (lt(lohi, &cell.x0) != 0xC) return false;
+            const PatternCtx::SampHot *o = nullptr;
+            for (size_t k = N.hot.size(); k-- > 0;) {
+                const auto &h = N.hot[k];
+                if (lt(hilo, &h.b.x0) != 0xC) continue;  // misses this op entirely
+                if (h.kind == PatternCtx::SampHot::RectSet) {
+                    if (lt(lohi, &h.hole.x0) == 0xC) continue;  // inside the hole: touches no rectangle
+                    // The rectangles are disjoint (runs of a grid): a quad touching one it is not inside is inside none.
+                    u32 r = 0;
+                    while (r < h.nrects && lt(hilo, &h.rects[r].x0) != 0xC) r++;
+                    if (r == h.nrects) continue;
+                    if (lt(lohi, &h.rects[r].x0) != 0xC) return false;
+                    if (h.child >= 0) return false;  // a pattern-filled rectangle set: leave it to the samples
+                    _mm_storeu_ps(out, _mm_loadu_ps(h.col));
+                    return true;
+                }
+                if (h.kind == PatternCtx::SampHot::Poly) {
+                    const double x0 = _mm_cvtsd_f64(lo), y0 = _mm_cvtsd_f64(_mm_unpackhi_pd(lo, lo)), x1 = _mm_cvtsd_f64(hi), y1 = _mm_cvtsd_f64(_mm_unpackhi_pd(hi, hi));
+                    for (const Rect &r : h.op->sub_bb)
+                        if (!(x1 < r.x0 || x0 > r.x1 || y1 < r.y0 || y0 > r.y1)) return false;
+                    continue;
+                }
+                if (lt(lohi, &h.b.x0) != 0xC) return false;  // partly covered
+                o = &h;
+                break;
+            }
+            if (!o) {
+                _mm_storeu_ps(out, _mm_setzero_ps());  // no op here: transparent
+                return !nested;
+            }
+            if (o->child < 0) {
+                _mm_storeu_ps(out, _mm_loadu_ps(o->col));
                 return true;
             }
-            if (o.kind == PatternCtx::SampHot::Poly) {
-                const double x0 = _mm_cvtsd_f64(lo), y0 = _mm_cvtsd_f64(_mm_unpackhi_pd(lo, lo)), x1 = _mm_cvtsd_f64(hi), y1 = _mm_cvtsd_f64(_mm_unpackhi_pd(hi, hi));
-                for (const Rect &r : o.op->sub_bb)
-                    if (!(x1 < r.x0 || x0 > r.x1 || y1 < r.y0 || y0 > r.y1)) return false;
-                continue;
-            }
-            if (lt(lohi, &o.b.x0) != 0xC) return false;  // partly covered
-            if (o.child < 0) {
-                _mm_storeu_ps(out, _mm_loadu_ps(o.col));
-                return true;
-            }
-            const auto &C = pc_->samp[size_t(o.child)];
+            const auto &C = pc_->samp[size_t(o->child)];
             const double cpix = pix * C.inv_ex;
             if (depth > 96 || !(std::max(C.xs, C.ys) >= samp_lod() * cpix)) {
                 _mm_storeu_ps(out, _mm_loadu_ps(C.avg.data()));
                 return !(out[3] < 0.99999f);  // else a see-through child: the ops below show
             }
-            if (st && st->n < 100) st->lv[st->n++] = {sx, sy, o.child, cpix};
-            return samp_uniform4(o.child, affine4(C.inv.a, C.inv.c, C.inv.e, qx, qy), affine4(C.inv.b, C.inv.d, C.inv.f, qx, qy), cpix, depth + 1, out, st) &&
-                   !(out[3] < 0.99999f);
+            if (st && st->n < 100) st->lv[st->n++] = {sx, sy, o->child, cpix};
+            const __m256d cx = affine4(C.inv.a, C.inv.c, C.inv.e, qx, qy), cy = affine4(C.inv.b, C.inv.d, C.inv.f, qx, qy);
+            qx = cx;
+            qy = cy;
+            n = o->child;
+            pix = cpix;
+            depth++;
+            nested = true;
         }
-        _mm_storeu_ps(out, _mm_setzero_ps());  // no op here: transparent
-        return true;
     }
 #endif
 
@@ -2833,6 +2878,19 @@ private:
         return a;
     }
 
+    // Whether the device box of a pattern cell's BBox under `cell`, widened by a pixel, is clear of the pixel box
+    // [x0, x1) × [y0, y1). False when unsure (non-finite coordinates).
+    static bool cell_misses(const Mat &cell, const double bb[4], int x0, int y0, int x1, int y1) {
+        double cx0 = 1e300, cy0 = 1e300, cx1 = -1e300, cy1 = -1e300;
+        for (Pt c : {Pt{bb[0], bb[1]}, Pt{bb[2], bb[1]}, Pt{bb[0], bb[3]}, Pt{bb[2], bb[3]}}) {
+            const Pt q = cell.apply(c);
+            if (!std::isfinite(q.x) || !std::isfinite(q.y)) return false;
+            cx0 = std::min(cx0, q.x); cx1 = std::max(cx1, q.x);
+            cy0 = std::min(cy0, q.y); cy1 = std::max(cy1, q.y);
+        }
+        return cx1 + 1 < x0 || cx0 - 1 > x1 || cy1 + 1 < y0 || cy0 - 1 > y1;
+    }
+    static inline const bool no_cull_ = getenv("PARROCHA_NOCELLCULL") != nullptr;
     // Paints mask `m` with the tiling pattern `pat`.
     Result<bool> paint_pattern(const SpanMask &m, const Obj &pat, float ga) {
         if (m.empty()) return true;
@@ -2922,6 +2980,10 @@ private:
                         for (double ky = ky0; ky <= ky1; ky++)
                             for (double kx = kx0; kx <= kx1; kx++) {
                                 Mat cell = Mat{1, 0, 0, 1, kx * pi.xstep, ky * pi.ystep}.then(pi.m);
+                                // Everything a cell paints is clipped to its BBox: a cell whose BBox (one pixel wider
+                                // for antialiasing) misses the filled area's box paints nothing. At deep zooms most of
+                                // the widened grid is off the page, and each cell costs a run of its content.
+                                if (!no_cull_ && cell_misses(cell, pi.bbox, bx0, by0, bx1, by1)) continue;
                                 Interp sub(doc_, cv_, pc_, cell);
                                 double bb[4] = {pi.bbox[0], pi.bbox[1], pi.bbox[2], pi.bbox[3]};
                                 (void)sub.run_tile(Bytes{data->data(), data->size()}, rr, cell, bb, clip0);
@@ -3077,7 +3139,8 @@ private:
                 if (tr_samp) fprintf(stderr, "pattern sampler: period %dx%d px, shade %.3fs, uniform %llu px, sampled %llu px\n", px, py, now() - tp0, (unsigned long long)uni_hits.load(), (unsigned long long)uni_miss.load());
                 return true;
             }
-            cv_.paint_shader(m, shader, ga, g().clip.get());
+            // A sampled pixel costs a few hundred ns: spread even small areas over the workers.
+            cv_.paint_shader(m, shader, ga, g().clip.get(), 1024);
             if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "pattern sampler: shade %.3fs, uniform %llu px, sampled %llu px\n", now() - tp0, (unsigned long long)uni_hits.load(), (unsigned long long)uni_miss.load());
             return true;
         }
