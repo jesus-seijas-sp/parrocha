@@ -183,11 +183,20 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   A pixel whose footprint is not one colour is box-filtered: the exact area-weighted colour over the pixel's
   footprint. The footprint is cut by the cells and rectangles it crosses. Children larger than a quarter pixel
   (`PARROCHA_SAMPCUT`) are followed, and cells below the sampling level of detail are read from a 32×32
-  summed-area table of the cell over 4 strips of each piece (`PARROCHA_SAMPSTRIPS`). On a deep nested zoom this
+  summed-area table of the cell over 8 strips of each piece (`PARROCHA_SAMPSTRIPS`; 4, `PARROCHA_SAMPFINESTRIPS`,
+  in the fills and table cells of the fine tables below): a strip is the box of its width at mid-height, so its
+  slanted sides are steps (babel p1 at 1008 px: 0.41 with 4, 0.28 with 8, 0.24 with 16). On a deep nested zoom this
   is about 4× closer to an exact render than the 16 point samples and costs 2–2.5× the pattern's time, so,
   speed first, it is used where its cost is bounded: periodic fills (one period of pixels is shaded and
   repeated) and fills of up to 16,384 pixels (`PARROCHA_SAMPAREAPX`; 0: every fill). Larger non-periodic fills,
-  such as a rotated far zoom, take the 16 samples. Pixels with polygon ops or see-through children keep the
+  such as a rotated far zoom, take the 16 samples, unless fine tables cover them: most of the filter's cost is
+  in cells a few pixels across, so cells between the level of detail and 20 px (`PARROCHA_SAMPFINE`; 0: none)
+  get, before the fill is shaded, a table of about 8 cells per pixel (`PARROCHA_SAMPFINET`), each the exact
+  box integral of the cell's content, and the table convolved with the fill's pixel footprint (the footprint
+  is the same for every pixel of an affine fill): a pixel whose footprint reaches such a cell whole takes the
+  footprint's mean, interpolated between grid points, and one cut by the ops above integrates the table row
+  by row (`PARROCHA_NOSAMPCONV=1`: always row by row). On babel's zoom (page 2) that is the filter's quality,
+  dif 1.27 → 0.35, at the samples' speed. Pixels with polygon ops or see-through children keep the
   samples. `PARROCHA_NOSAMPAREA=1` turns the filter off
   (the 16 samples, as before).
 - **Rasterisation**: a path whose every subpath is clear of the window (its box, or one of its edges' lines,
