@@ -273,9 +273,30 @@ static void type4_nan_merge() {
     }
 }
 
+// mod of an overflowed square is NaN in the lane executor (inf - trunc(inf/7)*7): the comparisons after it may
+// see a NaN, so the two spellings must not merge, and each keeps its own NaN behaviour.
+static void type4_nan_merge_mod() {
+    const std::string code = "{ dup dup mul 7 mod 3 gt { pop 5 } if dup dup mul 7 mod 3 le not { pop 5 } if }";
+    const double dom[2] = {0, 1e300};
+    auto f = compile_type4(Bytes{reinterpret_cast<const u8 *>(code.data()), code.size()}, 1, 1, dom);
+    CHECK(f.has_value());
+    if (!f) return;
+    Type4 &t = **f;
+    t.range[0] = 0, t.range[1] = 1e300;
+    CHECK(t.programs_used() == 2);
+    std::vector<double> in(size_t{Type4::LANES}), out(size_t{Type4::LANES});
+    in[0] = 1e200;  // square overflows: mod gives NaN; `3 gt` false, `3 le not` true
+    in[1] = 2;      // 4 mod 7 = 4: `3 gt` true, gives 5
+    auto s = t.make_scratch();
+    t.eval(in.data(), out.data(), 2, *s);
+    CHECK(out[0] == 5);
+    CHECK(out[1] == 5);
+}
+
 int main() {
     type4_mod_chain();
     type4_nan_merge();
+    type4_nan_merge_mod();
     token_pipe();
     numbers();
     lexer_numbers();

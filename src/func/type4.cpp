@@ -810,6 +810,7 @@ struct AProg {
     std::vector<i32> t, e;
     std::vector<i32> sites_pre, sites_then, sites_else;  // comparisons reachable from cond / t / e
     bool unknown = false;                                 // an operator the analysis does not model
+    bool cond_bool = false;                               // cond is a Bool (0/1): else `if` tests != 0 and is not narrowed
 };
 
 inline bool is_cmp(Op o) { return o == Op::Lt || o == Op::Le || o == Op::Gt || o == Op::Ge; }
@@ -854,7 +855,7 @@ AProg build_aprog(const Graph &g, const UnitRoots &r) {
         if (nd.op > Op::Select) A.unknown = true;
         A.n.push_back(m);
     }
-    if (r.has_if) A.cond = loc.at(r.cond);
+    if (r.has_if) A.cond = loc.at(r.cond), A.cond_bool = g.nodes[r.cond].ty == Ty::Bool;
     for (u32 x : r.t) A.t.push_back(loc.at(x));
     for (u32 x : r.e) A.e.push_back(loc.at(x));
     // reachability per root set, in reverse topological order
@@ -907,9 +908,12 @@ AV av_fwd(const AProg &A, size_t i, const std::vector<AV> &v) {
         if (strict ? x.lo >= y.hi : x.lo > y.hi) return {0, 0, false};
         return boolv;
     }
-    // integer results of finite truncations (to_i maps NaN and ±inf to 0): never NaN
-    case Op::Not: case Op::Idiv: case Op::Mod: case Op::And: case Op::Or: case Op::Xor: case Op::Shift:
-        return {-INFINITY, INFINITY, false};
+    // Integer results. eval1 maps NaN and ±inf to 0 (to_i), but the lane executor truncates (inf mod 7 =
+    // inf - inf*7 = NaN): never NaN only for finite number operands.
+    case Op::Not: case Op::Idiv: case Op::Mod: case Op::And: case Op::Or: case Op::Xor: case Op::Shift: {
+        const auto fin = [](const AV &x) { return !x.nan && std::isfinite(x.lo) && std::isfinite(x.hi); };
+        return {-INFINITY, INFINITY, !(fin(a) && fin(b))};
+    }
     case Op::Cvi: {
         if (numeric_empty) return {0, 0, false};
         double lo = std::isfinite(a.lo) ? std::trunc(a.lo) : -INFINITY, hi = std::isfinite(a.hi) ? std::trunc(a.hi) : INFINITY;
@@ -1024,7 +1028,8 @@ struct Refiner {
         // Div: x / inf = 0) means finite operands.
         const bool fin = std::isfinite(m.lo) && std::isfinite(m.hi);
         const AV opnd = fin ? AV{-DBL_MAX, DBL_MAX, false} : nonnan;
-        const AV s{dn_(m.lo), up_(m.hi), false};  // the exact value before rounding
+        // the exact value before rounding; a rounded ±inf only says |exact| > DBL_MAX
+        const AV s{m.lo == INFINITY ? DBL_MAX : dn_(m.lo), m.hi == -INFINITY ? -DBL_MAX : up_(m.hi), false};
         auto bnd = [](double lo, double hi) { return av_mk(lo, hi, false); };
         switch (q.op) {
         case Op::Neg: narrow(q.a, av_meet(opnd, {-m.hi, -m.lo, false}), depth + 1); return;
@@ -1173,7 +1178,7 @@ NanMergeStats nan_merge(Graph &g, const std::vector<UnitRoots> &roots, std::vect
     // v narrowed to the executions where cond == truth; false: no such execution
     auto branch = [&](const AProg &a, std::vector<AV> &v, bool truth) {
         Refiner R{a, v, int(4 * a.n.size() + 64)};
-        R.narrow(a.cond, truth ? AV{1, 1, false} : AV{0, 0, false});
+        if (a.cond_bool) R.narrow(a.cond, truth ? AV{1, 1, false} : AV{0, 0, false});
         for (size_t i = 0; i < a.n.size(); i++) {
             if (a.n[i].op != Op::Slot && a.n[i].op != Op::Const) v[i] = av_meet(av_fwd(a, i, v), v[i]);
             if (av_empty(v[i]) && !v[i].nan) return false;
