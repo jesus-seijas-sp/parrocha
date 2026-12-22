@@ -4904,34 +4904,87 @@ StreamOut run_stream_loop(const Program &pr, const std::vector<double> &consts, 
             q8[i] = cov ? 0 : m1 ? 1 : m2 ? 2 : 0;
         }
     }
+    // Lanes reach the slots through a queue, in batch order. Without the prepass a lane enters as it is; with it
+    // (as teseo's Prepass, lanes.rs) lanes go 32 at a time through their first PK periods first, every lane in
+    // the fused pre/then kernels over a 32-lane register file (the kernels run_stream<32> uses: the same
+    // operations, so the same bits), lanes whose condition is 0 keeping their state: most lanes of an
+    // escape-time rendering are final within a few periods and never cost a slot's exit, retire and load. The
+    // others enter with PK periods done. PARROCHA_NOPREPASS=1 turns it off.
+    static const bool no_pre = getenv("PARROCHA_NOPREPASS") != nullptr;
+    constexpr u64 PK = 8;
+    const bool pre = !no_pre && pr.jpre && pr.jthen && count > PK + 1 && size_t(pr.cond) >= D;
+    std::vector<double> PRv(pre ? NR * W : 0, 0.0);
+    double *PRr = PRv.data();
+    for (size_t c = 0; pre && c < consts.size(); c++) std::fill_n(PRr + (max_regs + c) * W, W, consts[c]);
+    struct QL { int li; u32 first; };
+    QL qu[W];
+    int qh = 0, qn = 0;
+    const u64 done0 = pre ? PK : 0;
+    auto refill = [&]() {  // the next lanes that stay open into qu; false when there are none
+        qh = qn = 0;
+        while (next < n && qn == 0) {
+            int m = 0;
+            int lis[W];
+            u32 fst[W];
+            while (next < n && m < W) {
+                const int li = next++;
+                u64 first = BOX_AGE0;
+                i64 add[16];
+                if (quick && qv[size_t(li)] == 1) {  // box_load's margin verdict
+                    for (size_t k = 0; k < D; k++)
+                        if (counters >> k & 1) cur[k * L + size_t(li)] += double(i64(count) * bp->inc[k]);
+                    so.margin++;
+                    bp->mark(li);
+                    so.boxed++;
+                    continue;
+                }
+                if (quick && qv[size_t(li)] == 2) first = CYCLE_AGE0;
+                else if (bp && box_load(*bp, cur, li, count, add, first, so)) {  // as run_stream's skip_covered
+                    for (size_t k = 0; k < D; k++)
+                        if (counters >> k & 1) cur[k * L + size_t(li)] += double(add[k]);
+                    so.boxed++;
+                    continue;
+                }
+                lis[m] = li, fst[m] = u32(std::min<u64>(first, 0xFFFFFFFFu));
+                m++;
+                if (!pre) break;  // one at a time, as it was
+            }
+            if (!m) break;
+            if (!pre) { qu[qn++] = {lis[0], fst[0]}; break; }
+            const int ng = (m + 3) / 4;
+            for (size_t k = 0; k < D; k++) {
+                double *row = PRr + k * W;
+                for (int j = 0; j < m; j++) row[j] = cur[k * L + size_t(lis[j])];
+                for (int j = m; j < 4 * ng; j++) row[j] = row[0];  // padding: a copy of a real lane
+            }
+            u64 alive = m == W ? ~u64(0) : (u64(1) << m) - 1;
+            for (u64 st = 0; st < PK && alive; st++) {
+                pr.jpre(PRr, ng);
+                alive &= ~mask_zero<W>(PRr + size_t(pr.cond) * W);
+                if (alive) pr.jthen(PRr, ng);
+            }
+            so.lane_units += u64(m) * PK;
+            for (int j = 0; j < m; j++) {
+                for (size_t k = 0; k < D; k++) cur[k * L + size_t(lis[j])] = PRr[k * W + size_t(j)];
+                if (alive >> j & 1) qu[qn++] = {lis[j], fst[j]};
+            }
+        }
+        return qn > 0;
+    };
     for (;;) {
-        for (int j = 0; j < 4 && next < n; j++) {
+        for (int j = 0; j < 4; j++) {
             if (lane[j] >= 0) continue;
-            u64 first = BOX_AGE0;
-            i64 add[16];
-            if (quick && qv[size_t(next)] == 1) {  // box_load's margin verdict
-                for (size_t k = 0; k < D; k++)
-                    if (counters >> k & 1) cur[k * L + size_t(next)] += double(i64(count) * bp->inc[k]);
-                so.margin++;
-                bp->mark(next);
-                next++, j--;
-                so.boxed++;
-                continue;
-            }
-            if (quick && qv[size_t(next)] == 2) first = CYCLE_AGE0;
-            else if (bp && box_load(*bp, cur, next, count, add, first, so)) {  // as run_stream's skip_covered
-                for (size_t k = 0; k < D; k++)
-                    if (counters >> k & 1) cur[k * L + size_t(next)] += double(add[k]);
-                next++, j--;
-                so.boxed++;
-                continue;
-            }
-            const int li = next++;
+            if (qh == qn && !refill()) break;
+            const QL ql = qu[qh++];
+            const int li = ql.li;
+            const u64 first = ql.first;
             lane[j] = li;
             for (size_t k = 0; k < D; k++) R[k * W + size_t(j)] = ctl.tort[k][j] = cur[k * L + size_t(li)];
-            ctl.s0[j] = ctl.b0[j] = P, ctl.pw[j] = 8, ctl.nsave[j] = P + 8;
-            evt[j] = P + count, det[j] = 0, mult[j] = 0;
-            att[j] = bp ? P + first : ~u64(0);
+            // s0: the lane's start on the period clock, done0 periods ago (modulo 2^64; only differences are
+            // read); b0: the tortoise's time, now.
+            ctl.s0[j] = P - done0, ctl.b0[j] = P, ctl.pw[j] = 8, ctl.nsave[j] = P + 8;
+            evt[j] = P + count - done0, det[j] = 0, mult[j] = 0;
+            att[j] = bp ? P + (std::max<u64>(first, done0 + 1) - done0) : ~u64(0);
             ctl.live[j] = ctl.seek[j] = ~u64(0);
             live++;
         }

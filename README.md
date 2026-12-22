@@ -183,7 +183,9 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   within 1e-2, Newton on f^p(w) − w gives the cycle's points, and p discs around them are shown to map into each
   other under the step as computed (roundings bounded as above) with the escape test true on all of them, once z
   is in one (`PARROCHA_NOMANDELCYCLE=1` turns it off); lanes on the critical orbit are sorted for that once per
-  batch, vectorised (`PARROCHA_NOQUICKLOAD=1`: one by one); a unit whose test and outputs read one stack slot
+  batch, vectorised (`PARROCHA_NOQUICKLOAD=1`: one by one); before the 4-lane loop, lanes run their first 8
+  periods 32 at a time through the fused pre/then kernels, so the many that finish within them never take a
+  slot of the loop (`PARROCHA_NOPREPASS=1`); a unit whose test and outputs read one stack slot
   only (the colouring of an escape count) is evaluated once per value of that slot, when it is a small
   non-negative integer, and looked up (`PARROCHA_NOMEMO=1`); the program's scan for operators that tell +0 from
   −0 looks only at the tokens around the byte pairs they contain (`PARROCHA_NOFASTSCAN=1` tokenises it all);
