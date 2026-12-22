@@ -97,6 +97,8 @@ public:
     // partial: a stream longer than max_out returns its first max_out bytes instead of failing.
     Result<std::vector<u8>> stream_data(const Obj &stream, u64 max_out = 0, bool partial = false);
     Result<std::vector<FilterSpec>> filter_specs(const Obj &stream);
+    // The decoded-size cap stream_data applies by default.
+    u64 max_stream_bytes() const { return budget_.max_bytes; }
     // stream_data for streams that are run repeatedly (form XObjects drawn on every page): decoded once per
     // document and kept while they fit a byte budget. Null on a decoding error.
     std::shared_ptr<const std::vector<u8>> stream_data_shared(const Obj &stream);

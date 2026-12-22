@@ -222,7 +222,13 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   by row (`PARROCHA_NOSAMPCONV=1`: always row by row). On babel's zoom (page 2) that is the filter's quality,
   dif 1.27 → 0.35, at the samples' speed. Pixels with polygon ops or see-through children keep the
   samples. `PARROCHA_NOSAMPAREA=1` turns the filter off
-  (the 16 samples, as before).
+  (the 16 samples, as before). Opt-in, `PARROCHA_SAMPFINELOW=f`: cells from f px (in pixels, from the quarter
+  pixel up) to the level of detail are read from fine tables too, instead of the summed-area table (babel p2
+  at 1008 px, f = 0.25: one-thread time 0.12 → 0.095 s, dif 0.349 → 0.350).
+  When the sampler compiles a pattern, the content streams of every type-1 pattern it can reach (4+ of them)
+  are decoded in parallel beforehand (`PARROCHA_NOPATPREFETCH=1`: one by one as they are compiled), and the
+  rectangle sets of the ops are built once per distinct path, in parallel, after the whole tree is read.
+  The result is identical either way.
 - **Rasterisation**: a path whose every subpath is clear of the window (its box, or one of its edges' lines,
   keeps it over a pixel away), or all but one convex subpath that holds the whole window, gets its empty or full
   mask without walking its rows: the same mask, for huge shapes off or around the page (`PARROCHA_NOOFFBOX=1`
