@@ -125,6 +125,13 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   pixels is sampled and repeated (`PARROCHA_NOPATPERIOD=1` turns it off).
   In deep zooms, where a few huge cells are drawn straight onto the page, cells whose box misses the filled
   area are not run at all (`PARROCHA_NOCELLCULL=1` runs them).
+  A pixel whose footprint is not one colour is box-filtered: the exact area-weighted colour over the pixel's
+  footprint. The footprint is cut by the cells and rectangles it crosses. Children larger than a quarter pixel
+  (`PARROCHA_SAMPCUT`) are followed, and cells below the sampling level of detail are read from a 32×32
+  summed-area table of the cell over 4 strips of each piece (`PARROCHA_SAMPSTRIPS`). On a deep nested zoom this
+  is about 4× closer to an exact render than the 16 point samples and costs 2–2.5× the pattern's time. Pixels
+  with polygon ops or see-through children keep the samples. `PARROCHA_NOSAMPAREA=1` turns the filter off
+  (the 16 samples, as before).
 - **Rasterisation**: a path whose every subpath is clear of the window (its box, or one of its edges' lines,
   keeps it over a pixel away), or all but one convex subpath that holds the whole window, gets its empty or full
   mask without walking its rows: the same mask, for huge shapes off or around the page (`PARROCHA_NOOFFBOX=1`
