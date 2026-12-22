@@ -664,6 +664,12 @@ struct NestedClips {
     // replayed in bands of whole pixel rows, in parallel. Each band runs the same per-row steps in the same
     // order as one serial pass (bit-identical). Model violations are found at replay; the run then aborts.
     struct Edge { Pt A, B; };  // A.y < B.y
+    // The set bits of a 4-bit mask, in order (padded with 0): compresses a group of four rows into a list.
+    alignas(16) static constexpr i32 kLanes[16][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {1, 0, 0, 0}, {0, 1, 0, 0}, {2, 0, 0, 0}, {0, 2, 0, 0}, {1, 2, 0, 0}, {0, 1, 2, 0}, {3, 0, 0, 0}, {0, 3, 0, 0}, {1, 3, 0, 0}, {0, 1, 3, 0}, {2, 3, 0, 0}, {0, 2, 3, 0}, {1, 2, 3, 0}, {0, 1, 2, 3}};
+    // Centre; inner radius ri (r2 = ri²) and outer radius ro: the polygon's boundary lies strictly between them.
+    // right0: chain 0 (forwards from the lowest vertex) is the right one (c left of every edge: counterclockwise
+    // with y up).
+    struct Disk { double cx = 0, cy = 0, r2 = 0, ri = 0, ro = 0; bool right0 = false; };
     struct Ev {
         bool is_col;
         float c[3];
@@ -679,6 +685,9 @@ struct NestedClips {
         // (see Chain), from its lowest vertex cmin to its highest cmax.
         bool chain = false;
         u32 cmin = 0, cmax = 0;
+        // A chained clip close to a circle: a disk inside it (see disk) decides most rows without the polygon.
+        bool round = false;
+        Disk dk{};
     };
     std::vector<Ev> log;
     size_t log_pts = 0;
@@ -840,6 +849,202 @@ struct NestedClips {
         imax = hi;
         return ok && sg != 0 && changes == 2;
     }
+    // A disk strictly inside a convex_poly polygon that is close to a circle (flattened round clips): a sample
+    // inside the disk is inside the polygon by far more than the rounding of the crossings, so its row keeps it
+    // whatever crossing the row loop would compute. Centre c: any point (see centre). With every vertex at least rho
+    // from c and every edge at most L long, every edge stays at least sqrt(rho² - L²/4) from c (the closest
+    // point of a chord to c is no nearer), and c is inside when it is on the inner side of every edge (a cross
+    // product far above its rounding). The boundary is also no farther from c than the farthest vertex, so the
+    // annulus between the two radii holds every crossing of a row with |y - cy| below the inner one. False when
+    // the disk is much smaller than the polygon (not round): the exact tests then decide alone.
+    static bool disk(const Polys &p, Pt c, Disk &dk) {
+        auto pts = p.sub(0);
+        const size_t n = pts.size();
+        const double cx = c.x, cy = c.y;
+        double rho2 = HUGE_VAL, rmax2 = 0, l2 = 0;
+        int sg = 0;
+        for (size_t i = 0; i < n; i++) {
+            const Pt a = pts[i], b = pts[i + 1 < n ? i + 1 : 0];
+            const double ax = a.x - cx, ay = a.y - cy, ex = b.x - a.x, ey = b.y - a.y;
+            const double d2 = ax * ax + ay * ay;
+            rho2 = std::min(rho2, d2);
+            rmax2 = std::max(rmax2, d2);
+            if (ex == 0 && ey == 0) continue;
+            l2 = std::max(l2, ex * ex + ey * ey);
+            // c - a against the edge: positive on its left.
+            const double cr = ey * ax - ex * ay;
+            const double err = 1e-12 * (std::fabs(ey * ax) + std::fabs(ex * ay));  // far above cr's rounding
+            const int s = cr > err ? 1 : cr < -err ? -1 : 0;
+            if (!s || (sg && s != sg)) return false;
+            sg = s;
+        }
+        if (!sg || !disk_of(cx, cy, rho2, rmax2, l2, dk)) return false;
+        dk.right0 = sg > 0;
+        return true;
+    }
+    // The disk from the centre, the nearest and farthest vertex (squared distances) and the longest edge.
+    static bool disk_of(double cx, double cy, double rho2, double rmax2, double l2, Disk &dk) {
+        const double h2 = rho2 - l2 * 0.25;
+        if (!(h2 > 0)) return false;
+        const double h = std::sqrt(h2);
+        if (std::sqrt(rmax2) - h > 0.25) return false;  // not round
+        const double rmax = std::sqrt(rmax2), mg = 1e-6 + 1e-9 * (std::fabs(cx) + std::fabs(cy) + rmax);
+        const double m = h - mg;
+        if (!(m > 0)) return false;
+        dk = Disk{cx, cy, m * m, m, rmax + mg};
+        return true;
+    }
+    // convex_poly and disk in one pass, four points at a time: the same answers (counts, extremes and first
+    // indices do not depend on the order they are taken in). Takes polygons whose edges all have dy != 0 and
+    // are finite, the last one also when it is a repeated first point (a closed path: convex_poly and disk skip
+    // that zero edge); false (not done) otherwise, and the two functions decide. dk_ok: disk's result.
+    static bool shape_fast(const Polys &p, Pt c, bool &convex, u32 &imin, u32 &imax, bool &dk_ok, Disk &dk) {
+#ifdef __AVX2__
+        if (p.subpaths() != 1) return false;
+        auto ps = p.sub(0);
+        const Pt *P = ps.data();
+        size_t n = ps.size();
+        if (n >= 4 && P[n - 1].x == P[0].x && P[n - 1].y == P[0].y) n--;
+        if (n < 8 || n > (size_t(1) << 30)) return false;
+        const double cx = c.x, cy = c.y;
+        // Scalar state, for the first and last points.
+        bool bad = false, rev = false;
+        int npos = 0, nneg = 0, trans = 0, cpos = 0, cneg = 0;
+        double ymin = HUGE_VAL, ymax = -HUGE_VAL, rho2 = HUGE_VAL, rmax2 = 0, l2 = 0;
+        u32 lo = 0, hi = 0;
+        // Point i, its edge e_i = P[i + 1] - P[i] (cyclic) and, for i > 0, the pair (e_{i-1}, e_i).
+        auto one = [&](size_t i) {
+            const Pt a = P[i], b = P[i + 1 < n ? i + 1 : 0];
+            if (a.y < ymin) ymin = a.y, lo = u32(i);
+            if (a.y > ymax) ymax = a.y, hi = u32(i);
+            const double ex = b.x - a.x, ey = b.y - a.y;
+            if (!(std::isfinite(ex) && std::isfinite(ey)) || ey == 0) bad = true;
+            const double ax = a.x - cx, ay = a.y - cy, d2 = ax * ax + ay * ay;
+            rho2 = std::min(rho2, d2);
+            rmax2 = std::max(rmax2, d2);
+            l2 = std::max(l2, ex * ex + ey * ey);
+            const double cr = ey * ax - ex * ay, err = 1e-12 * (std::fabs(ey * ax) + std::fabs(ex * ay));
+            cpos += cr > err;
+            cneg += cr < -err;
+            if (i > 0) {
+                const Pt z = P[i - 1];
+                const double ux = a.x - z.x, uy = a.y - z.y;
+                const double pc = ux * ey - uy * ex;
+                if (pc == 0 && ux * ex + uy * ey < 0) rev = true;
+                npos += pc > 0;
+                nneg += pc < 0;
+                trans += (uy < 0) != (ey < 0);
+            }
+        };
+        one(0);
+        size_t i = 1;
+        {
+            const __m256d vcx = _mm256_set1_pd(cx), vcy = _mm256_set1_pd(cy), zero = _mm256_setzero_pd();
+            const __m256d em = _mm256_set1_pd(1e-12), sgn = _mm256_set1_pd(-0.0);
+            __m256d vymin = _mm256_set1_pd(HUGE_VAL), vymax = _mm256_set1_pd(-HUGE_VAL);
+            __m256d vilo = zero, vihi = zero;
+            __m256d vrho = _mm256_set1_pd(HUGE_VAL), vrmax = zero, vl2 = zero;
+            // Per lane counts (a true comparison is -1).
+            __m256i c_np = _mm256_setzero_si256(), c_nn = c_np, c_tr = c_np, c_cp = c_np, c_cn = c_np;
+            __m256d vbad = zero, vrev = zero;
+            // Lanes hold points [i, i + 2, i + 1, i + 3] (two unpacks of two loads, not re-ordered).
+            auto ld = [](const Pt *q, __m256d &X, __m256d &Y) {
+                const __m256d a = _mm256_loadu_pd(&q[0].x), b = _mm256_loadu_pd(&q[2].x);
+                X = _mm256_unpacklo_pd(a, b);
+                Y = _mm256_unpackhi_pd(a, b);
+            };
+            const __m256d lane = _mm256_setr_pd(0, 2, 1, 3);
+            for (; i + 4 < n; i += 4) {
+                __m256d Xm, Ym, X0, Y0, X1, Y1;
+                ld(P + i - 1, Xm, Ym);
+                ld(P + i, X0, Y0);
+                ld(P + i + 1, X1, Y1);
+                const __m256d idx = _mm256_add_pd(_mm256_set1_pd(double(i)), lane);
+                const __m256d mlo = _mm256_cmp_pd(Y0, vymin, _CMP_LT_OQ), mhi = _mm256_cmp_pd(Y0, vymax, _CMP_GT_OQ);
+                vymin = _mm256_blendv_pd(vymin, Y0, mlo);
+                vilo = _mm256_blendv_pd(vilo, idx, mlo);
+                vymax = _mm256_blendv_pd(vymax, Y0, mhi);
+                vihi = _mm256_blendv_pd(vihi, idx, mhi);
+                const __m256d ex = _mm256_sub_pd(X1, X0), ey = _mm256_sub_pd(Y1, Y0);
+                const __m256d ux = _mm256_sub_pd(X0, Xm), uy = _mm256_sub_pd(Y0, Ym);
+                // Not finite: x - x is NaN; dy == 0. Either sends the polygon to the scalar functions.
+                const __m256d fin = _mm256_add_pd(_mm256_sub_pd(ex, ex), _mm256_sub_pd(ey, ey));
+                vbad = _mm256_or_pd(vbad, _mm256_or_pd(_mm256_cmp_pd(fin, zero, _CMP_NEQ_UQ), _mm256_cmp_pd(ey, zero, _CMP_EQ_OQ)));
+                const __m256d ax = _mm256_sub_pd(X0, vcx), ay = _mm256_sub_pd(Y0, vcy);
+                const __m256d d2 = _mm256_add_pd(_mm256_mul_pd(ax, ax), _mm256_mul_pd(ay, ay));
+                vrho = _mm256_min_pd(vrho, d2);
+                vrmax = _mm256_max_pd(vrmax, d2);
+                vl2 = _mm256_max_pd(vl2, _mm256_add_pd(_mm256_mul_pd(ex, ex), _mm256_mul_pd(ey, ey)));
+                const __m256d t1 = _mm256_mul_pd(ey, ax), t2 = _mm256_mul_pd(ex, ay);
+                const __m256d cr = _mm256_sub_pd(t1, t2);
+                const __m256d err = _mm256_mul_pd(em, _mm256_add_pd(_mm256_andnot_pd(sgn, t1), _mm256_andnot_pd(sgn, t2)));
+                const __m256d nerr = _mm256_xor_pd(err, sgn);
+                c_cp = _mm256_sub_epi64(c_cp, _mm256_castpd_si256(_mm256_cmp_pd(cr, err, _CMP_GT_OQ)));
+                c_cn = _mm256_sub_epi64(c_cn, _mm256_castpd_si256(_mm256_cmp_pd(cr, nerr, _CMP_LT_OQ)));
+                const __m256d pc = _mm256_sub_pd(_mm256_mul_pd(ux, ey), _mm256_mul_pd(uy, ex));
+                const __m256d dot = _mm256_add_pd(_mm256_mul_pd(ux, ex), _mm256_mul_pd(uy, ey));
+                vrev = _mm256_or_pd(vrev, _mm256_and_pd(_mm256_cmp_pd(pc, zero, _CMP_EQ_OQ), _mm256_cmp_pd(dot, zero, _CMP_LT_OQ)));
+                c_np = _mm256_sub_epi64(c_np, _mm256_castpd_si256(_mm256_cmp_pd(pc, zero, _CMP_GT_OQ)));
+                c_nn = _mm256_sub_epi64(c_nn, _mm256_castpd_si256(_mm256_cmp_pd(pc, zero, _CMP_LT_OQ)));
+                const __m256d tr = _mm256_xor_pd(_mm256_cmp_pd(uy, zero, _CMP_LT_OQ), _mm256_cmp_pd(ey, zero, _CMP_LT_OQ));
+                c_tr = _mm256_sub_epi64(c_tr, _mm256_castpd_si256(tr));
+            }
+            if (_mm256_movemask_pd(vbad)) return false;
+            rev = rev || _mm256_movemask_pd(vrev);
+            alignas(32) double a[4], b[4];
+            alignas(32) long long q[4];
+            auto hsum = [&](__m256i v) {
+                _mm256_store_si256(reinterpret_cast<__m256i *>(q), v);
+                return int(q[0] + q[1] + q[2] + q[3]);
+            };
+            npos += hsum(c_np);
+            nneg += hsum(c_nn);
+            trans += hsum(c_tr);
+            cpos += hsum(c_cp);
+            cneg += hsum(c_cn);
+            // First index of the extremes: the smaller value, the smaller index on ties.
+            _mm256_store_pd(a, vymin);
+            _mm256_store_pd(b, vilo);
+            for (int l = 0; l < 4; l++)
+                if (a[l] < ymin || (a[l] == ymin && u32(b[l]) < lo)) ymin = a[l], lo = u32(b[l]);
+            _mm256_store_pd(a, vymax);
+            _mm256_store_pd(b, vihi);
+            for (int l = 0; l < 4; l++)
+                if (a[l] > ymax || (a[l] == ymax && u32(b[l]) < hi)) ymax = a[l], hi = u32(b[l]);
+            _mm256_store_pd(a, vrho);
+            for (double v : a) rho2 = std::min(rho2, v);
+            _mm256_store_pd(a, vrmax);
+            for (double v : a) rmax2 = std::max(rmax2, v);
+            _mm256_store_pd(a, vl2);
+            for (double v : a) l2 = std::max(l2, v);
+        }
+        // The tail, after the vector part: one() takes strict extremes, so ties keep the earlier point.
+        for (; i < n; i++) one(i);
+        if (bad) return false;
+        // The pair of the last edge with the first.
+        {
+            const Pt a = P[0], z = P[n - 1], b = P[1];
+            const double ux = a.x - z.x, uy = a.y - z.y, ex = b.x - a.x, ey = b.y - a.y;
+            const double pc = ux * ey - uy * ex;
+            if (pc == 0 && ux * ex + uy * ey < 0) rev = true;
+            npos += pc > 0;
+            nneg += pc < 0;
+            trans += (uy < 0) != (ey < 0);
+        }
+        convex = !rev && !(npos && nneg) && (npos || nneg) && trans == 2;
+        imin = lo;
+        imax = hi;
+        dk_ok = false;
+        if (cpos == int(n) || cneg == int(n)) {
+            dk_ok = disk_of(cx, cy, rho2, rmax2, l2, dk);
+            dk.right0 = cpos == int(n);
+        }
+        return true;
+#else
+        (void)p; (void)c; (void)convex; (void)imin; (void)imax; (void)dk_ok; (void)dk;
+        return false;
+#endif
+    }
     // One of the two chains of a convex_poly polygon between its lowest and highest vertex: forwards or
     // backwards around it, y never falls along it (its sign changes exactly twice around the polygon, at those
     // vertices). Edge t joins at(t) and at(t + 1), the lower end first, so it is the Edge {A, B} bin() makes of
@@ -864,7 +1069,37 @@ struct NestedClips {
             u32 a = t0, b = t1;  // key(at(a)) <= r (or a == 0, the answer then); the answer is at most t1
             while (a < b) {
                 const u32 m = a + (b - a + 1) / 2;
-                if (key(at(m).y) <= r) a = m;
+                if (at(m).y * S - 0.5 <= r) a = m;  // key(y) <= r: ceil(v) <= r iff v <= r
+                else b = m - 1;
+            }
+            return a;
+        }
+        // find() over the whole chain (t0 = 0, t1 = len), searched from edge g outwards: doubling steps to
+        // bracket the answer, then the same bisection. A good guess makes it a few neighbouring reads.
+        u32 find_near(int r, u32 g) const {
+            auto le = [&](u32 t) { return at(t).y * S - 0.5 <= r; };
+            u32 a = 0, b = len;
+            g = std::min(g, len);
+            if (le(g)) {
+                a = g;
+                for (u32 st = 1;; st *= 2) {
+                    if (st > len - a) { b = len; break; }
+                    if (le(a + st)) a += st;
+                    else { b = a + st - 1; break; }
+                }
+            } else {
+                if (g == 0) return 0;
+                b = g - 1;
+                for (u32 st = 1;; st *= 2) {
+                    if (st >= b + 1) { a = 0; break; }
+                    const u32 t = b + 1 - st;
+                    if (le(t)) { a = t; break; }
+                    b = t - 1;
+                }
+            }
+            while (a < b) {
+                const u32 m = a + (b - a + 1) / 2;
+                if (le(m)) a = m;
                 else b = m - 1;
             }
             return a;
@@ -919,8 +1154,8 @@ struct NestedClips {
         }
     };
     void clip_band(double ymin, double ymax, const Edge *e0, const Edge *e1, int &lo, int &hi, const float c[3],
-                   std::vector<double> &xs, std::vector<u8> &nx, i32 *la, i32 *lb, int base, bool convex, i32 &amin, i32 &bmax,
-                   const Chain *ch = nullptr, const double *pre = nullptr, bool whole = false) {
+                   std::vector<double> &xs, std::vector<u8> &nx, std::vector<i32> &er, i32 *la, i32 *lb, int base, bool convex, i32 &amin, i32 &bmax,
+                   const Chain *ch = nullptr, const double *pre = nullptr, bool whole = false, const Disk *dk = nullptr) {
         auto Aof = [&](int r) -> i32 & { return la[r - base]; };
         auto Bof = [&](int r) -> i32 & { return lb[r - base]; };
         int r0 = std::max(lo, int(std::ceil(ymin * S - 0.5))), r1 = std::min(hi, int(std::floor(ymax * S - 0.5)) + 1);
@@ -932,6 +1167,7 @@ struct NestedClips {
         // [amin, bmax), so if both ends clear that box no row loses a sample, no row is dead or killed, and lo/hi
         // stay: the result the row loop would give.
         static const bool noskip = getenv("PARROCHA_NC_NOSKIP") != nullptr;
+        static const bool xstats = getenv("PARROCHA_XSTATS") != nullptr;
         // pre: the same test's xl and xr on the band's first and last rows, computed when the clip was binned
         // (rows that contain the live ones, so a pass is as sound; it fails when the chains miss either row).
         // whole: the live rows are the band's, so the test below would compute the same values.
@@ -939,7 +1175,13 @@ struct NestedClips {
             constexpr double EPS = 1e-6;
             if (pre[0] <= (amin + 0.5) / S - EPS && pre[1] >= (bmax - 0.5) / S + EPS) return;
         }
-        if (convex && !noskip && !(pre && whole) && lo < hi && r0 <= lo && r1 >= hi && amin < bmax) {
+        // dk: a round chained clip's disk (see disk). The box of the live samples inside it: no row changes.
+        if (dk && !noskip && lo < hi && amin < bmax) {
+            const double xa = (amin + 0.5) / S - dk->cx, xb = (bmax - 0.5) / S - dk->cx;
+            const double ya = (lo + 0.5) / S - dk->cy, yb = (hi - 0.5) / S - dk->cy;
+            if (std::max(xa * xa, xb * xb) + std::max(ya * ya, yb * yb) < dk->r2) return;
+        }
+        if (convex && !noskip && !dk && !(pre && whole) && lo < hi && r0 <= lo && r1 >= hi && amin < bmax) {
             double xl = -HUGE_VAL, xr = HUGE_VAL;
             bool ok = true;
             for (int q = 0; q < 2 && ok; q++) {
@@ -969,7 +1211,6 @@ struct NestedClips {
         for (int r = std::max(r1, lo); r < hi; r++) commit(r, Aof(r), Bof(r), c), Bof(r) = Aof(r);
         if (r1 <= r0) { lo = hi = 0; return; }
         int n = r1 - r0;
-        static const bool xstats = getenv("PARROCHA_XSTATS") != nullptr;
         if (nx.size() < size_t(n)) { nx.resize(size_t(n)); xs.resize(size_t(n) * 2); }
         if (xstats) {
             row_steps.fetch_add(u64(n), std::memory_order_relaxed);
@@ -977,6 +1218,20 @@ struct NestedClips {
         }
         int nlo = r1, nhi = r0;
         i32 mn = INT32_MAX, mx = INT32_MIN;
+        // A row with known c0, c1 (ceil(x S - 0.5) of its crossings, clamped as in row()): commits what leaves.
+        auto settle = [&](int r, i32 c0, i32 c1) {
+            i32 &A = Aof(r), &B = Bof(r);
+            i32 na = std::max(A, c0), nb = std::min(B, c1);
+            if (nb <= na) { commit(r, A, B, c); A = B = 0; return true; }
+            commit(r, A, na, c);
+            commit(r, nb, B, c);
+            A = na; B = nb;
+            mn = std::min(mn, na);
+            mx = std::max(mx, nb);
+            nlo = std::min(nlo, r);
+            nhi = std::max(nhi, r + 1);
+            return true;
+        };
         // One row: k crossings v0, v1 (k == 2, or 0: the row is outside the clip).
         auto row = [&](int r, int k, double v0, double v1) {
             i32 c0 = 0, c1 = 0;
@@ -997,52 +1252,201 @@ struct NestedClips {
                 c0 = i32(std::clamp(std::ceil(y0), -1.0, double(W * S)));
                 c1 = i32(std::clamp(std::ceil(y1), -1.0, double(W * S)));
             } else if (k) { bad = true; return false; }
-            i32 na = std::max(A, c0), nb = std::min(B, c1);
-            if (nb <= na) { commit(r, A, B, c); A = B = 0; return true; }
-            commit(r, A, na, c);
-            commit(r, nb, B, c);
-            A = na; B = nb;
-            mn = std::min(mn, na);
-            mx = std::max(mx, nb);
-            nlo = std::min(nlo, r);
-            nhi = std::max(nhi, r + 1);
-            return true;
+            return settle(r, c0, c1);
         };
-        if (ch) {
-            // Both chains walked up the rows together: each row's crossings as the edge loop below finds them,
-            // used at once.
-            struct Walk {
-                const Chain *c = nullptr;
-                u32 t = 0;
-                Pt A{}, B{};
-                int ka = 0, kb = 0;
-                double inv = 0;
-                void edge() {
-                    A = c->at(t);
-                    ka = Chain::key(A.y);
-                    if (t < c->len) {
-                        B = c->at(t + 1);
-                        kb = Chain::key(B.y);
-                        if (kb > ka) inv = (B.x - A.x) / (B.y - A.y);
-                    }
+        // Both chains walked up the rows together: each row's crossings as the edge loop below finds them,
+        // used at once.
+        struct Walk {
+            const Chain *c = nullptr;
+            u32 t = 0;
+            Pt A{}, B{};
+            int ka = 0, kb = 0;
+            double inv = 0;
+            void edge() {
+                A = c->at(t);
+                ka = Chain::key(A.y);
+                if (t < c->len) {
+                    B = c->at(t + 1);
+                    kb = Chain::key(B.y);
+                    if (kb > ka) inv = (B.x - A.x) / (B.y - A.y);
                 }
-                // Moves to the edge with row r (rows rising); false if the chain has none there. Then the
-                // chain's crossings on rows r .. kb - 1 come from edge A B.
-                bool cover(int r) {
+            }
+            // Moves to the edge with row r (rows rising); false if the chain has none there. Then the
+            // chain's crossings on rows r .. kb - 1 come from edge A B.
+            bool cover(int r) {
+                if (t >= c->len) return false;
+                if (kb <= r) {
+                    do t++;
+                    while (t < c->len && Chain::key(c->at(t + 1).y) <= r);
+                    edge();
                     if (t >= c->len) return false;
-                    if (kb <= r) {
-                        do t++;
-                        while (t < c->len && Chain::key(c->at(t + 1).y) <= r);
-                        edge();
-                        if (t >= c->len) return false;
+                }
+                return ka <= r;
+            }
+            double x(int r) const {
+                double yc = (r + 0.5) / S;
+                return A.x + (yc - A.y) * inv;
+            }
+        };
+        if (ch && dk) {
+            // A round clip (see Disk), in three steps. A row whose first and last live samples are inside the
+            // disk keeps them all (convex): its state stays, as row() would leave it; this test runs on every row
+            // without branches (min and max commute, so the kept rows' bounds are taken here) and lists the
+            // other rows. The annulus then gives their crossings' sample columns, most of them exactly; the
+            // rest read the polygon. The listed rows go in order, with the commits row() would make.
+            const double cx = dk->cx, cy = dk->cy, r2 = dk->r2;
+            const i32 *pa = la + (r0 - base), *pb = lb + (r0 - base);
+            // er: the listed rows (n + 4: whole groups of four are stored), then their annulus bounds (4 n).
+            if (er.size() < size_t(5 * n + 4)) er.resize(size_t(5 * n + 4));
+            i32 *el = er.data();
+            int ne = 0;
+            i32 kmn = INT32_MAX, kmx = INT32_MIN, klo = INT32_MAX, khi = INT32_MIN;
+            int i = 0;
+#ifdef __AVX2__
+            {
+                const __m256d vcx = _mm256_set1_pd(cx), vcy = _mm256_set1_pd(cy), vr2 = _mm256_set1_pd(r2);
+                const __m256d q = _mm256_set1_pd(1.0 / S), hf = _mm256_set1_pd(0.5), four = _mm256_set1_pd(4.0);
+                const __m256d inf = _mm256_set1_pd(HUGE_VAL), ninf = _mm256_set1_pd(-HUGE_VAL);
+                __m256d vmn = inf, vmx = ninf;
+                __m256d rr = _mm256_setr_pd(r0 + 0.5, r0 + 1.5, r0 + 2.5, r0 + 3.5);
+                for (; i + 4 <= n; i += 4) {
+                    const __m256d A = _mm256_cvtepi32_pd(_mm_loadu_si128(reinterpret_cast<const __m128i *>(pa + i)));
+                    const __m256d B = _mm256_cvtepi32_pd(_mm_loadu_si128(reinterpret_cast<const __m128i *>(pb + i)));
+                    const __m256d xa = _mm256_sub_pd(_mm256_mul_pd(_mm256_add_pd(A, hf), q), vcx);
+                    const __m256d xb = _mm256_sub_pd(_mm256_mul_pd(_mm256_sub_pd(B, hf), q), vcx);
+                    const __m256d dy = _mm256_sub_pd(_mm256_mul_pd(rr, q), vcy);
+                    rr = _mm256_add_pd(rr, four);
+                    const __m256d d = _mm256_add_pd(_mm256_max_pd(_mm256_mul_pd(xa, xa), _mm256_mul_pd(xb, xb)), _mm256_mul_pd(dy, dy));
+                    const __m256d keep = _mm256_and_pd(_mm256_cmp_pd(B, A, _CMP_GT_OQ), _mm256_cmp_pd(d, vr2, _CMP_LT_OQ));
+                    vmn = _mm256_min_pd(vmn, _mm256_blendv_pd(inf, A, keep));
+                    vmx = _mm256_max_pd(vmx, _mm256_blendv_pd(ninf, B, keep));
+                    const unsigned m = unsigned(_mm256_movemask_pd(keep));
+                    if (m) {
+                        klo = std::min(klo, i + __builtin_ctz(m));
+                        khi = i + 31 - __builtin_clz(m);
                     }
-                    return ka <= r;
+                    // The rows not kept, in order: their offsets in the group (a table by mask), then the count.
+                    const unsigned x = ~m & 15u;
+                    _mm_storeu_si128(reinterpret_cast<__m128i *>(el + ne), _mm_add_epi32(_mm_set1_epi32(i), _mm_load_si128(reinterpret_cast<const __m128i *>(kLanes[x]))));
+                    ne += __builtin_popcount(x);
                 }
-                double x(int r) const {
-                    double yc = (r + 0.5) / S;
-                    return A.x + (yc - A.y) * inv;
+                alignas(32) double t[4];
+                _mm256_store_pd(t, vmn);
+                for (double v : t) if (v < HUGE_VAL) kmn = std::min(kmn, i32(v));
+                _mm256_store_pd(t, vmx);
+                for (double v : t) if (v > -HUGE_VAL) kmx = std::max(kmx, i32(v));
+            }
+#endif
+            for (; i < n; i++) {
+                const i32 A = pa[i], B = pb[i];
+                const double dy = (r0 + i + 0.5) / S - cy;
+                const double xa = (A + 0.5) / S - cx, xb = (B - 0.5) / S - cx;
+                const bool keep = (B > A) & (std::max(xa * xa, xb * xb) + dy * dy < r2);
+                el[ne] = i;
+                ne += !keep;
+                kmn = keep ? std::min(kmn, A) : kmn;
+                kmx = keep ? std::max(kmx, B) : kmx;
+                klo = keep ? std::min(klo, i) : klo;
+                khi = keep ? std::max(khi, i) : khi;
+            }
+            if (khi >= klo) {
+                mn = std::min(mn, kmn);
+                mx = std::max(mx, kmx);
+                nlo = std::min(nlo, r0 + klo);
+                nhi = std::max(nhi, r0 + khi + 1);
+            }
+            // The annulus (see Disk): a live row strictly between the disk's top and bottom has x0 in
+            // [cx - so, cx - si] and x1 in [cx + si, cx + so]. ceil(x S - 0.5) and the clamp are monotone in x, so
+            // the row's c0 lies in [l0, l1] and c1 in [q0, q1], computed here for every listed row (l0 = INT32_MIN:
+            // no bounds, the row is outside the disk's rows).
+            i32 *L0 = el + n + 4, *L1 = L0 + n, *Q0 = L1 + n, *Q1 = Q0 + n;
+            {
+                const double ri = dk->ri, ro2 = dk->ro * dk->ro, ws = double(W * S);
+                auto cl = [&](double x) { return i32(std::clamp(std::ceil(x * S - 0.5), -1.0, ws)); };
+                int e = 0;
+#ifdef __AVX2__
+                const __m256d vcx = _mm256_set1_pd(cx), vcy = _mm256_set1_pd(cy), vr2 = _mm256_set1_pd(r2), vro2 = _mm256_set1_pd(ro2);
+                const __m256d vri = _mm256_set1_pd(ri), vS = _mm256_set1_pd(S), hf = _mm256_set1_pd(0.5), q = _mm256_set1_pd(1.0 / S);
+                const __m256d lo = _mm256_set1_pd(-1.0), hi = _mm256_set1_pd(ws), zero = _mm256_setzero_pd(), sgn = _mm256_set1_pd(-0.0);
+                auto vcd = [&](__m256d x) {  // cl() before the conversion
+                    const __m256d c = _mm256_round_pd(_mm256_sub_pd(_mm256_mul_pd(x, vS), hf), _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC);
+                    return _mm256_max_pd(_mm256_min_pd(c, hi), lo);
+                };
+                auto vcl = [&](__m256d x) { return _mm256_cvttpd_epi32(vcd(x)); };
+                const __m256d none = _mm256_set1_pd(double(INT32_MIN));
+                for (; e + 4 <= ne; e += 4) {
+                    const __m256d rd = _mm256_cvtepi32_pd(_mm_add_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(el + e)), _mm_set1_epi32(r0)));
+                    const __m256d dy = _mm256_sub_pd(_mm256_mul_pd(_mm256_add_pd(rd, hf), q), vcy);
+                    const __m256d dy2 = _mm256_mul_pd(dy, dy);
+                    const __m256d in = _mm256_cmp_pd(_mm256_andnot_pd(sgn, dy), vri, _CMP_LT_OQ);
+                    const __m256d si = _mm256_sqrt_pd(_mm256_max_pd(_mm256_sub_pd(vr2, dy2), zero));
+                    const __m256d so = _mm256_sqrt_pd(_mm256_max_pd(_mm256_sub_pd(vro2, dy2), zero));
+                    const __m128i l0 = _mm256_cvttpd_epi32(_mm256_blendv_pd(none, vcd(_mm256_sub_pd(vcx, so)), in));
+                    _mm_storeu_si128(reinterpret_cast<__m128i *>(L0 + e), l0);
+                    _mm_storeu_si128(reinterpret_cast<__m128i *>(L1 + e), vcl(_mm256_sub_pd(vcx, si)));
+                    _mm_storeu_si128(reinterpret_cast<__m128i *>(Q0 + e), vcl(_mm256_add_pd(vcx, si)));
+                    _mm_storeu_si128(reinterpret_cast<__m128i *>(Q1 + e), vcl(_mm256_add_pd(vcx, so)));
                 }
-            } w[2];
+#endif
+                for (; e < ne; e++) {
+                    const double dy = (r0 + el[e] + 0.5) / S - cy;
+                    if (!(std::fabs(dy) < ri)) { L0[e] = INT32_MIN; continue; }
+                    const double si = std::sqrt(r2 - dy * dy), so = std::sqrt(ro2 - dy * dy);
+                    L0[e] = cl(cx - so), L1[e] = cl(cx - si), Q0[e] = cl(cx + si), Q1[e] = cl(cx + so);
+                }
+            }
+            Walk w[2];
+            bool placed[2] = {false, false};
+            // Puts walker s on row r's edge: a search from a guess the first time and across long gaps, else
+            // cover() steps up.
+            auto place = [&](int s, int r) {
+                if (!placed[s] || (w[s].kb <= r && w[s].t < ch[s].len && r - w[s].kb > 32)) {
+                    // Guess: a round clip's vertices go about evenly around it, from its lowest to its highest
+                    // point, so the fraction of the chain below row r is its angle there over pi.
+                    const double qy = std::clamp((cy - (r + 0.5) / S) / dk->ro, -1.0, 1.0);
+                    const double g = std::acos(qy) * (1 / M_PI) * ch[s].len;
+                    w[s].c = &ch[s];
+                    w[s].t = ch[s].find_near(r, g > 0 ? u32(g) : 0);
+                    w[s].edge();
+                    placed[s] = true;
+                }
+            };
+            for (int e = 0; e < ne; e++) {
+                const int r = r0 + el[e];
+                // Bounds that settle both crossings (equal ends, or none that can pass the live samples) settle
+                // the row without the polygon. With one side settled, only the other side's chain is read: its
+                // crossing, on its side of cx (which checks the pairing of chains and sides), is x0 or x1 of
+                // row(). Dead rows take the exact path, as before.
+                const i32 A = Aof(r), B = Bof(r);
+                if (B > A && L0[e] != INT32_MIN) {
+                    const i32 l0 = L0[e], l1 = L1[e], q0 = Q0[e], q1 = Q1[e];
+                    const bool lk = l0 == l1 || l1 <= A, rk = q0 == q1 || q0 >= B;
+                    const i32 ca = l1 <= A ? A : l0, cb = q0 >= B ? B : q0;
+                    if (lk && rk) {
+                        settle(r, ca, cb);
+                        continue;
+                    }
+                    if (lk || rk) {
+                        const bool right = lk;
+                        const int s = right == dk->right0 ? 0 : 1;
+                        place(s, r);
+                        if (w[s].cover(r)) {
+                            const double x = w[s].x(r);
+                            if (right ? x > cx : x < cx) {
+                                const i32 cc = i32(std::clamp(std::ceil(x * S - 0.5), -1.0, double(W * S)));
+                                settle(r, right ? ca : cc, right ? cc : cb);
+                                continue;
+                            }
+                        }
+                    }
+                }
+                place(0, r);
+                place(1, r);
+                const bool c0 = w[0].cover(r), c1 = w[1].cover(r);
+                if (!row(r, int(c0) + int(c1), c0 ? w[0].x(r) : c1 ? w[1].x(r) : 0, c0 && c1 ? w[1].x(r) : 0)) return;
+            }
+        } else if (ch) {
+            Walk w[2];
             for (int s = 0; s < 2; s++) {
                 w[s].c = &ch[s];
                 w[s].t = ch[s].find(r0);
@@ -1087,7 +1491,7 @@ struct NestedClips {
     // Bins a clip's edges by the bands their sample rows touch (edge order kept within a band).
     // Band-major replay data: each band reads its own edges and offsets sequentially, plus a small array of
     // per-event bounds and colours, instead of touching every logged event's scattered allocations.
-    struct EvC { double y0, y1; float c[3]; bool is_col, convex; Chain ch[2]; };
+    struct EvC { double y0, y1; float c[3]; bool is_col, convex, round; Chain ch[2]; Disk dk; };
     static void chains_of(const Ev &ev, Chain ch[2]) {
         auto pts = ev.p.sub(0);
         const u32 n = u32(pts.size()), fl = (ev.cmax + n - ev.cmin) % n;
@@ -1099,6 +1503,7 @@ struct NestedClips {
     // band. Computed in one walk up each chain per clip, where the points are read in order.
     struct BandEv { double xl, xr; u32 t0[2], t1[2]; };
     std::vector<BandEv> bev;
+    bool has_bins_ = false;  // the replayed log has binned clips (bed, boff filled)
     std::vector<EvC> evc;
     std::vector<std::vector<Edge>> bed;   // per band: edges of every event, in log order
     std::vector<std::vector<u32>> boff;   // per band: event e's edges are bed[k][boff[k][e] .. boff[k][e+1])
@@ -1149,16 +1554,158 @@ struct NestedClips {
     size_t pend_prepped_ = 0;
     float col_pend_[3] = {1, 1, 1};
     void wait_async() { if (rp_.joinable()) rp_.join(); }
+    // flatten(path, m, TOL, out) for a clip: the same points and bounds, with the bounds kept in registers
+    // rather than updated in `out` after every point, and a cubic's points computed four at a time (paths big
+    // enough for the parallel flatten take flatten itself).
+    static void flatten_clip(const Path &path, const Mat &m, Polys &out) {
+        out.clear();
+        if (path.verbs.size() >= (size_t(1) << 18)) { flatten(path, m, TOL, out); return; }
+        out.pts.reserve(flatten_count(path, m, TOL));
+        static const bool nosimd = getenv("PARROCHA_NC_NOSIMD") != nullptr;
+        Rect bb = Rect::none();
+        std::vector<Pt> &pts = out.pts;
+        std::vector<u32> &st = out.starts;
+        if (nosimd) {
+            flatten_visit(
+                path, m, TOL,
+                [&](Pt q) { st.push_back(u32(pts.size())); pts.push_back(q); bb.add(q); },
+                [&](Pt q) { if (st.empty()) st.push_back(0); pts.push_back(q); bb.add(q); },
+                [] {});
+            out.bbox = bb;
+            return;
+        }
+        // flatten_visit_range's walk, with a cubic's points four at a time: the same operations in the same
+        // order on each lane (no contraction), so the same points; the bounds as Rect::add takes them (a
+        // comparison picks the new value, so a NaN is ignored), which does not depend on their order.
+        size_t k = 0;
+        Pt last{}, sub0{};
+        bool any = false;
+        for (Verb v : path.verbs) {
+            switch (v) {
+            case Verb::Move:
+                last = m.apply(path.pts[k++]);
+                sub0 = last;
+                any = true;
+                st.push_back(u32(pts.size()));
+                pts.push_back(last);
+                bb.add(last);
+                break;
+            case Verb::Line:
+                last = m.apply(path.pts[k++]);
+                if (!any) { sub0 = last; any = true; }
+                if (st.empty()) st.push_back(0);
+                pts.push_back(last);
+                bb.add(last);
+                break;
+            case Verb::Cubic: {
+                Pt a = last, b = m.apply(path.pts[k]), c = m.apply(path.pts[k + 1]), d = m.apply(path.pts[k + 2]);
+                k += 3;
+                double ddx = fmax_i(std::fabs(a.x - 2 * b.x + c.x), std::fabs(b.x - 2 * c.x + d.x));
+                double ddy = fmax_i(std::fabs(a.y - 2 * b.y + c.y), std::fabs(b.y - 2 * c.y + d.y));
+                double dd = std::hypot(ddx, ddy);
+                int n = int(std::ceil(std::sqrt(0.75 * dd / TOL)));
+                n = std::clamp(n, 1, 512);
+                if (!std::isfinite(dd)) n = 1;
+                if (st.empty()) st.push_back(0);
+                const size_t o = pts.size();
+                pts.resize(o + size_t(n));
+                Pt *w = pts.data() + o;
+                auto one = [&](int i) {
+                    double t = double(i) / n, u = 1 - t;
+                    double w0 = u * u * u, w1 = 3 * u * u * t, w2 = 3 * u * t * t, w3 = t * t * t;
+                    Pt q{w0 * a.x + w1 * b.x + w2 * c.x + w3 * d.x, w0 * a.y + w1 * b.y + w2 * c.y + w3 * d.y};
+                    w[i - 1] = q;
+                    bb.add(q);
+                };
+                int i = 1;
+#ifdef __AVX2__
+                if (n >= 4) {
+                    const __m256d vn = _mm256_set1_pd(double(n)), one1 = _mm256_set1_pd(1.0), three = _mm256_set1_pd(3.0), four = _mm256_set1_pd(4.0);
+                    const __m256d ax = _mm256_set1_pd(a.x), ay = _mm256_set1_pd(a.y), bx = _mm256_set1_pd(b.x), by = _mm256_set1_pd(b.y);
+                    const __m256d cx = _mm256_set1_pd(c.x), cy = _mm256_set1_pd(c.y), dx = _mm256_set1_pd(d.x), dy = _mm256_set1_pd(d.y);
+                    __m256d x0 = _mm256_set1_pd(bb.x0), y0 = _mm256_set1_pd(bb.y0), x1 = _mm256_set1_pd(bb.x1), y1 = _mm256_set1_pd(bb.y1);
+                    __m256d I = _mm256_setr_pd(1, 2, 3, 4);
+                    for (; i + 3 <= n; i += 4) {
+                        const __m256d t = _mm256_div_pd(I, vn), u = _mm256_sub_pd(one1, t);
+                        I = _mm256_add_pd(I, four);
+                        const __m256d u3 = _mm256_mul_pd(three, u);
+                        const __m256d w0 = _mm256_mul_pd(_mm256_mul_pd(u, u), u), w1 = _mm256_mul_pd(_mm256_mul_pd(u3, u), t);
+                        const __m256d w2 = _mm256_mul_pd(_mm256_mul_pd(u3, t), t), w3 = _mm256_mul_pd(_mm256_mul_pd(t, t), t);
+                        const __m256d X = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(w0, ax), _mm256_mul_pd(w1, bx)), _mm256_mul_pd(w2, cx)), _mm256_mul_pd(w3, dx));
+                        const __m256d Y = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(w0, ay), _mm256_mul_pd(w1, by)), _mm256_mul_pd(w2, cy)), _mm256_mul_pd(w3, dy));
+                        x0 = _mm256_min_pd(X, x0);  // X < x0 ? X : x0, as Rect::add
+                        y0 = _mm256_min_pd(Y, y0);
+                        x1 = _mm256_max_pd(X, x1);
+                        y1 = _mm256_max_pd(Y, y1);
+                        const __m256d lo = _mm256_unpacklo_pd(X, Y), hi = _mm256_unpackhi_pd(X, Y);
+                        _mm256_storeu_pd(&w[i - 1].x, _mm256_permute2f128_pd(lo, hi, 0x20));
+                        _mm256_storeu_pd(&w[i + 1].x, _mm256_permute2f128_pd(lo, hi, 0x31));
+                    }
+                    alignas(32) double v[4];
+                    _mm256_store_pd(v, x0);
+                    for (double e : v) bb.x0 = e < bb.x0 ? e : bb.x0;
+                    _mm256_store_pd(v, y0);
+                    for (double e : v) bb.y0 = e < bb.y0 ? e : bb.y0;
+                    _mm256_store_pd(v, x1);
+                    for (double e : v) bb.x1 = e > bb.x1 ? e : bb.x1;
+                    _mm256_store_pd(v, y1);
+                    for (double e : v) bb.y1 = e > bb.y1 ? e : bb.y1;
+                }
+#endif
+                for (; i <= n; i++) one(i);
+                if (!any) { sub0 = w[0]; any = true; }
+                last = d;
+                break;
+            }
+            case Verb::Close:
+                if (any) last = sub0;
+                break;
+            }
+        }
+        out.bbox = bb;
+    }
+    // The disk's centre: the mean of the path's on-curve points (a repeated first point at the end left out),
+    // which for a circle drawn as even arcs is its centre (the flattened polygon's box is off by up to its
+    // flattening, which widens the annulus). The box's centre without a path.
+    static Pt centre(const Ev &ev) {
+        const Rect &b = ev.p.bbox;
+        const Pt bc{(b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5};
+        const Path &pa = ev.path;
+        if (pa.verbs.empty() || pa.verbs.size() > 64) return bc;
+        double sx = 0, sy = 0;
+        int cnt = 0;
+        size_t k = 0;
+        Pt first{}, last{};
+        for (Verb v : pa.verbs) {
+            if (v == Verb::Close) continue;
+            if (v == Verb::Move && cnt) return bc;  // one subpath only
+            k += v == Verb::Cubic ? 3 : 1;
+            last = pa.pts[k - 1];
+            if (!cnt) first = last;
+            sx += last.x, sy += last.y, cnt++;
+        }
+        if (cnt > 1 && last.x == first.x && last.y == first.y) sx -= last.x, sy -= last.y, cnt--;
+        if (cnt < 3) return bc;
+        const Pt c = ev.m.apply(Pt{sx / cnt, sy / cnt});
+        return std::isfinite(c.x) && std::isfinite(c.y) ? c : bc;
+    }
     // A clip's own preparation (flattened, its shape classified), which needs no band state.
     static void prep(Ev &ev) {
         static const bool chains = getenv("PARROCHA_NOCHAINS") == nullptr;
         if (ev.lazy) {
-            ev.p.pts.reserve(flatten_count(ev.path, ev.m, TOL));
-            flatten(ev.path, ev.m, TOL, ev.p);
+            flatten_clip(ev.path, ev.m, ev.p);
             ev.lazy = false;
         }
-        ev.convex = convex_poly(ev.p, ev.cmin, ev.cmax);
+        static const bool nodisk = getenv("PARROCHA_NC_NODISK") != nullptr;
+        static const bool nosimd = getenv("PARROCHA_NC_NOSIMD") != nullptr;
+        bool dk_ok = false;
+        const Pt c = centre(ev);
+        if (nosimd || !shape_fast(ev.p, c, ev.convex, ev.cmin, ev.cmax, dk_ok, ev.dk)) {
+            ev.convex = convex_poly(ev.p, ev.cmin, ev.cmax);
+            dk_ok = ev.convex && chains && !nodisk && disk(ev.p, c, ev.dk);
+        }
         ev.chain = ev.convex && chains;
+        ev.round = ev.chain && !nodisk && dk_ok;
     }
     // While the previous replay runs, the interpreter (otherwise waiting for it) prepares clips of the log from
     // the front; the replay prepares the rest. Returns how many events are done.
@@ -1203,45 +1750,20 @@ struct NestedClips {
         u64 t0 = cycles();
         rebalance();
         const size_t L = log.size();
-        static const bool chains = getenv("PARROCHA_NOCHAINS") == nullptr;
         {
             const int nt = std::max(1, int(cpu_count()));
             std::atomic<size_t> ne{0};
-            Pool::get().parallel_for(nt, [&](int) {  // counts per band
-                for (size_t e; (e = ne.fetch_add(64)) < L;)
-                    for (size_t j = e; j < std::min(L, e + 64); j++)
-                        if (!log[j].is_col) {
-                            Ev &ev = log[j];
-                            if (j >= prepped) prep(ev);
-                            if (!ev.chain) bin(ev);
-                        }
-            });
-            bed.resize(size_t(NB));
-            boff.resize(size_t(NB));
-            std::atomic<int> nk{0};
-            Pool::get().parallel_for(nt, [&](int) {  // per band offsets
-                for (int k; (k = nk.fetch_add(1)) < NB;) {
-                    std::vector<u32> &o = boff[size_t(k)];
-                    o.resize(L + 1);
-                    u32 run = 0;
-                    for (size_t j = 0; j < L; j++) {
-                        o[j] = run;
-                        if (!log[j].is_col && !log[j].chain) run += log[j].off[size_t(k) + 1] - log[j].off[size_t(k)];
-                    }
-                    o[L] = run;
-                    bed[size_t(k)].resize(run);
-                }
-            });
+            // Clips prepared, their compact records filled and binned clips' edges counted per band, in one
+            // pass. Only pages with binned clips (not convex) or chained ones that are not round need the passes
+            // after it.
+            std::atomic<bool> bin_any{false}, sweep_any{false};
             evc.resize(L);
-            if (chains) bev.resize(size_t(NB) * L);
-            ne = 0;
-            Pool::get().parallel_for(nt, [&](int) {  // edges into the band arrays; compact event records
-                std::vector<u32> cur(static_cast<size_t>(NB), 0u);
-                std::vector<u32> st(2 * (size_t(NB) + 1));
-                std::vector<double> sx(4 * (size_t(NB) + 1));
+            Pool::get().parallel_for(nt, [&](int) {
+                bool nb = false, ns = false;
                 for (size_t e; (e = ne.fetch_add(64)) < L;)
                     for (size_t j = e; j < std::min(L, e + 64); j++) {
                         Ev &ev = log[j];
+                        if (!ev.is_col && j >= prepped) prep(ev);
                         EvC &E = evc[j];
                         E.is_col = ev.is_col;
                         E.convex = ev.convex;
@@ -1249,50 +1771,96 @@ struct NestedClips {
                         E.y0 = ev.p.bbox.y0;
                         E.y1 = ev.p.bbox.y1;
                         E.ch[0].p = E.ch[1].p = nullptr;
+                        E.round = ev.round;
+                        E.dk = ev.dk;
                         if (ev.is_col) continue;
                         if (ev.chain) {
                             chains_of(ev, E.ch);
-                            const size_t N1 = size_t(NB) + 1;
-                            for (int s = 0; s < 2; s++) E.ch[s].sweep(bnd.data(), NB, st.data() + size_t(s) * N1, sx.data() + size_t(s) * 2 * N1);
-                            for (int k = 0; k < NB; k++) {
-                                BandEv &q = bev[size_t(k) * L + j];
-                                for (int s = 0; s < 2; s++) {
-                                    q.t0[s] = st[size_t(s) * N1 + size_t(k)];
-                                    q.t1[s] = st[size_t(s) * N1 + size_t(k) + 1];
-                                }
-                                // The skip test's bounds on the band's first and last rows (see clip_band).
-                                const double *v0 = sx.data() + 2 * size_t(k), *v1 = sx.data() + 2 * N1 + 2 * size_t(k);
-                                if (std::isnan(v0[0]) || std::isnan(v0[1]) || std::isnan(v1[0]) || std::isnan(v1[1])) {
-                                    q.xl = HUGE_VAL;
-                                    q.xr = -HUGE_VAL;
-                                    continue;
-                                }
-                                q.xl = std::max(std::min(v0[0], v1[0]), std::min(v0[1], v1[1]));
-                                q.xr = std::min(std::max(v0[0], v1[0]), std::max(v0[1], v1[1]));
-                            }
-                            continue;
+                            // Round clips need no sweep: the disk does the skip test, and the rows it cannot
+                            // decide search the chains themselves.
+                            ns |= !ev.round;
+                        } else {
+                            bin(ev);
+                            nb = true;
                         }
-                        for (int k = 0; k < NB; k++) cur[size_t(k)] = boff[size_t(k)][j];
-                        bin(ev, cur.data());
                     }
+                if (nb) bin_any.store(true, std::memory_order_relaxed);
+                if (ns) sweep_any.store(true, std::memory_order_relaxed);
             });
+            has_bins_ = bin_any.load();
+            const bool sweeps = sweep_any.load();
+            bed.resize(size_t(NB));
+            boff.resize(size_t(NB));
+            std::atomic<int> nk{0};
+            if (has_bins_)
+                Pool::get().parallel_for(nt, [&](int) {  // per band offsets
+                    for (int k; (k = nk.fetch_add(1)) < NB;) {
+                        std::vector<u32> &o = boff[size_t(k)];
+                        o.resize(L + 1);
+                        u32 run = 0;
+                        for (size_t j = 0; j < L; j++) {
+                            o[j] = run;
+                            if (!log[j].is_col && !log[j].chain) run += log[j].off[size_t(k) + 1] - log[j].off[size_t(k)];
+                        }
+                        o[L] = run;
+                        bed[size_t(k)].resize(run);
+                    }
+                });
+            if (sweeps) bev.resize(size_t(NB) * L);
+            ne = 0;
+            if (has_bins_ || sweeps)
+                Pool::get().parallel_for(nt, [&](int) {  // edges into the band arrays; sweeps
+                    std::vector<u32> cur(static_cast<size_t>(NB), 0u);
+                    std::vector<u32> st(2 * (size_t(NB) + 1));
+                    std::vector<double> sx(4 * (size_t(NB) + 1));
+                    for (size_t e; (e = ne.fetch_add(64)) < L;)
+                        for (size_t j = e; j < std::min(L, e + 64); j++) {
+                            Ev &ev = log[j];
+                            EvC &E = evc[j];
+                            if (ev.is_col || ev.round) continue;
+                            if (ev.chain) {
+                                const size_t N1 = size_t(NB) + 1;
+                                for (int s = 0; s < 2; s++) E.ch[s].sweep(bnd.data(), NB, st.data() + size_t(s) * N1, sx.data() + size_t(s) * 2 * N1);
+                                for (int k = 0; k < NB; k++) {
+                                    BandEv &q = bev[size_t(k) * L + j];
+                                    for (int s = 0; s < 2; s++) {
+                                        q.t0[s] = st[size_t(s) * N1 + size_t(k)];
+                                        q.t1[s] = st[size_t(s) * N1 + size_t(k) + 1];
+                                    }
+                                    // The skip test's bounds on the band's first and last rows (see clip_band).
+                                    const double *v0 = sx.data() + 2 * size_t(k), *v1 = sx.data() + 2 * N1 + 2 * size_t(k);
+                                    if (std::isnan(v0[0]) || std::isnan(v0[1]) || std::isnan(v1[0]) || std::isnan(v1[1])) {
+                                        q.xl = HUGE_VAL;
+                                        q.xr = -HUGE_VAL;
+                                        continue;
+                                    }
+                                    q.xl = std::max(std::min(v0[0], v1[0]), std::min(v0[1], v1[1]));
+                                    q.xr = std::min(std::max(v0[0], v1[0]), std::max(v0[1], v1[1]));
+                                }
+                                continue;
+                            }
+                            for (int k = 0; k < NB; k++) cur[size_t(k)] = boff[size_t(k)][j];
+                            bin(ev, cur.data());
+                        }
+                });
         }
         u64 t1 = cycles();
         cyc_bin += t1 - t0;
         auto band = [&](int k) {
             float c[3] = {col_start[0], col_start[1], col_start[2]};
             std::vector<double> xs;
+            std::vector<i32> er;
             std::vector<u8> nx;
             // Band-local bounds (written back at the end): blo/bhi of neighbouring bands share cache lines, and
             // every event updates them.
             int lo = blo[size_t(k)], hi = bhi[size_t(k)];
             const int base = band_r0(k), cnt = band_r0(k + 1) - base;
             std::vector<i32> la(a.begin() + base, a.begin() + base + cnt), lb(b.begin() + base, b.begin() + base + cnt);
-            const Edge *ed = bed[size_t(k)].data();
+            const Edge *ed = has_bins_ ? bed[size_t(k)].data() : nullptr;
             i32 amin = INT32_MAX, bmax = INT32_MIN;  // box of the band's live samples (see clip_band)
             for (int r = lo; r < hi; r++)
                 if (lb[size_t(r - base)] > la[size_t(r - base)]) amin = std::min(amin, la[size_t(r - base)]), bmax = std::max(bmax, lb[size_t(r - base)]);
-            const u32 *of = boff[size_t(k)].data();
+            const u32 *of = has_bins_ ? boff[size_t(k)].data() : nullptr;
             for (size_t j = 0; j < L; j++) {
                 if (lo >= hi || bad.load(std::memory_order_relaxed)) break;  // a dead band stays dead (clips only remove samples)
                 const EvC &e = evc[j];
@@ -1300,19 +1868,22 @@ struct NestedClips {
                 const Chain *ch = nullptr;
                 Chain lc[2];
                 const BandEv *q = nullptr;
-                if (e.ch[0].p) {
+                if (e.ch[0].p && e.round) {
+                    for (int s = 0; s < 2; s++) lc[s] = e.ch[s], lc[s].t0 = 0, lc[s].t1 = lc[s].len;
+                    ch = lc;
+                } else if (e.ch[0].p) {
                     q = &bev[size_t(k) * L + j];
                     for (int s = 0; s < 2; s++) lc[s] = e.ch[s], lc[s].t0 = q->t0[s], lc[s].t1 = q->t1[s];
                     ch = lc;
                 }
                 // The clip a few events on: its points where this band's searches start are far apart in memory
                 // from one clip to the next.
-                if (j + 8 < L && evc[j + 8].ch[0].p) {
+                if (j + 8 < L && evc[j + 8].ch[0].p && !evc[j + 8].round) {
                     const BandEv &qn = bev[size_t(k) * L + j + 8];
                     for (int s = 0; s < 2; s++) __builtin_prefetch(evc[j + 8].ch[s].ptr(qn.t0[s]));
                 }
-                clip_band(e.y0, e.y1, ed + of[j], ed + of[j + 1], lo, hi, c, xs, nx, la.data(), lb.data(), base, e.convex, amin, bmax, ch,
-                          q ? &q->xl : nullptr, lo == base && hi == base + cnt);
+                clip_band(e.y0, e.y1, of ? ed + of[j] : nullptr, of ? ed + of[j + 1] : nullptr, lo, hi, c, xs, nx, er, la.data(), lb.data(), base, e.convex, amin, bmax, ch,
+                          q ? &q->xl : nullptr, lo == base && hi == base + cnt, e.round ? &e.dk : nullptr);
             }
             blo[size_t(k)] = lo;
             bhi[size_t(k)] = hi;
