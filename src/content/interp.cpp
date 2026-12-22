@@ -1978,6 +1978,8 @@ struct PatternCtx {
     struct FormTex { int S; std::vector<float, Canvas::NoInit<float>> rgba; };       // premultiplied, S×S, row 0 at the BBox top
     std::unordered_map<u64, std::shared_ptr<FormTex>> form_tex;
     std::unordered_set<u64> active;  // patterns being rendered (cycle guard)
+    double tex_scale = 1;            // texels per device pixel of the group texture being built (1 on the page)
+    int dev_tex = 0;                 // page-level groups textured in the device frame (at most 8 a page)
     // Rectangle-set conversions (samp_compile) by the exact bytes of the path (points, subpath starts, rule):
     // the same stroked shape recurs across pattern cells. Empty optional: not a rectangle set.
     std::unordered_map<std::string, std::optional<std::vector<Rect>>> rectsets;
@@ -8292,16 +8294,36 @@ private:
         if (pc_->active.count(id)) return false;
         const GState &G = g();
         int S = 8;
-        double need = 0;
+        double need = 0, dev_need = 0, lvl_os = 1;
         int qstep = 0;
         auto qsize = [](int k) { return (int(std::ceil(64.0 * std::exp2(k / 4.0))) + 7) & ~7; };
-        if (big) {
+        // A page-level group (depth 0) is rendered in the device frame instead: its texture is the device box,
+        // painted 1:1. Resampling a texture rotated by an arbitrary angle, or a quarter-octave size not equal to
+        // the device size, at ~1 texel per pixel blurs and aliases every edge (a second filter on top of the
+        // rendering's own antialiasing); its children are textured as before (rotated inside it). A page-level
+        // group is rarely drawn twice at one place, so little reuse is lost (PARROCHA_TEXDEV=1: rotated only).
+        static const int tex_dev = [] { const char *e = getenv("PARROCHA_TEXDEV"); return e ? std::atoi(e) : 2; }();
+        const bool axis = (std::fabs(G.ctm.b) < 1e-9 && std::fabs(G.ctm.c) < 1e-9) || (std::fabs(G.ctm.a) < 1e-9 && std::fabs(G.ctm.d) < 1e-9);
+        const bool dev = big && pc_->depth == 0 && pc_->dev_tex < 8 && (tex_dev >= 2 || (tex_dev == 1 && !axis));
+        double dox = 0, doy = 0;
+        if (dev) {
+            dox = std::floor(dr.x0);
+            doy = std::floor(dr.y0);
+            S = (int(std::ceil(std::fmax(dr.x1 - dox, dr.y1 - doy))) + 7) & ~7;
+            if (S > 2048) return false;
+        } else if (big) {
             // Size from the form's own scale (not the rotated device box), in quarter-octave steps.
             double sxn = std::hypot(G.ctm.a, G.ctm.b) * std::fabs(v[2] - v[0]), syn = std::hypot(G.ctm.c, G.ctm.d) * std::fabs(v[3] - v[1]);
-            need = std::fmax(64.0, std::fmax(sxn, syn));
+            static const double tex_os = [] { const char *e = getenv("PARROCHA_TEXOS"); return e ? std::atof(e) : 1.0; }();
+            static const int tex_osmin = [] { const char *e = getenv("PARROCHA_TEXOSMIN"); return e ? std::atoi(e) : 1; }();
+            // Inside a texture built `tex_scale` times finer than the device, sizes are in device pixels again.
+            dev_need = std::fmax(sxn, syn) / pc_->tex_scale;
+            static const double tex_osmax = [] { const char *e = getenv("PARROCHA_TEXOSMAX"); return e ? std::atof(e) : 1e9; }();
+            lvl_os = pc_->depth >= tex_osmin && dev_need * tex_os <= tex_osmax ? tex_os : 1.0;
+            need = std::fmax(64.0, dev_need * lvl_os);
             qstep = int(std::ceil(4.0 * std::log2(need / 64.0)));
             S = qsize(qstep);
-            if (S > 2048) return false;
+            if (S > (tex_os > 1 ? 8192 : 2048)) return false;
         } else {
             while (S < ext) S *= 2;
         }
@@ -8311,6 +8333,12 @@ private:
             for (float f : {G.fill[0], G.fill[1], G.fill[2], G.stroke[0], G.stroke[1], G.stroke[2], big ? 1.f : G.fa, big ? 1.f : G.sa})
                 k = (k ^ hf(f)) * 0x100000001B3ull;
             if (big) k = (k ^ 0xB16) * 0x100000001B3ull;
+            if (dev)
+                for (double f : {G.ctm.a, G.ctm.b, G.ctm.c, G.ctm.d, G.ctm.e - dox, G.ctm.f - doy}) {
+                    u64 u;
+                    std::memcpy(&u, &f, 8);
+                    k = (k ^ u ^ 0xDE7) * 0x100000001B3ull;
+                }
             if (knock) k = (k ^ 0x4B0) * 0x100000001B3ull;
             return k;
         };
@@ -8320,9 +8348,9 @@ private:
         // whole nested chain at both sizes. A cached neighbour is used instead when it is larger (sampled finer
         // than needed) or at most 3% short of the needed size.
         static const bool no_near = getenv("PARROCHA_NONEARTEX") != nullptr;
-        if (big && !no_near && !pc_->form_tex.count(key)) {
+        if (big && !dev && !no_near && !pc_->form_tex.count(key)) {
             const int up = qsize(qstep + 1), dn = qstep > 0 ? qsize(qstep - 1) : 0;
-            if (up <= 2048) {
+            if (up <= 8192) {
                 if (auto it = pc_->form_tex.find(key_of(up)); it != pc_->form_tex.end() && it->second->S == up) { S = up; key = key_of(up); }
             }
             if (!pc_->form_tex.count(key) && dn >= 64 && dn >= 0.97 * need) {
@@ -8336,17 +8364,21 @@ private:
         if (auto it = pc_->form_tex.find(key); it != pc_->form_tex.end()) tex = it->second;
         else {
             n_build++;
+            if (dev) pc_->dev_tex++;
             Canvas tc(S, S, true);
             tc.knockout = knock;
             double x0 = std::fmin(v[0], v[2]), x1 = std::fmax(v[0], v[2]);
             double y0 = std::fmin(v[1], v[3]), y1 = std::fmax(v[1], v[3]);
             double sx = S / (x1 - x0), sy = S / (y1 - y0);
-            Mat m{sx, 0, 0, -sy, -x0 * sx, y1 * sy};
+            Mat m = dev ? G.ctm.then(Mat{1, 0, 0, 1, -dox, -doy}) : Mat{sx, 0, 0, -sy, -x0 * sx, y1 * sy};
             auto data = doc_.stream_data_shared(xo);  // decoded once: a form is often textured at several sizes or colours
             auto fres = doc_.get(xo, st_.intern("Resources"));
             if (data) {
                 pc_->active.insert(id);
                 pc_->depth++;
+                const double ts0 = pc_->tex_scale;
+                if (dev) pc_->tex_scale = 1;
+                else if (big) pc_->tex_scale = lvl_os;
                 Interp sub(doc_, tc, pc_, m);
                 double bb[4] = {x0, y0, x1, y1};
                 GState base = G;
@@ -8354,6 +8386,7 @@ private:
                 if (big) { base.fa = base.sa = 1; base.bm = 0; }
                 (void)sub.run_tile(Bytes{data->data(), data->size()}, fres && fres->is(Kind::Dict) ? *fres : parent_res, m, bb,
                                    nullptr, &base);
+                pc_->tex_scale = ts0;
                 pc_->depth--;
                 pc_->active.erase(id);
             }
@@ -8394,7 +8427,7 @@ private:
         double x0 = std::fmin(v[0], v[2]), x1 = std::fmax(v[0], v[2]);
         double y0 = std::fmin(v[1], v[3]), y1 = std::fmax(v[1], v[3]);
         double sx = S / (x1 - x0), sy = S / (y1 - y0);
-        Mat d2t = inv.then(Mat{sx, 0, 0, -sy, -x0 * sx, y1 * sy});
+        Mat d2t = dev ? Mat{1, 0, 0, 1, -dox, -doy} : inv.then(Mat{sx, 0, 0, -sy, -x0 * sx, y1 * sy});
         path_.clear();
         path_.move({v[0], v[1]});
         path_.line({v[2], v[1]});
@@ -8405,7 +8438,41 @@ private:
         path_.clear();
         SpanMask mk = rasterize(scratch_, Rule::NonZero, cv_.w, cv_.h);
         const PatternCtx::FormTex &T = *tex;
+        static const int tex_ns = [] { const char *e = getenv("PARROCHA_TEXNS"); return e ? std::atoi(e) : 2; }();
+        static const bool tex_bil = getenv("PARROCHA_TEXBIL") != nullptr;
+        auto shader_n = [&](int y, int xa, int xb, float *out) {
+            const int n = tex_ns;
+            const int S1 = T.S - 1;
+            const double S1d = double(S1);
+            auto ix = [S1d](double v) { return int(v > 0 ? (v < S1d ? v : S1d) : 0.0); };
+            for (int x = xa; x < xb; x++, out += 4) {
+                float a[4] = {0, 0, 0, 0};
+                for (int j = 0; j < n; j++)
+                    for (int i = 0; i < n; i++) {
+                        Pt q = d2t.apply({x + (i + 0.5) / n, y + (j + 0.5) / n});
+                        if (tex_bil) {
+                            double u = q.x - 0.5, v = q.y - 0.5;
+                            double fu = std::floor(u), fv = std::floor(v);
+                            int u0 = int(fu), v0 = int(fv);
+                            float wu = float(u - fu), wv = float(v - fv);
+                            for (int dj = 0; dj < 2; dj++)
+                                for (int di = 0; di < 2; di++) {
+                                    int uu = u0 + di, vv = v0 + dj;
+                                    if (uu < 0 || vv < 0 || uu > S1 || vv > S1) continue;
+                                    float w = (di ? wu : 1 - wu) * (dj ? wv : 1 - wv);
+                                    const float *p = T.rgba.data() + (size_t(vv) * size_t(T.S) + size_t(uu)) * 4;
+                                    for (int k = 0; k < 4; k++) a[k] += p[k] * w;
+                                }
+                            continue;
+                        }
+                        const float *p = T.rgba.data() + (size_t(ix(q.y)) * size_t(T.S) + size_t(ix(q.x))) * 4;
+                        for (int k = 0; k < 4; k++) a[k] += p[k];
+                    }
+                for (int k = 0; k < 4; k++) out[k] = a[k] / float(n * n);
+            }
+        };
         auto shader = [&](int y, int xa, int xb, float *out) {
+            if (tex_ns != 2) return shader_n(y, xa, xb, out);
             // The 4 sample positions of pixel xa, stepped by the matrix's x column for each next pixel.
             Pt q[4];
             for (int j = 0; j < 2; j++)
