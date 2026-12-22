@@ -73,7 +73,12 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   compact index, so page 1,000,000 of a 2-million-page file opens in a fraction of a second. Deep trees build
   that index over every object stream in parallel (headers, inflate and scan on the workers; most page dicts
   are recognised from their bytes without a parse), and chain-shaped trees place each node at its depth, so
-  a page is reached by a jump after a sequential check of the links.
+  a page is reached by a jump after a sequential check of the links. The index's prefilter classifies each
+  object in one branch-free pass over its names, page-tree dicts are scanned with token boundaries from SIMD
+  masks (`PARROCHA_NOPEEKMASK=1`: byte loops), kids are kept as 4-byte object numbers in reserved tables, and
+  the document's parallel phases run on the persistent worker pool (`PARROCHA_NODOCPOOL=1`: threads per
+  phase). Once the page is found, the object streams holding it, its inherited attributes and its resource
+  graph are decoded in parallel waves instead of one by one as the renderer asks (`PARROCHA_NOPREFETCHOBJ=1`).
 - **Filters**: an own inflate (table-driven, two interleaved decode chains, parallel decoding of large streams
   split at block boundaries, release of consumed pages), CCITT G3/G4, baseline and progressive JPEG, LZW,
   ASCII85/hex, run-length, PNG/TIFF predictors. In the parallel inflate, block boundaries are found with a

@@ -8,6 +8,7 @@
 #include "../src/syntax/lexer.hpp"
 #include "../src/content/tokpipe.hpp"
 #include "../src/func/type4.hpp"
+#include "../src/doc/document.hpp"
 #include <random>
 #include <string>
 
@@ -348,6 +349,92 @@ static void type4_nan_merge_mod() {
     CHECK(out[1] == 5);
 }
 
+
+// The tree index's byte scanners on random page-tree-like dicts (random key order, spacing, values, the odd
+// escape or string), placed at random offsets so the 128-byte masked window and the buffer's end fall anywhere:
+// the masked dict scanner gives what the bytewise one gives, and the object prefilter matches a plain search.
+static void tree_scanners() {
+    std::mt19937 rng(1234);
+    auto pick = [&](std::initializer_list<const char *> l) { return std::string(*(l.begin() + rng() % l.size())); };
+    auto num = [&](int maxd) {
+        std::string d;
+        int n = 1 + int(rng() % unsigned(maxd));
+        for (int i = 0; i < n; i++) d += char('0' + rng() % 10);
+        return d;
+    };
+    auto sp = [&]() -> std::string { return rng() % 12 ? pick({" ", " ", " ", "\n", "\r\n", "\t", "  ", "\f", ""}) : std::string(1, '\0'); };
+    auto value = [&](const std::string &key) -> std::string {
+        if (key == "/Kids") {
+            std::string v = "[" + sp();
+            int n = int(rng() % 4);
+            for (int i = 0; i < n; i++) v += num(rng() % 4 ? 7 : 19) + " " + num(rng() % 8 ? 1 : 3) + " R" + sp() + " ";
+            return v + "]";
+        }
+        switch (rng() % 12) {
+        case 0: return pick({"/Page", "/Pages", "/Pagex", "/P#61ge", "/Foo"});
+        case 1: return (rng() % 5 ? "" : "-") + num(rng() % 6 ? 8 : 20);
+        case 2: return num(7) + " 0 R";
+        case 3: return num(7) + " " + num(2) + sp() + "R";
+        case 4: return "[" + num(3) + " " + num(3) + sp() + num(4) + ".5 " + num(4) + "]";
+        case 5: return "<< /Font << /F1 " + num(5) + " 0 R >> >>";
+        case 6: return pick({"true", "false", "null", "(str)", "%c\n 1", "{x}", "+3", ".5", "-.25", "1.", "R"});
+        case 7: return num(3) + " " + num(3);
+        default: return key == "/Type" ? pick({"/Page", "/Pages"}) : num(9);
+        }
+    };
+    int checked = 0, handled = 0;
+    for (int iter = 0; iter < 40000; iter++) {
+        std::string d = "<<" + sp();
+        int nk = 1 + int(rng() % 6);
+        for (int k = 0; k < nk; k++) {
+            std::string key = pick({"/Type", "/Kids", "/Count", "/Parent", "/MediaBox", "/CropBox", "/Rotate", "/Resources",
+                                    "/Contents", "/Typ", "/Kidsx", "/Cou#6et", "/UserUnit"});
+            d += key + sp() + (rng() % 3 ? " " : "") + value(key) + sp();
+        }
+        d += rng() % 50 ? ">>" : ">";
+        std::string buf(size_t(rng() % 160), ' ');
+        const size_t pos = buf.size();
+        buf += d;
+        buf += std::string(size_t(rng() % 3 ? rng() % 200 : 0), rng() % 2 ? ' ' : 'x');
+        Bytes src{reinterpret_cast<const u8 *>(buf.data()), buf.size()};
+        NodeInfo a, b;
+        const int ra = test_fast_peek(src, pos, &a, true), rb = test_fast_peek(src, pos, &b, false);
+        bool same = ra == rb;
+        if (same && ra >= 0) {
+            same = a.has_kids == b.has_kids && a.typed_page == b.typed_page && a.typed_pages == b.typed_pages && a.count == b.count &&
+                   a.has_attr == b.has_attr && a.kids.size() == b.kids.size();
+            for (size_t i = 0; same && i < a.kids.size(); i++) same = a.kids[i].i == b.kids[i].i && a.kids[i].a == b.kids[i].a;
+            handled++;
+        }
+        if (!same) printf("  fast_peek masked/bytewise differ (%d/%d) on: %s\n", ra, rb, d.c_str());
+        CHECK(same);
+        // Prefilter against a plain search over the object's bytes.
+        const std::string_view o(d);
+        auto has = [&](std::string_view w) { return o.find(w) != std::string_view::npos; };
+        unsigned want = (has("/Type") ? 1u : 0u) | (has("/Kids") || has("#") ? 2u : 0u) |
+                        (has("%") || has("(") || has("/Medi") || has("/Crop") || has("/Rota") || has("/Reso") ? 4u : 0u);
+        const unsigned got = test_classify_obj(src.p + pos, d.size(), src.n - pos);
+        if (got != want) printf("  classify_obj %u, want %u on: %s\n", got, want, d.c_str());
+        CHECK(got == want);
+        checked++;
+    }
+    CHECK(handled > checked / 4);  // the generator mostly makes dicts the scanner takes
+    // Integers too long for 64 bits (upstream fuzz: a 25-digit /Count overflowed the old digit loop): the
+    // scanner declines them (the lexer decides), in both modes, wherever the window ends.
+    const std::string big = "1234567890123456789012345";
+    for (const std::string &d : {"<< /Type /Pages /Count " + big + " /Kids [1 0 R] >>", "<< /Type /Page /Parent " + big + " 0 R >>",
+                                  "<< /Kids [" + big + " 0 R 2 0 R] /Count 2 >>", "<< /Kids [3 " + big + " R] /Count 1 >>",
+                                  "<< /Count -" + big + " /Kids [] >>", "<< /MediaBox [0 0 " + big + " 9] /Type /Page >>"}) {
+        for (size_t pad : {size_t(0), size_t(200)}) {
+            const std::string buf = d + std::string(pad, ' ');
+            Bytes src{reinterpret_cast<const u8 *>(buf.data()), buf.size()};
+            NodeInfo ni;
+            CHECK(test_fast_peek(src, 0, &ni, true) == -1);
+            CHECK(test_fast_peek(src, 0, &ni, false) == -1);
+        }
+    }
+}
+
 int main() {
     type4_mod_chain();
     type4_mod_chain_mixed();
@@ -358,6 +445,7 @@ int main() {
     lexer_numbers();
     lexer();
     inflate_tests();
+    tree_scanners();
     printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
     return failures;
 }
