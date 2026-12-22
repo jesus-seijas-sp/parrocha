@@ -93,7 +93,9 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   where their anti-aliased edges meet (`PARROCHA_NOSEAMLESS=1` composites each fill on its own).
 - **Fonts**: Type 1 (with its charstring interpreter), CFF/Type 1C, TrueType (with composite glyphs), Type 3,
   and CID-keyed composite fonts (embedded CMaps with mixed-width codespaces, vertical writing).
-- **Functions and shadings**: PostScript (type 4) functions are compiled to a register program, with range
+- **Functions and shadings**: PostScript (type 4) functions are compiled to a register program (built from a
+  hash-consed graph in which bitwise-exact identities are canonical: + and · commute, x − c = x + (−c), x + x = 2·x;
+  so differently spelled copies of one step share one program; `PARROCHA_NOCANON=1`), with range
   analysis that moves integer-valued code to 32-bit integer lanes and SIMD kernels for the hot operators;
   long chains of `(c + a·b + k) mod p` with a small odd p run exactly in 16-bit Montgomery form;
   the body of an iterated function (each unit's test and update) is compiled to a fused loop that keeps its

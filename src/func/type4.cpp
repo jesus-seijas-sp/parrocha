@@ -270,15 +270,47 @@ struct Compiler {
     Graph &g;
     const Parsed &P;
     u64 budget = 1ull << 26;
+    // The function uses no operator that can tell +0 from −0 by a result other than a zero (div, idiv, atan, exp):
+    // then two values that differ only in the sign of a zero stay that way through every operation, compare equal,
+    // and give the same colour, so −(a − b) may stand for b − a (they differ only when a = b: −0 against +0).
+    bool zero_sign_free = false;
 
     Result<bool> fail_underflow() { return fail(Err::Syntax, "type 4: stack underflow"); }
 
     u32 unary(Op op, Ty ty, u32 a) {
         if (g.is_const(a)) return g.cnst(eval1(op, g.nodes[a].k, 0, 0), ty);
+        static const bool no_canon = getenv("PARROCHA_NOCANON") != nullptr;
+        if (!no_canon && zero_sign_free && op == Op::Neg && g.nodes[a].op == Op::Sub)
+            return binary(Op::Sub, g.nodes[a].ty, g.nodes[a].b, g.nodes[a].a);
         return g.add(op, ty, a);
     }
     u32 binary(Op op, Ty ty, u32 a, u32 b) {
         if (g.is_const(a) && g.is_const(b)) return g.cnst(eval1(op, g.nodes[a].k, g.nodes[b].k, 0), ty);
+        static const bool no_canon = getenv("PARROCHA_NOCANON") != nullptr;
+        if (!no_canon) {
+            // Bitwise-exact identities in IEEE arithmetic, so that equivalent spellings of one computation (`2 mul`
+            // and `dup add`, `1 add` and `-1 sub`, `x 16 mul` and `16 x mul`) become the same node: units that only
+            // differ in them then share a program, and the program sequence keeps its period (Brent, fused runs).
+            // x − c = x + (−c) by definition; x + x = 2·x (one rounding of the same exact value); + and · commute.
+            if (op == Op::Sub && g.is_const(b)) { op = Op::Add; b = g.cnst(-g.nodes[b].k, g.nodes[b].ty); }
+            // x + (−y) = x − y and x − (−y) = x + y, by definition
+            if (op == Op::Add && g.nodes[a].op == Op::Neg && !g.is_const(b)) std::swap(a, b);
+            if ((op == Op::Add || op == Op::Sub) && g.nodes[b].op == Op::Neg && g.nodes[b].ty == ty) {
+                op = op == Op::Add ? Op::Sub : Op::Add;
+                b = g.nodes[b].a;
+                if (op == Op::Sub && g.is_const(b)) { op = Op::Add; b = g.cnst(-g.nodes[b].k, g.nodes[b].ty); }
+            }
+            if (op == Op::Add && a == b) { op = Op::Mul; b = g.cnst(2, g.nodes[a].ty == Ty::Int ? Ty::Int : Ty::Real); }
+            switch (op) {
+            case Op::Add: case Op::Mul: case Op::Eq: case Op::Ne: case Op::And: case Op::Or: case Op::Xor:
+            case Op::AndBool: case Op::OrBool: case Op::XorBool:
+                // constants second (the immediate forms expect them there), otherwise by node id
+                if (g.is_const(a) && !g.is_const(b)) std::swap(a, b);
+                else if (!g.is_const(a) && !g.is_const(b) && a > b) std::swap(a, b);
+                break;
+            default: break;
+            }
+        }
         return g.add(op, ty, a, b);
     }
     // Comparisons are canonicalised: gt → lt with swapped operands, ge → le.
@@ -736,6 +768,28 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
     auto &I = *fn->impl;
     Graph g;
     Compiler C{g, P};
+    {
+        // div and idiv by a non-zero number literal keep a zero's sign as the only difference (±0 / c = ±0)
+        bool sens = false;
+        double prev_num = 0;
+        bool prev_is_num = false;
+        for (size_t k = i; k < code.n && !sens;) {
+            const u8 ch = code.p[k];
+            if (is_white(ch) || ch == '{' || ch == '}') { k++; continue; }
+            size_t e = k;
+            while (e < code.n && !is_white(code.p[e]) && code.p[e] != '{' && code.p[e] != '}') e++;
+            std::string w(reinterpret_cast<const char *>(code.p) + k, e - k);
+            char *end = nullptr;
+            const double v = std::strtod(w.c_str(), &end);
+            const bool num = end && *end == 0 && !w.empty();
+            if (w == "div" || w == "idiv") sens = !(prev_is_num && prev_num != 0);
+            else if (w == "atan" || w == "exp") sens = true;
+            prev_is_num = num;
+            prev_num = v;
+            k = e;
+        }
+        C.zero_sign_free = !sens;
+    }
     // Cut the top level into units ending at each if/ifelse.
     size_t depth = size_t(nin);
     std::unordered_map<std::string, u32> prog_of;  // signature → program
@@ -1244,10 +1298,23 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
         fprintf(stderr, "type4 programs: %zu instrs, max_regs %u, consts %zu; by op:", total, I.max_regs, I.consts.size());
         for (int o = 0; o < 64; o++) if (hist[o]) fprintf(stderr, " %d:%zu", o, hist[o]);
         fprintf(stderr, "\n");
-        for (size_t q = 0; q < I.programs.size(); q++)
+        for (size_t q = 0; q < I.programs.size(); q++) {
             fprintf(stderr, "  program %zu: din %u if %d idfalse %d brent %d counters %llx out %zu\n", q, I.programs[q].din,
                     I.programs[q].has_if, I.programs[q].identity_on_false, I.programs[q].brent,
                     (unsigned long long)I.programs[q].counters, I.programs[q].out_then.size());
+            if (getenv("PARROCHA_TRAZA_PROG")) {
+                const Program &pq = I.programs[q];
+                auto dump = [&](const char *nm, const std::vector<Instr> &v) {
+                    for (const Instr &x : v)
+                        fprintf(stderr, "    %s op%d d%u a%u b%u c%u k%g%s%g\n", nm, int(x.op), x.dst, x.a, x.b, x.c, x.k,
+                                x.bimm ? " kb=" : " ", x.kb);
+                };
+                dump("pre", pq.pre); dump("then", pq.then_); dump("else", pq.else_);
+                fprintf(stderr, "    cond r%u out_then", pq.cond);
+                for (u16 r : pq.out_then) fprintf(stderr, " r%u", r);
+                fprintf(stderr, "\n");
+            }
+        }
     }
     I.run_end.resize(I.seq.size());
     for (size_t k = I.seq.size(); k-- > 0;)
@@ -1255,7 +1322,7 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
     if (getenv("PARROCHA_TRAZA")) {
         fprintf(stderr, "  runs:");
         int shown = 0;
-        for (size_t k = 0; k < I.seq.size() && shown < 12; k = I.run_end[k], shown++)
+        for (size_t k = 0, lim = getenv("PARROCHA_TRAZA_RUNS") ? size_t(atoi(getenv("PARROCHA_TRAZA_RUNS"))) : 12; k < I.seq.size() && size_t(shown) < lim; k = I.run_end[k], shown++)
             fprintf(stderr, " [p%u x%zu]", I.seq[k], size_t(I.run_end[k] - k));
         fprintf(stderr, "\n");
     }
