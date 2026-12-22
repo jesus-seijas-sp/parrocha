@@ -385,7 +385,8 @@ static void type4_orbit_runs() {
 // their boundaries (c = 1/4, the contact point −3/4, multipliers 1 − 10^-k: closed only when provable, else
 // iterated), outside, with and without an orbit trap. A later test of z that the certificate decides on its
 // discs (zx > 0) may let it close lanes; a run whose final z is read otherwise (an output, a later sum) must
-// close nothing.
+// close nothing. The margin shortcut (Type4::lanes_margin, a level of detail) closes lanes only where nothing but
+// the step is tested; here it agrees with iterating, the grid's near-boundary points included.
 static void type4_mandel_runs() {
     const std::string step = " { 2 copy mul 2 mul 4 index add 3 1 roll dup mul exch dup mul exch sub 4 index add exch "
                              "3 2 roll 1 add 3 1 roll } if\n";
@@ -430,9 +431,9 @@ static void type4_mandel_runs() {
             Type4 &ty = **f;
             for (int k = 0; k < nout; k++) ty.range[2 * k] = -1e300, ty.range[2 * k + 1] = 1e300;
             auto s = ty.make_scratch();
-            const u64 before = Type4::lanes_closed();
+            const u64 before = Type4::lanes_closed(), mbefore = Type4::lanes_margin();
             ty.eval(in.data(), out.data(), n, *s);
-            const u64 closed = Type4::lanes_closed() - before;
+            const u64 closed = Type4::lanes_closed() - before, margin = Type4::lanes_margin() - mbefore;
             int bad = 0;
             for (int i = 0; i < n; i++) {
                 const double cx = cs[size_t(i)].first, cy = cs[size_t(i)].second;
@@ -450,6 +451,7 @@ static void type4_mandel_runs() {
                 if (t == "sum") k = k + zx * 1000;
                 bool ok = out[size_t(i)] == k;
                 if (t == "z") ok = ok && out[size_t(Type4::LANES) + size_t(i)] == zx && out[size_t(2 * Type4::LANES) + size_t(i)] == zy;
+                if (!ok && bad < 6) printf("    c %.17g %.17g: k %.17g out %.17g\n", cx, cy, k, out[size_t(i)]);
                 bad += !ok;
             }
             CHECK(bad == 0);
@@ -457,6 +459,9 @@ static void type4_mandel_runs() {
             const bool off = getenv("PARROCHA_NOMANDEL") || ((with_trap || t == "read") && getenv("PARROCHA_NOMANDELTRAP"));
             if (t.empty() || t == "read") CHECK(off ? closed == 0 : closed > 100);  // closed lanes (not near the boundaries)
             else CHECK(closed == 0);                            // z is read: it must not
+            const bool moff = getenv("PARROCHA_NOMANDEL") || getenv("PARROCHA_NOMANDELMARGIN");
+            if (t.empty() && !with_trap) CHECK(moff ? margin == 0 : margin > 100);
+            else CHECK(margin == 0);  // a trap or a later test: the margin shortcut must not apply
         }
 }
 
