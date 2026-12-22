@@ -1,6 +1,7 @@
 // Unit tests (no framework). Exit code = number of failures.
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 #include "../src/filter/inflate.hpp"
 #include "../src/syntax/lexer.hpp"
@@ -217,8 +218,64 @@ static void type4_mod_chain() {
     }
 }
 
+// Type 4 escape-time loop whose test is spelt `4 lt` or `4 ge not` at random per iteration: they differ only for
+// NaN, which the Domain rules out, so the NaN-blind merge leaves one loop program. NaN inputs take the unmerged
+// sequence and keep each spelling's own NaN behaviour.
+static void type4_nan_merge() {
+    std::mt19937 rng(11);
+    const int N = 300;
+    std::vector<int> variant(N);
+    std::string code = "{ 0 0 0\n";
+    for (int &v : variant) {
+        v = int(rng() % 2);
+        code += "1 index dup mul 1 index dup mul add ";
+        code += v ? "4 ge not" : "4 lt";
+        code += " { 2 copy mul 2 mul 4 index add 3 1 roll dup mul exch dup mul exch sub 4 index add exch "
+                "3 2 roll 1 add 3 1 roll } if\n";
+    }
+    code += "pop pop exch pop exch pop " + std::to_string(N) + " div }";
+    const double dom[4] = {-2, 1, -1.5, 1.5};
+    auto f = compile_type4(Bytes{reinterpret_cast<const u8 *>(code.data()), code.size()}, 2, 1, dom);
+    CHECK(f.has_value());
+    if (!f) return;
+    Type4 &t = **f;
+    t.range[0] = 0, t.range[1] = 1;
+    const bool off = getenv("PARROCHA_NONANMERGE") != nullptr;
+    CHECK(t.programs() == 4);                   // head, the two spellings, tail
+    CHECK(t.programs_used() == (off ? 4 : 3));  // one spelling left
+    for (int with_nan = 0; with_nan < 2; with_nan++) {
+        const int n = 2000;
+        std::vector<double> in(size_t(2) * Type4::LANES), out(size_t(Type4::LANES));
+        for (int i = 0; i < n; i++) {
+            in[size_t(i)] = -2 + 3 * double(rng() % 100000) / 100000.0;
+            in[size_t(Type4::LANES) + size_t(i)] = -1.5 + 3 * double(rng() % 100000) / 100000.0;
+            if (with_nan && i % 7 == 0) in[size_t(i % 2) * Type4::LANES + size_t(i)] = NAN;
+        }
+        auto s = t.make_scratch();
+        t.eval(in.data(), out.data(), n, *s);
+        int bad = 0;
+        for (int i = 0; i < n; i++) {
+            const double cx = in[size_t(i)], cy = in[size_t(Type4::LANES) + size_t(i)];
+            double zx = 0, zy = 0, k = 0;
+            for (int v : variant) {
+                const double r = zx * zx + zy * zy;
+                if (v ? !(4 <= r) : r < 4) {
+                    const double y = zx * zy * 2 + cy;
+                    zx = (zx * zx - zy * zy) + cx;
+                    zy = y;
+                    k += 1;
+                }
+            }
+            if (out[size_t(i)] != k / N) bad++;
+        }
+        CHECK(bad == 0);
+        if (bad) printf("  nan merge (nan inputs %d): %d of %d lanes differ\n", with_nan, bad, n);
+    }
+}
+
 int main() {
     type4_mod_chain();
+    type4_nan_merge();
     token_pipe();
     numbers();
     lexer_numbers();

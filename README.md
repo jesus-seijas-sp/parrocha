@@ -95,7 +95,10 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   and CID-keyed composite fonts (embedded CMaps with mixed-width codespaces, vertical writing).
 - **Functions and shadings**: PostScript (type 4) functions are compiled to a register program (built from a
   hash-consed graph in which bitwise-exact identities are canonical: + and · commute, x − c = x + (−c), x + x = 2·x;
-  so differently spelled copies of one step share one program; `PARROCHA_NOCANON=1`), with range
+  so differently spelled copies of one step share one program; `PARROCHA_NOCANON=1`); comparisons that differ
+  only on NaN (`a b gt` and `a b le not`) share a program in the units where a forward interval analysis of the
+  unit sequence, from the Domain and refined by each test's outcome, proves no NaN reaches them (batches with a
+  NaN input run the unmerged sequence; `PARROCHA_NONANMERGE=1` turns it off), with range
   analysis that moves integer-valued code to 32-bit integer lanes and SIMD kernels for the hot operators;
   long chains of `(c + a·b + k) mod p` with a small odd p run exactly in 16-bit Montgomery form;
   the body of an iterated function (each unit's test and update) is compiled to a fused loop that keeps its
