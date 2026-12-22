@@ -64,13 +64,13 @@ struct Node {
     double k = 0;  // Const value / Slot index
 };
 
-struct Item {  // parsed program element
-    enum Kind : u8 { Num, Word, If, IfElse } kind;
+struct Item {  // parsed program element (fields ordered for size: a large program has millions)
     double num = 0;
-    bool is_int = false;
     std::string_view word;
     u32 p1 = 0, p2 = 0;  // procedure indices
     u32 end = 0;         // source offset just after the item
+    enum Kind : u8 { Num, Word, If, IfElse } kind;
+    bool is_int = false;
 };
 
 struct Parsed {
@@ -514,7 +514,8 @@ using i16 = int16_t;
 // d = reduce(mont(a·b) + K + c) on 16-bit lanes (16 per AVX2 op, no int32 multiplies, no float quotient), and the
 // registers the run writes are moved back to canonical [0, p). Exact: every step is the same residue mod p, and
 // the bounds (|value| <= red_max after each reduce, |a·b| < p·2^15 for the Montgomery step, sums inside int16)
-// are certified when the chain is built, by trying every int16 input of the reduction.
+// are certified when the chain is built, by trying every int16 input of the reduction. On x86 the chain takes
+// more forms of step and chain_offsets / chain_bounds (below) decide its constants and reductions.
 struct ModChain {
     i32 p = 0;
     i16 qinv = 0;          // p^-1 mod 2^16 (signed)
@@ -524,9 +525,156 @@ struct ModChain {
     i64 rinv = 0;          // 2^-16 mod p
     std::vector<u16> regs;     // registers the run touches (local index = position)
     std::vector<u8> in, out;   // per local register: read before written / written
-    struct Step { u8 d, a, b, c; i16 K; };
+    // kind 0: d = c + a·b + k. x86 only: kind 1, d = c + a·m + k with m an integer constant, as C = m·2^16 mod p
+    // (centred) and CQ = C·qinv mod 2^16, so the Montgomery product needs one multiply less; kind 2, kind 0 with
+    // b = a (one load less); red = 0, the sum is left unreduced (chain_bounds proves every later use of it stays
+    // inside int16); addk = 0, K is 0 and not added (see chain_offsets).
+    struct Step { u8 d, a, b, c; i16 K; u8 kind = 0, red = 1, addk = 1; i16 C = 0, CQ = 0; };
     std::vector<Step> steps;
+    std::vector<i32> off;  // per local register, empty for none: its final row holds x·2^16 + off (mod p)
+    bool hrs = false;  // x86: reduce with q = round(s·W / 2^15) (one mulhrs) instead of Barrett
+    i16 W = 0;
+    int block = 0;     // lanes per exec block (0: the default) for long chains
 };
+
+// Constants folded into offsets (x86): a row may hold its value plus a known offset δ (mod p, in Montgomery units)
+// as long as it is never an operand of an a·b step (the cross terms would need multiplies). With δ_a, δ_c the
+// operands' offsets, a step computing c + a·m + K yields the true value plus δ_c + m·δ_a + K' − K, so a step whose
+// result is never such an operand drops its constant (K' = 0, one add less per vector, a smaller bound) and its
+// result carries δ = δ_c + m·δ_a − K; the others add K' = K − δ_c − m·δ_a and carry none. The registers' final
+// offsets are taken out when the rows are moved back.
+void chain_offsets(ModChain &C) {
+    const i64 p = C.p;
+    const size_t NR = C.regs.size(), n = C.steps.size();
+    std::vector<u8> need0(NR, 0), zero(n);  // need0: the row's current value is an operand of a later a·b step
+    for (size_t s = n; s-- > 0;) {
+        const ModChain::Step &st = C.steps[s];
+        zero[s] = need0[st.d];
+        need0[st.d] = 0;
+        if (st.kind != 1) need0[st.a] = need0[st.b] = 1;
+    }
+    std::vector<i64> d(NR, 0);
+    auto centred = [&](i64 v) { v %= p; if (v < 0) v += p; return v > p / 2 ? v - p : v; };
+    for (size_t s = 0; s < n; s++) {
+        ModChain::Step &st = C.steps[s];
+        i64 base = d[st.c];
+        if (st.kind == 1) base += (i64(st.C) % p + p) % p * C.rinv % p * d[st.a];  // m = C·2^-16
+        base %= p;
+        if (zero[s]) {
+            st.K = i16(centred(i64(st.K) - base));
+            d[st.d] = 0;
+        } else {
+            d[st.d] = (base - st.K) % p;
+            st.K = 0;
+        }
+        st.addk = st.K != 0;
+    }
+    C.off.assign(NR, 0);
+    for (size_t r = 0; r < NR; r++) C.off[r] = i32(((d[r] % p) + p) % p);
+}
+
+// Lazy reduction (x86): which steps of C reduce their sum, from a bound on |value| per register. The Montgomery
+// product (hi − hm) of any two int16 values is exact, (a·b − m·p) / 2^16 with |m| <= 2^15, so its magnitude is at
+// most (|a|·|b| + 2^15·p) / 2^16 whatever the operands; a step's sum c + product + K is then exact while its bound
+// stays inside int16 (the wrapping adds give the true value), and a reduction is needed only to keep later bounds
+// small. A reduction need not be complete either: s − q·p with q = round(s·W / 2^15), W = round(2^15 / p), one
+// mulhrs, leaves a little more than p/2 (|s|·|1 − W·p / 2^15| more), which the bounds take as they are; it is
+// used unless Barrett (two operations more) makes the whole chain cheaper. A step reduces when its bound would
+// pass a threshold T, tried over a range of values. Both reductions are certified (no wrap, the bound on their
+// result for each bound on their input) over every int16 input. False: no schedule keeps every sum inside int16
+// (the chain is not used).
+bool chain_bounds(ModChain &C) {
+    const i32 p = C.p, sh = C.sh;
+    const i32 W = i32(std::lround(32768.0 / p));
+    auto barrett = [&](i32 sv) { return i32(i16((i16((sv * C.V) >> 16) + (1 << (sh - 1))) >> sh)); };
+    auto hrs = [&](i32 sv) { return i32(i16((sv * W + (1 << 14)) >> 15)); };  // vpmulhrsw
+    struct Red {
+        i32 s_ok = 32767;              // every |s| <= s_ok reduces without wrapping
+        std::vector<i32> rb;           // rb[S]: the largest |result| for |s| <= S
+    } red[2];
+    for (int v = 0; v < 2; v++) {
+        Red &R = red[v];
+        for (i32 sv = -32768; sv <= 32767; sv++) {
+            const i32 q = v ? hrs(sv) : barrett(sv);
+            if (i32(i16(i16(sv) - i16(q * p))) != sv - q * p) R.s_ok = std::min(R.s_ok, std::abs(sv) - 1);
+        }
+        R.rb.assign(size_t(R.s_ok) + 1, 0);
+        for (i32 S = 0; S <= R.s_ok; S++) {
+            i32 m = S ? R.rb[size_t(S - 1)] : 0;
+            for (i32 sv : {S, -S}) m = std::max(m, std::abs(sv - (v ? hrs(sv) : barrett(sv)) * p));
+            R.rb[size_t(S)] = m;
+        }
+    }
+    const size_t NR = C.regs.size();
+    // Reductions for NT thresholds at once (independent bound chains: the walk is latency bound), or -1 where
+    // some sum may leave int16; T < 0: every step reduces.
+    constexpr int NT = 8;
+    auto sim = [&](const Red &R, const i32 *T, i64 *nred) {
+        i32 b[32][NT];
+        for (size_t r = 0; r < NR; r++)
+            for (int t = 0; t < NT; t++) b[r][t] = C.in[r] ? p / 2 : 0;
+        bool bad[NT] = {};
+        for (int t = 0; t < NT; t++) nred[t] = 0;
+        for (const ModChain::Step &st : C.steps) {
+            const i64 kc = st.kind == 1 ? std::abs(i64(st.C)) : -1;
+            for (int t = 0; t < NT; t++) {
+                const i64 prod = i64(b[st.a][t]) * (kc >= 0 ? kc : i64(b[st.b][t]));
+                const i64 S = i64(u64(prod + 32768 * i64(p)) >> 16) + std::abs(i64(st.K)) + b[st.c][t];
+                const bool r = S > T[t];
+                bad[t] |= S > (r ? R.s_ok : 32767);
+                b[st.d][t] = bad[t] ? 0 : r ? R.rb[size_t(S)] : i32(S);
+                nred[t] += r;
+            }
+        }
+        for (int t = 0; t < NT; t++)
+            if (bad[t]) nred[t] = -1;
+    };
+    // Cost per reduction in vector operations: Barrett 5, mulhrs 3.
+    int bestv = -1;
+    i32 bestT = -1;
+    i64 best = -1;
+    auto consider = [&](int v, const i32 *T) {
+        i64 n[NT];
+        sim(red[v], T, n);
+        for (int t = 0; t < NT; t++)
+            if (n[t] >= 0 && (best < 0 || n[t] * (v ? 3 : 5) < best)) best = n[t] * (v ? 3 : 5), bestT = T[t], bestv = v;
+    };
+    for (int v = 0; v < 2; v++) {
+        i32 T[NT];
+        for (int t = 0; t < NT; t++) T[t] = t == 0 ? -1 : 32767 - 4096 * (t - 1);
+        consider(v, T);
+    }
+    if (best < 0) return false;
+    if (bestT >= 0) {
+        i32 T[NT];
+        for (int t = 0; t < NT; t++) T[t] = std::clamp(bestT - 1792 + 512 * t, 0, 32767);
+        consider(bestv, T);
+    }
+    // The chosen schedule, recorded.
+    {
+        const Red &R = red[bestv];
+        i64 b[32];
+        for (size_t r = 0; r < NR; r++) b[r] = C.in[r] ? p / 2 : 0;
+        for (ModChain::Step &st : C.steps) {
+            const i64 prod = b[st.a] * (st.kind == 1 ? std::abs(i64(st.C)) : b[st.b]);
+            const i64 S = i64(u64(prod + 32768 * i64(p)) >> 16) + std::abs(i64(st.K)) + b[st.c];
+            st.red = S > bestT;
+            b[st.d] = st.red ? R.rb[size_t(S)] : S;
+        }
+    }
+    C.hrs = bestv == 1;
+    C.W = i16(W);
+    // A long chain amortises its per-step overhead (and the mispredicted branch on the step's form) over more
+    // lanes: the executor hands it whole batches, which it walks in L1-sized blocks.
+    if (C.steps.size() >= 1024) C.block = Type4::LANES;
+    if (getenv("PARROCHA_TRAZA")) {
+        i64 nred = 0;
+        for (const ModChain::Step &st : C.steps) nred += st.red;
+        fprintf(stderr, "type4: mod chain p %d: %zu steps, %lld reduced by %s (threshold %d)\n", p, C.steps.size(),
+                (long long)nred, C.hrs ? "mulhrs" : "Barrett", bestT);
+    }
+    return true;
+}
 
 struct Instr {
     Op op;
@@ -567,6 +715,7 @@ struct Program {
     struct SkipOp { Op op; bool bimm; i32 a, b; double kb; };
     std::vector<SkipOp> skip;                  // empty: not planned
     i32 skip_cond = -1;                        // the op computing cond
+    int exec_block = 0;  // lanes per strip-mined block of `then_` (0: the default), set for long mod chains
 };
 
 #include "type4_x64.inc"
@@ -615,6 +764,11 @@ int Type4::batch_hint() const {
     for (const auto &p : impl->programs)
         if (p.has_if) return LANES;
     static const int straight = getenv("PARROCHA_LANES") ? atoi(getenv("PARROCHA_LANES")) : 256;
+    // A long mod chain wants batches as large as they come (see chain_bounds): its per-step overhead, paid once
+    // per batch, outweighs the coarser balance between threads.
+    static const int chained = getenv("PARROCHA_CHAINLANES") ? atoi(getenv("PARROCHA_CHAINLANES")) : LANES;
+    for (const auto &p : impl->programs)
+        if (p.exec_block > 0) return std::clamp(chained, 8, LANES);
     return std::clamp(straight, 8, LANES);
 }
 
@@ -720,6 +874,7 @@ struct Gen {
         }
         for (u32 r : roots) last_at[r] = 0;
         for (u32 r : live_after) last_at[r] = 0;
+        code.reserve(code.size() + order.size());  // one instruction per node: no copies while growing
         for (size_t i = 0; i < order.size(); i++) {
             u32 n = order[i];
             const Node &nd = g.nodes[n];
@@ -1242,6 +1397,9 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
     i++;
     if (code.n > 0xFFFFFFF0u) return fail(Err::Budget, "type 4: program too large");
     P.procs.emplace_back();  // the top level, parsed unit by unit below
+    // Room for every token up front (address space only: pages are touched as items arrive), so a program of
+    // millions of tokens is not copied, and its pages faulted in again, at each doubling.
+    P.procs[0].reserve(code.n / 3 + 16);
     auto fn = std::make_unique<Type4>();
     fn->impl = std::make_unique<Type4::Impl>();
     fn->nin = nin;
@@ -1254,21 +1412,23 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
     {
         // div and idiv by a non-zero number literal keep a zero's sign as the only difference (±0 / c = ±0)
         bool sens = false;
-        double prev_num = 0;
-        bool prev_is_num = false;
+        std::string_view prev;  // the previous token, read as a number only before div / idiv
         for (size_t k = i; k < code.n && !sens;) {
             const u8 ch = code.p[k];
             if (is_white(ch) || ch == '{' || ch == '}') { k++; continue; }
             size_t e = k;
             while (e < code.n && !is_white(code.p[e]) && code.p[e] != '{' && code.p[e] != '}') e++;
-            std::string w(reinterpret_cast<const char *>(code.p) + k, e - k);
-            char *end = nullptr;
-            const double v = std::strtod(w.c_str(), &end);
-            const bool num = end && *end == 0 && !w.empty();
-            if (w == "div" || w == "idiv") sens = !(prev_is_num && prev_num != 0);
-            else if (w == "atan" || w == "exp") sens = true;
-            prev_is_num = num;
-            prev_num = v;
+            const std::string_view w(reinterpret_cast<const char *>(code.p) + k, e - k);
+            if (w == "div" || w == "idiv") {
+                const std::string ps(prev);
+                char *end = nullptr;
+                const double v = std::strtod(ps.c_str(), &end);
+                const bool num = end && *end == 0 && !ps.empty();
+                sens = !(num && v != 0);
+            } else if (w == "atan" || w == "exp") {
+                sens = true;
+            }
+            prev = w;
             k = e;
         }
         C.zero_sign_free = !sens;
@@ -1669,6 +1829,13 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
         }
         // Runs of IMulAddAddModK with one small odd modulus become one IModChain (int16 Montgomery lanes).
         static const bool nochain = getenv("PARROCHA_NOMODCHAIN") != nullptr;
+        // x86: the chain also takes linear steps t = a·m; t = t + k; d = (c + t) mod p (m, k constants) and leaves
+        // most sums unreduced (see chain_bounds).
+#if PARROCHA_AVX2
+        static const bool lazy = getenv("PARROCHA_NOLAZYCHAIN") == nullptr;
+#else
+        constexpr bool lazy = false;
+#endif
         if (nint > 0 && !nochain) {
             auto build = [](i32 p) -> std::unique_ptr<ModChain> {
                 if (p < 3 || p > 16381 || !(p & 1)) return nullptr;
@@ -1714,16 +1881,28 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
             std::vector<Instr> f;
             f.reserve(outv.size());
             size_t nchains = 0, nsteps = 0;
+            // Instructions forming the chain step at k with modulus p: 1 (IMulAddAddModK), 3 (the linear triple, x86)
+            // or 0 (none). Every dividend is proven >= 0, so the canonical residue is the instruction's result.
+            auto step_len = [&](size_t k, double p) -> size_t {
+                const Instr &y = outv[k];
+                auto small = [](double v) { return v == std::trunc(v) && std::fabs(v) < 1e9; };
+                if (y.op == Op::IMulAddAddModK) return y.nonneg && y.k == p && small(y.kb) ? 1 : 0;
+                if (!lazy || y.op != Op::IMul || !y.bimm || k + 2 >= outv.size()) return 0;
+                const Instr &ad = outv[k + 1], &md = outv[k + 2];
+                const u16 t = y.dst;
+                const bool ok = ad.op == Op::IAdd && ad.bimm && ad.a == t && ad.dst == t && md.op == Op::IAddModK &&
+                                !md.bimm && md.nonneg && md.k == p && md.dst == t && (md.a == t) != (md.b == t) &&
+                                small(y.kb) && small(ad.kb);
+                return ok ? 3 : 0;
+            };
             for (size_t i = 0; i < outv.size();) {
                 const Instr &x = outv[i];
-                auto ok = [&](const Instr &y) {
-                    return y.op == Op::IMulAddAddModK && y.nonneg && y.k == x.k && y.kb == std::trunc(y.kb) && std::fabs(y.kb) < 1e9;
-                };
-                size_t j = i;
-                if (x.op == Op::IMulAddAddModK && x.k == std::trunc(x.k) && std::fabs(x.k) < 1e6)
-                    while (j < outv.size() && ok(outv[j])) j++;
+                double pk = x.op == Op::IMulAddAddModK ? x.k : (lazy && x.op == Op::IMul && i + 2 < outv.size()) ? outv[i + 2].k : 0;
+                size_t j = i, nst = 0;
+                if (pk == std::trunc(pk) && std::fabs(pk) < 1e6)
+                    for (size_t len; j < outv.size() && (len = step_len(j, pk)) > 0; j += len) nst++;
                 std::unique_ptr<ModChain> C;
-                if (j - i >= 16) C = build(i32(x.k));
+                if (nst >= 16) C = build(i32(pk));
                 if (C) {
                     std::vector<int> loc(65536, -1);
                     bool fits = true;
@@ -1739,25 +1918,45 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
                         return u8(loc[r]);
                     };
                     const i64 p = C->p;
-                    for (size_t k = i; k < j && fits; k++) {
+                    auto mont_const = [&](double v) {  // v·2^16 mod p, centred
+                        i64 km = ((i64(v) % p) + p) % p * C->r_mod % p;
+                        if (km > p / 2) km -= p;
+                        return i16(km);
+                    };
+                    for (size_t k = i; k < j && fits;) {
                         const Instr &y = outv[k];
                         ModChain::Step st;
-                        st.a = L(y.a, false); st.b = L(y.b, false); st.c = L(y.c, false); st.d = L(y.dst, true);
-                        i64 km = ((i64(y.kb) % p) + p) % p * C->r_mod % p;  // kb·2^16 mod p, centred
-                        if (km > p / 2) km -= p;
-                        st.K = i16(km);
+                        if (y.op == Op::IMulAddAddModK) {
+                            st.a = L(y.a, false); st.b = L(y.b, false); st.c = L(y.c, false); st.d = L(y.dst, true);
+                            st.K = mont_const(y.kb);
+                            if (lazy && st.a == st.b) st.kind = 2;
+                            k++;
+                        } else {
+                            const Instr &ad = outv[k + 1], &md = outv[k + 2];
+                            const u16 t = y.dst, other = md.a == t ? md.b : md.a;
+                            st.a = L(y.a, false); st.b = st.a; st.c = L(other, false); st.d = L(t, true);
+                            st.K = mont_const(ad.kb);
+                            st.kind = 1;
+                            st.C = mont_const(y.kb);
+                            st.CQ = i16(u16(u32(u16(st.C)) * u32(u16(C->qinv))));
+                            k += 3;
+                        }
                         C->steps.push_back(st);
                     }
+                    static const bool nooff = getenv("PARROCHA_NOCHAINOFF") != nullptr;
+                    if (fits && lazy && !nooff) chain_offsets(*C);
+                    if (fits && lazy && !chain_bounds(*C)) fits = false;
                     if (fits) {
                         Instr z{};
                         z.op = Op::IModChain;
                         z.dst = x.dst; z.a = x.a; z.b = x.b; z.c = x.c;
-                        z.k = x.k;
+                        z.k = pk;
                         z.chain = C.get();
+                        if (C->block) pr.exec_block = std::max(pr.exec_block, C->block);
                         I.chains.push_back(std::move(C));
                         f.push_back(z);
                         nchains++;
-                        nsteps += j - i;
+                        nsteps += nst;
                         i = j;
                         continue;
                     }
@@ -2067,18 +2266,86 @@ inline __m256i imod8_nn(__m256i v, __m256i B, __m256 invdn) {
 #else
 #define PARROCHA_LANES_INDEPENDENT
 #endif
+#if PARROCHA_AVX2
+// x86 chain kernels: the chain's constants (p, qinv, the reduction's multiplier and rounding term).
+struct ChainK {
+    __m256i P, Q, V, R;
+};
+// A step's rows and constants, loaded before its pass (the stores to the rows could alias the Step's fields).
+struct ChainS {
+    const i16 *A, *B, *Cc;
+    i16 *D;
+    __m256i K, C, CQ;
+    ChainS(const ModChain::Step &st, i16 *reg, size_t M)
+        : A(reg + st.a * M), B(reg + st.b * M), Cc(reg + st.c * M), D(reg + st.d * M), K(_mm256_set1_epi16(st.K)),
+          C(_mm256_set1_epi16(st.C)), CQ(_mm256_set1_epi16(st.CQ)) {}
+};
+// One step over the rows of M lanes (mv present, whole vectors), 16 lanes per AVX2 op. F0 = (kind·2 + red)·2 +
+// addk (see ModChain::Step). Per vector: a·b (a·C, a·a) as mullo/mulhi, Montgomery's m·p high half, the sum and,
+// where the step reduces, the reduction: SH > 0, Barrett with its shift count as an immediate (a count in a
+// register costs an extra µop per vector); SH = 0, q = round(s·W / 2^15) by one mulhrs (see chain_bounds). One
+// call per step and block: the indirect call's target is hard to predict, so blocks are large (run_chain).
+template <int SH, int F0>
+void chain_step(const ChainK &k, const ModChain::Step &st, i16 *reg, size_t M, int mv) {
+    constexpr int F = F0 >> 1;
+    constexpr bool ADDK = F0 & 1;
+    const ChainS s(st, reg, M);
+    for (int i = 0; i < mv; i += 16) {
+        const __m256i a = _mm256_load_si256((const __m256i *)(s.A + i));
+        __m256i hi, m;
+        if constexpr ((F >> 1) == 1) {
+            hi = _mm256_mulhi_epi16(a, s.C);
+            m = _mm256_mullo_epi16(a, s.CQ);
+        } else {
+            const __m256i b = (F >> 1) == 2 ? a : _mm256_load_si256((const __m256i *)(s.B + i));
+            hi = _mm256_mulhi_epi16(a, b);
+            m = _mm256_mullo_epi16(_mm256_mullo_epi16(a, b), k.Q);
+        }
+        const __m256i c = _mm256_load_si256((const __m256i *)(s.Cc + i));
+        __m256i sv = _mm256_add_epi16(_mm256_sub_epi16(hi, _mm256_mulhi_epi16(m, k.P)), ADDK ? _mm256_add_epi16(s.K, c) : c);
+        if constexpr (F & 1) {
+            const __m256i q = SH > 0 ? _mm256_srai_epi16(_mm256_add_epi16(_mm256_mulhi_epi16(sv, k.V), k.R), SH > 0 ? SH : 1)
+                                     : _mm256_mulhrs_epi16(sv, k.V);
+            sv = _mm256_sub_epi16(sv, _mm256_mullo_epi16(q, k.P));
+        }
+        _mm256_store_si256((__m256i *)(s.D + i), sv);
+    }
+}
+template <int SH>
+void chain_steps_avx2(const ModChain &C, i16 *reg, size_t M, int mv) {
+    const ChainK k{_mm256_set1_epi16(i16(C.p)), _mm256_set1_epi16(C.qinv), _mm256_set1_epi16(SH > 0 ? C.V : C.W),
+                   _mm256_set1_epi16(i16(SH > 0 ? 1 << (SH - 1) : 0))};
+    using Fn = void (*)(const ChainK &, const ModChain::Step &, i16 *, size_t, int);
+    static constexpr Fn step[12] = {chain_step<SH, 0>, chain_step<SH, 1>, chain_step<SH, 2>,  chain_step<SH, 3>,
+                                    chain_step<SH, 4>, chain_step<SH, 5>, chain_step<SH, 6>,  chain_step<SH, 7>,
+                                    chain_step<SH, 8>, chain_step<SH, 9>, chain_step<SH, 10>, chain_step<SH, 11>};
+    for (const ModChain::Step &st : C.steps) step[(st.kind * 2 + st.red) * 2 + st.addk](k, st, reg, M, mv);
+}
+#endif
+
 [[gnu::noinline]] void run_chain(const ModChain &C, i32 *RI, int off, int n) {
     constexpr int L = Type4::LANES;
-    constexpr int M = 256;
     const size_t NR = C.regs.size();
+#if PARROCHA_AVX2
+    // Blocks as large as fit in about 24 KB of L1 (whole batches for the usual few registers): the per-step
+    // overhead is paid once per block.
+    constexpr size_t CAP = 32 * 1024;
+    alignas(64) static thread_local i16 buf[CAP];
+    const size_t nr = std::max<size_t>(NR, 1);
+    const int M = int(std::clamp<size_t>((12288 / nr) & ~size_t(15), 256, std::min<size_t>(4096, (CAP / nr) & ~size_t(15))));
+    auto row = [&](size_t r) { return buf + r * size_t(M); };
+#else
+    constexpr int M = 256;
     alignas(64) i16 reg[32][M];
+    auto row = [&](size_t r) { return reg[r]; };
+#endif
     const i64 p = C.p;
     [[maybe_unused]] const i16 P = i16(C.p), QI = C.qinv, V = C.V, RND = i16(1 << (C.sh - 1));
     const int sh = C.sh;
     for (int b0 = 0; b0 < n; b0 += M) {
         const int m = std::min(M, n - b0), mv = (m + 15) & ~15;  // lanes present, rounded to whole vectors
         for (size_t r = 0; r < NR; r++) {
-            i16 *g = reg[r];
+            i16 *g = row(r);
             if (!C.in[r]) { std::fill_n(g, mv, i16(0)); continue; }
             const i32 *src = RI + size_t(C.regs[r]) * L + off + b0;
             for (int i = 0; i < m; i++) {
@@ -2088,43 +2355,31 @@ inline __m256i imod8_nn(__m256i v, __m256i B, __m256 invdn) {
             }
             for (int i = m; i < mv; i++) g[i] = 0;
         }
+#if PARROCHA_AVX2
+        if (C.hrs) chain_steps_avx2<0>(C, buf, size_t(M), mv);
+        else switch (sh) {
+        case 1: chain_steps_avx2<1>(C, buf, size_t(M), mv); break;
+        case 2: chain_steps_avx2<2>(C, buf, size_t(M), mv); break;
+        case 3: chain_steps_avx2<3>(C, buf, size_t(M), mv); break;
+        case 4: chain_steps_avx2<4>(C, buf, size_t(M), mv); break;
+        case 5: chain_steps_avx2<5>(C, buf, size_t(M), mv); break;
+        case 6: chain_steps_avx2<6>(C, buf, size_t(M), mv); break;
+        case 7: chain_steps_avx2<7>(C, buf, size_t(M), mv); break;
+        case 8: chain_steps_avx2<8>(C, buf, size_t(M), mv); break;
+        case 9: chain_steps_avx2<9>(C, buf, size_t(M), mv); break;
+        case 10: chain_steps_avx2<10>(C, buf, size_t(M), mv); break;
+        case 11: chain_steps_avx2<11>(C, buf, size_t(M), mv); break;
+        case 12: chain_steps_avx2<12>(C, buf, size_t(M), mv); break;
+        case 13: chain_steps_avx2<13>(C, buf, size_t(M), mv); break;
+        case 14: chain_steps_avx2<14>(C, buf, size_t(M), mv); break;
+        default: chain_steps_avx2<15>(C, buf, size_t(M), mv); break;
+        }
+#else
         for (const ModChain::Step &st : C.steps) {
             const i16 *A = reg[st.a], *B = reg[st.b], *Cc = reg[st.c];
             i16 *D = reg[st.d];
             const i16 K = st.K;
-#if PARROCHA_AVX2
-            const __m256i vP = _mm256_set1_epi16(P), vQ = _mm256_set1_epi16(QI), vV = _mm256_set1_epi16(V),
-                          vK = _mm256_set1_epi16(K), vR = _mm256_set1_epi16(RND);
-            // The shift count as an immediate (a count in a register costs an extra µop per vector).
-            auto kern = [&]<int SH>() {
-                for (int i = 0; i < mv; i += 16) {
-                    const __m256i a = _mm256_load_si256((const __m256i *)(A + i)), b = _mm256_load_si256((const __m256i *)(B + i));
-                    const __m256i lo = _mm256_mullo_epi16(a, b), hi = _mm256_mulhi_epi16(a, b);
-                    const __m256i hm = _mm256_mulhi_epi16(_mm256_mullo_epi16(lo, vQ), vP);
-                    const __m256i sv = _mm256_add_epi16(_mm256_sub_epi16(hi, hm), _mm256_add_epi16(vK, _mm256_load_si256((const __m256i *)(Cc + i))));
-                    const __m256i q = SH >= 0 ? _mm256_srai_epi16(_mm256_add_epi16(_mm256_mulhi_epi16(sv, vV), vR), SH < 0 ? 0 : SH)
-                                              : _mm256_sra_epi16(_mm256_add_epi16(_mm256_mulhi_epi16(sv, vV), vR), _mm_cvtsi32_si128(sh));
-                    _mm256_store_si256((__m256i *)(D + i), _mm256_sub_epi16(sv, _mm256_mullo_epi16(q, vP)));
-                }
-            };
-            switch (sh) {
-            case 1: kern.template operator()<1>(); break;
-            case 2: kern.template operator()<2>(); break;
-            case 3: kern.template operator()<3>(); break;
-            case 4: kern.template operator()<4>(); break;
-            case 5: kern.template operator()<5>(); break;
-            case 6: kern.template operator()<6>(); break;
-            case 7: kern.template operator()<7>(); break;
-            case 8: kern.template operator()<8>(); break;
-            case 9: kern.template operator()<9>(); break;
-            case 10: kern.template operator()<10>(); break;
-            case 11: kern.template operator()<11>(); break;
-            case 12: kern.template operator()<12>(); break;
-            case 13: kern.template operator()<13>(); break;
-            case 14: kern.template operator()<14>(); break;
-            default: kern.template operator()<-1>(); break;
-            }
-#elif PARROCHA_NEON
+#if PARROCHA_NEON
             // The scalar loop below with 8 int16 lanes per vector, on the doubling high half sqdmulh = ⌊2xy / 2^16⌋
             // (it saturates only for −2^15 · −2^15; P and V are positive). Montgomery: ab and mp agree in their low
             // 16 bits, so ⌊2ab/2^16⌋ − ⌊2mp/2^16⌋ = 2(ab − mp)/2^16 exactly and the halving subtract shsub gives
@@ -2173,11 +2428,13 @@ inline __m256i imod8_nn(__m256i v, __m256i B, __m256 invdn) {
             }
 #endif
         }
+#endif
         for (size_t r = 0; r < NR; r++) {
             if (!C.out[r]) continue;
-            const i16 *g = reg[r];
+            const i16 *g = row(r);
             i32 *dst = RI + size_t(C.regs[r]) * L + off + b0;
-            for (int i = 0; i < m; i++) dst[i] = i32((((i64(g[i]) % p) + p) % p) * C.rinv % p);
+            const i64 o = C.off.empty() ? 0 : C.off[r];
+            for (int i = 0; i < m; i++) dst[i] = i32((((i64(g[i]) - o) % p + p) % p) * C.rinv % p);
         }
     }
 }
@@ -2451,8 +2708,9 @@ void report_opcyc() {
     for (int i = 0; i < 64; i++)
         if (g_oplanes[i]) fprintf(stderr, "type4 op %2d: %6.2f cycles/lane over %llu lanes\n", i, double(g_opcyc[i]) / double(g_oplanes[i]), (unsigned long long)g_oplanes[i].load());
 }
-void exec(const std::vector<Instr> &code, double *R, int n, i32 *RI = nullptr) {
-    static const int B = getenv("PARROCHA_T4BLOCK") ? std::max(8, atoi(getenv("PARROCHA_T4BLOCK"))) : 256;
+void exec(const std::vector<Instr> &code, double *R, int n, i32 *RI = nullptr, int block = 0) {
+    static const int B0 = getenv("PARROCHA_T4BLOCK") ? std::max(8, atoi(getenv("PARROCHA_T4BLOCK"))) : 256;
+    const int B = block > 0 ? block : B0;
     static const bool opcyc = [] { bool on = getenv("PARROCHA_T4OPS") != nullptr; if (on) atexit(report_opcyc); return on; }();
     if (opcyc) {  // per instruction timing (unblocked)
         for (const Instr &in : code) {
@@ -3453,7 +3711,7 @@ void Type4::eval(const double *in, double *out, int n_total, Scratch &s) const {
             for (size_t k = 0; k < size_t(pr.din); k++) std::memcpy(R + k * L, cur + k * L, sizeof(double) * size_t(n));
         if (!pr.has_if) {
             if (stats_on) g_li_straight += u64(n) * pr.then_.size();
-            exec(pr.then_, R, n, s.iregs.empty() ? nullptr : s.iregs.data());
+            exec(pr.then_, R, n, s.iregs.empty() ? nullptr : s.iregs.data(), pr.exec_block);
             for (size_t o = 0; o < pr.out_then.size(); o++)
                 std::memcpy(nxt + o * L, R + size_t(pr.out_then[o]) * L, sizeof(double) * size_t(n));
             std::swap(cur, nxt);

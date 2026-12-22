@@ -1,4 +1,5 @@
 // Unit tests (no framework). Exit code = number of failures.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -218,6 +219,60 @@ static void type4_mod_chain() {
     }
 }
 
+// Type 4 Feistel runs mixing (x + y·y + k) mod p and (x + c·y + k) mod p rounds (x86: linear chain steps, lazy
+// reduction, constants folded into offsets), long and short, on random and edge inputs, against a direct
+// evaluation; also runs the chain must refuse (a dividend that may be negative) and a modulus with large residues.
+static void type4_mod_chain_mixed() {
+    std::mt19937 rng(23);
+    struct Case { int p, rounds, n; double lo, hi; };
+    const Case cases[] = {{3457, 3000, 4072, 0, 1000},  {3001, 200, 1500, 0, 1000},   {4093, 64, 777, 0, 1000},
+                          {16381, 300, 1000, 0, 30000}, {101, 100, 600, 0, 2000},     {3, 40, 100, 0, 50},
+                          {7919, 120, 900, -1000, 1000}, {32749, 80, 500, 0, 40000}, {3467, 17, 300, 0, 1000}};
+    for (const Case &cs : cases) {
+        const int p = cs.p;
+        std::vector<int> K(size_t(cs.rounds)), Cf(size_t(cs.rounds));
+        std::string code = "{ cvi exch cvi exch\n";
+        for (int r = 0; r < cs.rounds; r++) {
+            const int pick = int(rng() % 8);
+            K[size_t(r)] = pick == 0 ? 0 : pick == 1 ? p - 1 : int(rng() % u32(p));
+            Cf[size_t(r)] = rng() % 2 ? 0 : pick == 2 ? p - 1 : pick == 3 ? 2 : 2 + int(rng() % u32(std::max(1, p - 2)));
+            if (Cf[size_t(r)])
+                code += "dup " + std::to_string(Cf[size_t(r)]) + " mul " + std::to_string(K[size_t(r)]) + " add 3 -1 roll add " + std::to_string(p) + " mod\n";
+            else
+                code += "dup dup mul " + std::to_string(K[size_t(r)]) + " add 3 2 roll add " + std::to_string(p) + " mod\n";
+        }
+        code += std::to_string(p) + " div exch " + std::to_string(p) + " div exch }";
+        const double dom[4] = {cs.lo, cs.hi, cs.lo, cs.hi};
+        auto f = compile_type4(Bytes{reinterpret_cast<const u8 *>(code.data()), code.size()}, 2, 2, dom);
+        CHECK(f.has_value());
+        if (!f) continue;
+        Type4 &t = **f;
+        for (int i = 0; i < 4; i++) t.range[i] = i & 1 ? 1 : 0;
+        const int n = cs.n;
+        std::vector<double> in(size_t(2) * Type4::LANES), out(size_t(2) * Type4::LANES);
+        const double edge[] = {cs.lo, cs.hi, cs.lo + 0.5, cs.hi - 0.25, 0, double(p - 1), double(p), double(p / 2)};
+        for (int i = 0; i < n; i++)
+            for (int k = 0; k < 2; k++) {
+                double v = rng() % 4 == 0 ? edge[rng() % 8] : cs.lo + (cs.hi - cs.lo) * double(rng() % 1000001) / 1e6;
+                in[size_t(k) * Type4::LANES + size_t(i)] = std::clamp(v, cs.lo, cs.hi);
+            }
+        auto s = t.make_scratch();
+        t.eval(in.data(), out.data(), n, *s);
+        int bad = 0;
+        for (int i = 0; i < n; i++) {
+            i64 a = i64(in[size_t(i)]), b = i64(in[size_t(Type4::LANES) + size_t(i)]);
+            for (int r = 0; r < cs.rounds; r++) {
+                const i64 c = ((Cf[size_t(r)] ? i64(Cf[size_t(r)]) * b : b * b) + K[size_t(r)] + a) % p;  // truncated, as PostScript
+                a = b;
+                b = c;
+            }
+            if (out[size_t(i)] != double(a) / p || out[size_t(Type4::LANES) + size_t(i)] != double(b) / p) bad++;
+        }
+        CHECK(bad == 0);
+        if (bad) printf("  mixed mod chain p %d, %d rounds: %d of %d lanes differ\n", p, cs.rounds, bad, n);
+    }
+}
+
 // Type 4 escape-time loop whose test is spelt `4 lt` or `4 ge not` at random per iteration: they differ only for
 // NaN, which the Domain rules out, so the NaN-blind merge leaves one loop program. NaN inputs take the unmerged
 // sequence and keep each spelling's own NaN behaviour.
@@ -295,6 +350,7 @@ static void type4_nan_merge_mod() {
 
 int main() {
     type4_mod_chain();
+    type4_mod_chain_mixed();
     type4_nan_merge();
     type4_nan_merge_mod();
     token_pipe();
