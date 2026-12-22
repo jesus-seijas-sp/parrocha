@@ -89,7 +89,9 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   image's per-pixel averaging runs in the row bands that bucketed its samples, in the same summation order
   (`PARROCHA_NOPARAVG=1` runs the bands one after another). A streamed content stream takes its window-marker
   output resolved straight into place, 32 bytes at a time with AVX2 (`PARROCHA_NOFEED16=1`: converted to a
-  scratch piece and copied). The result is identical either way. Not yet: JBIG2, JPEG 2000. Standard security handler with the
+  scratch piece and copied); so does a big mesh stream (`PARROCHA_NOBIGSTREAM16=1`). The zone buffers of a
+  parallel inflate are freed by a detached thread instead of before it returns (~2 ms; `PARROCHA_NOASYNCFREE=1`).
+  The result is identical either way. Not yet: JBIG2, JPEG 2000. Standard security handler with the
   empty user password (RC4 and AES-128, `/V` 1, 2 and 4).
 - **Content**: a pipelined lexer (chunks lexed in parallel, stitched in order; each run of numbers arrives with its
   operator as one token, already converted, and a run of path construction operators `m l c v y h re` with exactly
@@ -193,8 +195,12 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   (`PARROCHA_NOROWPAINT=1`: one image of the whole shading, painted afterwards); the result is identical either way;
   shadings of types 1–7. Lattice (type 5) meshes are point-sampled in row bands in reverse painter's order (a
   set pixel is final). Coordinate fields of up to 16 bits are decoded through per-value tables of the same
-  products and sums (`PARROCHA_NOMESHTAB=1`); each row's chunk ranges are measured on the parallel inflater's
-  threads as the row is delivered (`PARROCHA_NOMESHFUSE=1` measures them afterwards); each band walks only the
+  products and sums (`PARROCHA_NOMESHTAB=1`), built on their own thread while the stream is inflated (it also
+  starts the worker pool; `PARROCHA_NOMESHTABASYNC=1` builds them first); each row's chunk ranges are measured on
+  the parallel inflater's threads as the row is delivered (`PARROCHA_NOMESHFUSE=1` measures them afterwards),
+  from each chunk's least and greatest raw 16-bit values when the coordinate tables are monotone (one lookup
+  per bound; `PARROCHA_NOMESHRAWRANGE=1` looks up every vertex); colour components of up to 8 bits (gray, RGB)
+  are decoded by table (`PARROCHA_NOMESHCTAB=1`); each band walks only the
   chunks that reach it, skips a chunk whose 8x8 pixel tiles are all set, and drops triangles whose box holds no
   pixel centre eight cells at a time before the per-triangle test (`PARROCHA_NOMESHCULL=1` walks every chunk,
   `PARROCHA_NOMESHPRE=1` keeps every triangle of a chunk). The result is identical either way.
