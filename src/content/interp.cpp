@@ -1157,6 +1157,14 @@ struct PatternCtx {
         u32 nrects;
         enum : u32 { RectOp, RectSet, Poly } kind;
     };
+    // A cell's exact integrals on an R×R grid, as prefix sums phi[(j·(R+1) + i)·4 + c] over [0, i) × [0, j) grid
+    // cells (premultiplied RGBA × area in the node's units); `ok` false when the cell has ops the box filter
+    // leaves to the samples.
+    struct SampSat {
+        static constexpr int R = 32;
+        bool ok = false;
+        std::vector<double> phi;
+    };
     struct SampNode {
         double bx0 = 0, by0 = 0, xs = 1, ys = 1;
         double ixs = 1, iys = 1;  // 1/xs, 1/ys (see cell_floor)
@@ -1166,9 +1174,18 @@ struct PatternCtx {
         std::vector<SampHot> hot;  // points into `ops`, which does not change once the node is compiled
         std::array<float, 4> avg{0, 0, 0, 0};  // premultiplied mean of one cell
         int state = 0;        // 0 mean not computed, 1 computing, 2 done
+        // Summed-area table of one cell for the box filter (Interp::samp_sat), built on first use.
+        struct SatSlot {
+            std::atomic<const SampSat *> p{nullptr};
+            SatSlot() = default;
+            SatSlot(SatSlot &&o) noexcept : p(o.p.load()) {}
+            SatSlot &operator=(SatSlot &&o) noexcept { p = o.p.load(); return *this; }
+        } sat;
     };
     std::unordered_map<u64, int> samp_idx;  // pattern stream → node (-1: outside the model)
     std::vector<SampNode> samp;
+    std::mutex sat_mu;
+    std::vector<std::unique_ptr<SampSat>> sats;
 };
 
 // Winding test of one point against flattened subpaths (each implicitly closed). `sub_bb`, when given, holds
@@ -2247,7 +2264,7 @@ private:
             return SampStart{node, m, pix};
         }
     };
-    bool samp_uniform(int n, const Pt q0[4], double pix, int depth, float out[4], SampPath *st) const {
+    bool samp_uniform(int n, const Pt q0[4], double pix, int depth, float out[4], SampPath *st, double lod) const {
         const auto &N = pc_->samp[size_t(n)];
         double sx = cell_floor(q0[0].x - N.bx0, N.xs, N.ixs) * N.xs, sy = cell_floor(q0[0].y - N.by0, N.ys, N.iys) * N.ys;
         Pt q[4];
@@ -2292,7 +2309,7 @@ private:
             }
             const auto &C = pc_->samp[size_t(o.child)];
             double cpix = pix * C.inv_ex;
-            if (depth > 96 || !(std::max(C.xs, C.ys) >= samp_lod() * cpix)) {
+            if (depth > 96 || !(std::max(C.xs, C.ys) >= lod * cpix)) {
                 for (int i = 0; i < 4; i++) out[i] = C.avg[size_t(i)];
                 if (out[3] < 0.99999f) return false;  // a see-through child: the ops below show
                 return true;
@@ -2301,7 +2318,7 @@ private:
             for (int i = 0; i < 4; i++) cq[i] = C.inv.apply(q[i]);
             // Every sample of the footprint lands in this child, inside this cell: they can start from there.
             if (st && st->n < 100) st->lv[st->n++] = {sx, sy, o.child, cpix};
-            if (!samp_uniform(o.child, cq, cpix, depth + 1, out, st) || out[3] < 0.99999f) return false;
+            if (!samp_uniform(o.child, cq, cpix, depth + 1, out, st, lod) || out[3] < 0.99999f) return false;
             return true;
         }
         out[0] = out[1] = out[2] = out[3] = 0;  // no op here: transparent
@@ -2376,7 +2393,8 @@ private:
             if (all >> i & 1) out[i] = acc[i];
     }
     // samp_uniform with the quad's corners in the lanes of qx, qy: the same steps, the descent as a loop.
-    bool samp_uniform4(int n, __m256d qx, __m256d qy, double pix, int depth, float out[4], SampPath *st) const {
+    // `lod`: the cell size in pixels below which a child is its mean (samp_lod, or samp_cut for the box filter).
+    bool samp_uniform4(int n, __m256d qx, __m256d qy, double pix, int depth, float out[4], SampPath *st, double lod) const {
         auto lt = [](__m256d p, const double *r) { return _mm256_movemask_pd(_mm256_cmp_pd(p, _mm256_loadu_pd(r), _CMP_LT_OQ)); };
         // A result inside a child counts only if opaque (else the ops below it show); at the first level it stands.
         bool nested = false;
@@ -2430,7 +2448,7 @@ private:
             }
             const auto &C = pc_->samp[size_t(o->child)];
             const double cpix = pix * C.inv_ex;
-            if (depth > 96 || !(std::max(C.xs, C.ys) >= samp_lod() * cpix)) {
+            if (depth > 96 || !(std::max(C.xs, C.ys) >= lod * cpix)) {
                 _mm_storeu_ps(out, _mm_loadu_ps(C.avg.data()));
                 return !(out[3] < 0.99999f);  // else a see-through child: the ops below show
             }
@@ -2510,6 +2528,357 @@ private:
         auto &W = pc_->samp[size_t(n)];
         for (int k = 0; k < 4; k++) W.avg[size_t(k)] = float(acc[k] / (double(G) * G));
         W.state = 2;
+    }
+    // Box filter of a pixel: the exact area-weighted colour of the pattern over the pixel's footprint, instead of
+    // 16 point samples (whose noise is most of the error on fine nested patterns). The footprint, a convex
+    // polygon, is cut by the cells it spans and, op by op from the top, into the part inside each rectangle and
+    // the convex pieces left outside; a solid op adds colour × area, a child pattern its mean × area when the
+    // piece covers whole child cells or the child's cells are below `samp_cut` px, else the child is integrated
+    // the same way over the piece; cells below the sampler's level of detail (samp_lod) are integrated from their
+    // summed-area table (samp_sat) over horizontal strips of the piece (samp_sat_poly). Polygon ops and
+    // see-through children are left to the samples (false). PARROCHA_NOSAMPAREA turns the filter off.
+    struct APoly {
+        static constexpr int CAP = 24;  // each cut by an axis line adds at most one corner
+        int n = 0;
+        double x[CAP], y[CAP];
+        APoly() = default;
+        APoly(const APoly &o) : n(o.n) { std::copy(o.x, o.x + n, x); std::copy(o.y, o.y + n, y); }
+        APoly &operator=(const APoly &o) {
+            n = o.n;
+            std::copy(o.x, o.x + n, x);
+            std::copy(o.y, o.y + n, y);
+            return *this;
+        }
+        double area() const {
+            double s = 0;
+            for (int i = 0, j = n - 1; i < n; j = i++) s += (x[j] + x[i]) * (y[j] - y[i]);
+            return std::fabs(s) / 2;
+        }
+        Rect box() const {
+            Rect r = Rect::none();
+            for (int i = 0; i < n; i++) r.add({x[i], y[i]});
+            return r;
+        }
+    };
+    // Set when a polygon outgrew APoly::CAP (the pixel then falls back to the samples).
+    static bool &apoly_over() {
+        thread_local bool f = false;
+        return f;
+    }
+    // The part of `a` with coordinate `axis` (0 x, 1 y) >= v (keep_ge) or <= v.
+    static void aclip(const APoly &a, int axis, double v, bool keep_ge, APoly *out) {
+        out->n = 0;
+        const double *c = axis ? a.y : a.x;
+        for (int i = 0, j = a.n - 1; i < a.n; j = i++) {
+            const bool in_i = keep_ge ? c[i] >= v : c[i] <= v, in_j = keep_ge ? c[j] >= v : c[j] <= v;
+            if (in_i != in_j && out->n == APoly::CAP) apoly_over() = true;
+            if (in_i != in_j && out->n < APoly::CAP) {
+                const double t = (v - c[j]) / (c[i] - c[j]);
+                const double px = a.x[j] + t * (a.x[i] - a.x[j]), py = a.y[j] + t * (a.y[i] - a.y[j]);
+                out->x[out->n] = axis ? px : v;  // on the line exactly
+                out->y[out->n] = axis ? v : py;
+                out->n++;
+            }
+            if (in_i && out->n == APoly::CAP) apoly_over() = true;
+            if (in_i && out->n < APoly::CAP) { out->x[out->n] = a.x[i]; out->y[out->n] = a.y[i]; out->n++; }
+        }
+        if (out->n < 3) out->n = 0;
+    }
+    static double samp_cut() {
+        static const double c = getenv("PARROCHA_SAMPCUT") ? atof(getenv("PARROCHA_SAMPCUT")) : 0.25;
+        return c;
+    }
+    // Strips per polygon in samp_sat_poly.
+    static int samp_strips() {
+        static const int k = getenv("PARROCHA_SAMPSTRIPS") ? std::max(1, atoi(getenv("PARROCHA_SAMPSTRIPS"))) : 4;
+        return k;
+    }
+    // The table of node n, built on first use: the cell is cut along every rectangle edge into pieces of one
+    // colour each (the topmost op at the piece's centre; children as their means), whose areas are spread over
+    // the R×R grid. Not for cells with polygon ops or see-through children (ok = false).
+    const PatternCtx::SampSat *samp_sat(int n) const {
+        auto &N = pc_->samp[size_t(n)];
+        if (const auto *p = N.sat.p.load(std::memory_order_acquire)) return p;
+        std::lock_guard<std::mutex> lk(pc_->sat_mu);
+        if (const auto *p = N.sat.p.load(std::memory_order_acquire)) return p;
+        constexpr int R = PatternCtx::SampSat::R;
+        auto t = std::make_unique<PatternCtx::SampSat>();
+        t->ok = true;
+        const double X0 = N.bx0, Y0 = N.by0, X1 = N.bx0 + N.xs, Y1 = N.by0 + N.ys;
+        std::vector<double> gx{X0, X1}, gy{Y0, Y1};
+        for (const auto &o : N.hot) {
+            if (o.kind == PatternCtx::SampHot::Poly) t->ok = false;
+            if (o.child >= 0 && pc_->samp[size_t(o.child)].avg[3] < 0.99999f) t->ok = false;
+            const Rect *rs = o.kind == PatternCtx::SampHot::RectSet ? o.rects : &o.b;
+            const u32 nrs = o.kind == PatternCtx::SampHot::RectSet ? o.nrects : 1;
+            for (u32 r = 0; r < nrs; r++) {
+                gx.push_back(std::clamp(rs[r].x0, X0, X1)); gx.push_back(std::clamp(rs[r].x1, X0, X1));
+                gy.push_back(std::clamp(rs[r].y0, Y0, Y1)); gy.push_back(std::clamp(rs[r].y1, Y0, Y1));
+            }
+        }
+        std::sort(gx.begin(), gx.end()); gx.erase(std::unique(gx.begin(), gx.end()), gx.end());
+        std::sort(gy.begin(), gy.end()); gy.erase(std::unique(gy.begin(), gy.end()), gy.end());
+        if (gx.size() * gy.size() * N.hot.size() > 400000) t->ok = false;
+        if (t->ok) {
+            std::vector<double> cellv(size_t(R) * R * 4, 0.0);
+            const double sx = R / N.xs, sy = R / N.ys;
+            for (size_t j = 0; j + 1 < gy.size(); j++)
+                for (size_t i = 0; i + 1 < gx.size(); i++) {
+                    const double cx = (gx[i] + gx[i + 1]) / 2, cy = (gy[j] + gy[j + 1]) / 2;
+                    const float *val = nullptr;
+                    for (size_t k = N.hot.size(); k-- > 0 && !val;) {
+                        const auto &o = N.hot[k];
+                        const Rect *rs = o.kind == PatternCtx::SampHot::RectSet ? o.rects : &o.b;
+                        const u32 nrs = o.kind == PatternCtx::SampHot::RectSet ? o.nrects : 1;
+                        for (u32 r = 0; r < nrs; r++)
+                            if (cx >= rs[r].x0 && cx < rs[r].x1 && cy >= rs[r].y0 && cy < rs[r].y1) {
+                                val = o.child >= 0 ? pc_->samp[size_t(o.child)].avg.data() : o.col;
+                                break;
+                            }
+                    }
+                    if (!val) continue;  // transparent
+                    // Spread this piece over the grid cells it overlaps.
+                    const double ax = (gx[i] - X0) * sx, bx = (gx[i + 1] - X0) * sx, ay = (gy[j] - Y0) * sy, by = (gy[j + 1] - Y0) * sy;
+                    const int i0 = std::clamp(int(ax), 0, R - 1), i1 = std::clamp(int(std::ceil(bx)) - 1, 0, R - 1);
+                    const int j0 = std::clamp(int(ay), 0, R - 1), j1 = std::clamp(int(std::ceil(by)) - 1, 0, R - 1);
+                    for (int q = j0; q <= j1; q++) {
+                        const double h = std::min(by, double(q + 1)) - std::max(ay, double(q));
+                        if (!(h > 0)) continue;
+                        for (int p = i0; p <= i1; p++) {
+                            const double w = std::min(bx, double(p + 1)) - std::max(ax, double(p));
+                            if (!(w > 0)) continue;
+                            const double a = w * h / (sx * sy);  // in the node's units
+                            double *c = &cellv[(size_t(q) * R + size_t(p)) * 4];
+                            for (int k = 0; k < 4; k++) c[k] += double(val[k]) * a;
+                        }
+                    }
+                }
+            t->phi.assign(size_t(R + 1) * (R + 1) * 4, 0.0);
+            for (int j = 0; j < R; j++)
+                for (int i = 0; i < R; i++)
+                    for (int c = 0; c < 4; c++) {
+                        const size_t o = (size_t(j + 1) * (R + 1) + size_t(i + 1)) * 4 + size_t(c);
+                        t->phi[o] = cellv[(size_t(j) * R + size_t(i)) * 4 + size_t(c)] + t->phi[o - 4] + t->phi[o - size_t(R + 1) * 4] - t->phi[o - size_t(R + 1) * 4 - 4];
+                    }
+        }
+        const PatternCtx::SampSat *p = t.get();
+        pc_->sats.push_back(std::move(t));
+        N.sat.p.store(p, std::memory_order_release);
+        return p;
+    }
+    // Adds the integral of n's (periodic) content over the box [x0, x1) × [y0, y1) to acc, from its table: with
+    // Φ(X, Y) the integral over [bx0, X) × [by0, Y), Φ = φ(u, v) + kx·φ(R, v) + ky·φ(u, R) + kx·ky·φ(R, R) for X, Y in
+    // cell (kx, ky) at grid position (u, v), φ bilinear inside a grid cell (as if each were uniform).
+    static void sat_box(const PatternCtx::SampNode &N, const PatternCtx::SampSat &T, double x0, double y0, double x1, double y1, double acc[4]) {
+        constexpr int R = PatternCtx::SampSat::R;
+        constexpr size_t RS = (R + 1) * 4;  // a row of the table
+        struct Ax { double k, t; int i; };
+        auto axis = [](double f) {
+            const double k = std::floor(f), u = (f - k) * R;
+            const int i = std::min(int(u), R - 1);
+            return Ax{k, u - i, i};
+        };
+        const Ax X0 = axis((x0 - N.bx0) * N.ixs), X1 = axis((x1 - N.bx0) * N.ixs);
+        const Ax Y0 = axis((y0 - N.by0) * N.iys), Y1 = axis((y1 - N.by0) * N.iys);
+        const double *phi = T.phi.data();
+        double o[4] = {0, 0, 0, 0};
+        auto corner = [&](const Ax &a, const Ax &b, double sg) {
+            const double w00 = (1 - a.t) * (1 - b.t) * sg, w10 = a.t * (1 - b.t) * sg, w01 = (1 - a.t) * b.t * sg, w11 = a.t * b.t * sg;
+            const double *p = phi + size_t(b.i) * RS + size_t(a.i) * 4;
+            for (int c = 0; c < 4; c++) o[c] += w00 * p[c] + w10 * p[4 + c] + w01 * p[RS + c] + w11 * p[RS + 4 + c];
+        };
+        corner(X1, Y1, 1);
+        corner(X0, Y1, -1);
+        corner(X1, Y0, -1);
+        corner(X0, Y0, 1);
+        const double dkx = X1.k - X0.k, dky = Y1.k - Y0.k;
+        if (dkx != 0) {  // whole cells across: the table's last column, φ(R, v1) − φ(R, v0)
+            const double *a = phi + size_t(Y1.i) * RS + R * 4, *b = phi + size_t(Y0.i) * RS + R * 4;
+            for (int c = 0; c < 4; c++)
+                o[c] += dkx * ((a[c] * (1 - Y1.t) + a[RS + c] * Y1.t) - (b[c] * (1 - Y0.t) + b[RS + c] * Y0.t));
+        }
+        if (dky != 0) {  // whole cells up: its last row, φ(u1, R) − φ(u0, R)
+            const double *a = phi + R * RS + size_t(X1.i) * 4, *b = phi + R * RS + size_t(X0.i) * 4;
+            for (int c = 0; c < 4; c++)
+                o[c] += dky * ((a[c] * (1 - X1.t) + a[4 + c] * X1.t) - (b[c] * (1 - X0.t) + b[4 + c] * X0.t));
+            if (dkx != 0)
+                for (int c = 0; c < 4; c++) o[c] += dkx * dky * phi[R * RS + R * 4 + c];
+        }
+        for (int c = 0; c < 4; c++) acc[c] += o[c];
+    }
+    // Colour × area of n's content over the convex polygon P (n's units) from its table: horizontal strips between
+    // the vertices' heights (trapezoids), each cut into a few, every one taken as the box of its width at
+    // mid-height (the same area).
+    static void samp_sat_poly(const PatternCtx::SampNode &N, const PatternCtx::SampSat &T, const APoly &P, double acc[4]) {
+        const Rect b = P.box();
+        if (!(b.y1 > b.y0)) return;
+        // Keep the coordinates near the cell (whole periods do not change the content).
+        const double ox = std::floor((b.x0 - N.bx0) * N.ixs) * N.xs, oy = std::floor((b.y0 - N.by0) * N.iys) * N.ys;
+        double ys[APoly::CAP];
+        int ny = 0;
+        for (int i = 0; i < P.n; i++) ys[ny++] = P.y[i];
+        std::sort(ys, ys + ny);
+        const int K = samp_strips();
+        for (int e = 0; e + 1 < ny; e++) {
+          const double ea = ys[e], eb = ys[e + 1];
+          if (!(eb > ea)) continue;
+          const int m = std::max(1, int(std::ceil(K * (eb - ea) / (b.y1 - b.y0))));
+          for (int s = 0; s < m; s++) {
+            const double ya = ea + (eb - ea) * s / m, yb = ea + (eb - ea) * (s + 1) / m, ym = (ya + yb) / 2;
+            double xl = 1e300, xr = -1e300;
+            for (int i = 0, j = P.n - 1; i < P.n; j = i++) {
+                const double y0 = P.y[j], y1 = P.y[i];
+                if ((y0 <= ym) == (y1 <= ym)) continue;
+                const double x = P.x[j] + (ym - y0) * (P.x[i] - P.x[j]) / (y1 - y0);
+                xl = std::min(xl, x);
+                xr = std::max(xr, x);
+            }
+            if (!(xr > xl)) continue;
+            sat_box(N, T, xl - ox, ya - oy, xr - ox, yb - oy, acc);
+          }
+        }
+    }
+    // Adds colour × area (premultiplied, in n's units) over polygon P (in n's pattern space) to acc.
+    // `pix`: a device pixel in n's units. `budget` bounds the pieces; false: give up (the caller samples).
+    bool samp_area(int n, const APoly &P, double pix, int depth, double acc[4], int &budget) const {
+        const auto &N = pc_->samp[size_t(n)];
+        // Cells below the sampler's level of detail: from the cell's table (their detail is finer than the pixel).
+        if (!(std::max(N.xs, N.ys) >= samp_lod() * pix)) {
+            const auto *T = samp_sat(n);
+            if (!T || !T->ok) return false;
+            samp_sat_poly(N, *T, P, acc);
+            return true;
+        }
+        const Rect pb = P.box();
+        const double kx0 = std::floor((pb.x0 - N.bx0) / N.xs), kx1 = std::floor((pb.x1 - N.bx0) / N.xs);
+        const double ky0 = std::floor((pb.y0 - N.by0) / N.ys), ky1 = std::floor((pb.y1 - N.by0) / N.ys);
+        if (!((kx1 - kx0 + 1) * (ky1 - ky0 + 1) <= 64)) return false;
+        const double cell_area = N.xs * N.ys;
+        APoly bufa[16], bufb[16];
+        for (double ky = ky0; ky <= ky1; ky++)
+            for (double kx = kx0; kx <= kx1; kx++) {
+                // The polygon in this cell's frame, clipped to it.
+                APoly q = P, t;
+                const double sx = kx * N.xs, sy = ky * N.ys;
+                for (int i = 0; i < q.n; i++) { q.x[i] -= sx; q.y[i] -= sy; }
+                aclip(q, 0, N.bx0, true, &t); aclip(t, 0, N.bx0 + N.xs, false, &q);
+                aclip(q, 1, N.by0, true, &t); aclip(t, 1, N.by0 + N.ys, false, &q);
+                if (q.n == 0) continue;
+                const double qa = q.area();
+                if (!(qa > 0)) continue;
+                if (qa >= cell_area * (1 - 1e-9)) {  // the whole cell: its exact mean
+                    for (int c = 0; c < 4; c++) acc[c] += double(N.avg[size_t(c)]) * qa;
+                    continue;
+                }
+                // Pieces not yet covered by an op above.
+                APoly *rest = bufa, *next = bufb;
+                int nr = 1;
+                rest[0] = q;
+                for (size_t k = N.hot.size(); k-- > 0 && nr > 0;) {
+                    const auto &o = N.hot[k];
+                    if (o.kind == PatternCtx::SampHot::Poly) {
+                        for (int r = 0; r < nr; r++) {
+                            const Rect rb = rest[r].box();
+                            if (!(rb.x1 < o.b.x0 || rb.x0 > o.b.x1 || rb.y1 < o.b.y0 || rb.y0 > o.b.y1)) return false;
+                        }
+                        continue;
+                    }
+                    const Rect *rs = o.kind == PatternCtx::SampHot::RectSet ? o.rects : &o.b;
+                    const u32 nrs = o.kind == PatternCtx::SampHot::RectSet ? o.nrects : 1;
+                    const PatternCtx::SampNode *C = o.child >= 0 ? &pc_->samp[size_t(o.child)] : nullptr;
+                    if (C && C->avg[3] < 0.99999f) return false;  // see-through child: the ops below show
+                    // The piece inside rectangle R of this op: colour, mean, or the child over it.
+                    auto take = [&](const APoly &in, double ia) -> bool {
+                        if (!C) {
+                            for (int c = 0; c < 3; c++) acc[c] += double(o.col[c]) * ia;
+                            acc[3] += ia;
+                            return true;
+                        }
+                        const double cpix = pix * C->inv_ex;
+                        if (depth > 96 || !(std::max(C->xs, C->ys) >= samp_cut() * cpix)) {
+                            for (int c = 0; c < 4; c++) acc[c] += double(C->avg[size_t(c)]) * ia;
+                            return true;
+                        }
+                        APoly cp;
+                        cp.n = in.n;
+                        for (int i = 0; i < in.n; i++) {
+                            const Pt w = C->inv.apply({in.x[i], in.y[i]});
+                            cp.x[i] = w.x;
+                            cp.y[i] = w.y;
+                        }
+                        double ca[4] = {0, 0, 0, 0};
+                        if (!samp_area(o.child, cp, cpix, depth + 1, ca, budget)) return false;
+                        const double j = std::fabs(C->inv.det());  // child area per unit of this one
+                        for (int c = 0; c < 4; c++) acc[c] += ca[c] / j;
+                        return true;
+                    };
+                    for (u32 ri = 0; ri < nrs && nr > 0; ri++) {
+                        const Rect &R = rs[ri];
+                        int nn = 0;
+                        for (int r = 0; r < nr; r++) {
+                            const Rect rb = rest[r].box();
+                            if (rb.x1 <= R.x0 || rb.x0 >= R.x1 || rb.y1 <= R.y0 || rb.y0 >= R.y1) {
+                                if (nn == 16) return false;
+                                next[nn++] = rest[r];
+                                continue;
+                            }
+                            if (--budget < 0) return false;
+                            if (rb.x0 >= R.x0 && rb.x1 <= R.x1 && rb.y0 >= R.y0 && rb.y1 <= R.y1) {  // wholly inside
+                                const double ia = rest[r].area();
+                                if (ia > 0 && !take(rest[r], ia)) return false;
+                                continue;
+                            }
+                            // Outside pieces (left, right, then below and above within [x0, x1]), only across
+                            // the sides of R that cut the piece; the rest is inside.
+                            APoly m1 = rest[r], a, m2;
+                            if (rb.x0 < R.x0) {
+                                aclip(m1, 0, R.x0, false, &a);
+                                if (a.n) { if (nn == 16) return false; next[nn++] = a; }
+                                aclip(m1, 0, R.x0, true, &m2); m1 = m2;
+                            }
+                            if (rb.x1 > R.x1) {
+                                aclip(m1, 0, R.x1, true, &a);
+                                if (a.n) { if (nn == 16) return false; next[nn++] = a; }
+                                aclip(m1, 0, R.x1, false, &m2); m1 = m2;
+                            }
+                            if (rb.y0 < R.y0) {
+                                aclip(m1, 1, R.y0, false, &a);
+                                if (a.n) { if (nn == 16) return false; next[nn++] = a; }
+                                aclip(m1, 1, R.y0, true, &m2); m1 = m2;
+                            }
+                            if (rb.y1 > R.y1) {
+                                aclip(m1, 1, R.y1, true, &a);
+                                if (a.n) { if (nn == 16) return false; next[nn++] = a; }
+                                aclip(m1, 1, R.y1, false, &m2); m1 = m2;
+                            }
+                            if (!m1.n) continue;
+                            const double ia = m1.area();
+                            if (ia > 0 && !take(m1, ia)) return false;
+                        }
+                        nr = nn;
+                        std::swap(rest, next);
+                    }
+                }
+                // What no op covers stays transparent.
+            }
+        return true;
+    }
+    // The box-filtered colour of pixel (x, y) from a sampling start (its footprint lies in one cell chain down to
+    // st.node); false when samp_area gives up.
+    bool pixel_area(const SampStart &st, int x, int y, float out[4]) const {
+        APoly P;
+        P.n = 4;
+        const Pt c[4] = {st.m.apply({double(x), double(y)}), st.m.apply({x + 1.0, double(y)}), st.m.apply({x + 1.0, y + 1.0}),
+                         st.m.apply({double(x), y + 1.0})};
+        for (int i = 0; i < 4; i++) { P.x[i] = c[i].x; P.y[i] = c[i].y; }
+        const double a = P.area();
+        if (!(a > 0)) return false;
+        double acc[4] = {0, 0, 0, 0};
+        int budget = 512;
+        apoly_over() = false;
+        if (!samp_area(st.node, P, st.pix, 0, acc, budget) || apoly_over()) return false;
+        for (int k = 0; k < 4; k++) out[k] = float(std::clamp(acc[k] / a, 0.0, 1.0));
+        return true;
     }
     // Consecutive opaque-colour text fills with the same colour, alpha and clip are rasterised together.
     struct TextBatch {
@@ -2775,6 +3144,8 @@ private:
         if (sn >= 0) {
             const double pix = 1.0 / ex;  // a device pixel in pattern units
             static const bool no_uniform = getenv("PARROCHA_NOSAMPUNI") != nullptr;
+            // Box filter of each pixel (samp_area) where the pattern allows it; PARROCHA_NOSAMPAREA=1: 16 samples.
+            static const bool box_filter = !no_uniform && getenv("PARROCHA_NOSAMPAREA") == nullptr;
             static const bool tr_samp = getenv("PARROCHA_TRAZA") != nullptr;
             std::atomic<u64> uni_hits{0}, uni_miss{0};
             auto shader = [&, sn, pix](int y, int x0, int x1, float *out) {
@@ -2788,11 +3159,13 @@ private:
                     };
                     for (int x = x0; x < x1; x++, out += 4) {
                         __m256d qx, qy;
-                        quad(inv, x + 0.125, x + 0.875, y + 0.125, y + 0.875, &qx, &qy);
+                        if (!box_filter) quad(inv, x + 0.125, x + 0.875, y + 0.125, y + 0.875, &qx, &qy);
+                        if (box_filter) quad(inv, x, x + 1.0, y, y + 1.0, &qx, &qy);  // the whole pixel
                         SampPath path;
-                        if (samp_uniform4(sn, qx, qy, pix, 0, out, &path)) { if (tr_samp) uni_hits++; continue; }
+                        if (samp_uniform4(sn, qx, qy, pix, 0, out, &path, box_filter ? samp_cut() : samp_lod())) { if (tr_samp) uni_hits++; continue; }
                         if (tr_samp) uni_miss++;
                         const SampStart st = path.start(sn, inv, pix, *pc_);
+                        if (box_filter && pixel_area(st, x, y, out)) continue;
                         __m128 acc = _mm_setzero_ps();
                         for (int qj = 0; qj < 2; qj++)
                             for (int qi = 0; qi < 2; qi++) {
@@ -2800,7 +3173,7 @@ private:
                                 const double a0 = qi * 0.5 + 0.125, b0 = qj * 0.5 + 0.125;
                                 quad(st.m, x + a0, x + (a0 + 0.25), y + b0, y + (b0 + 0.25), &qx, &qy);
                                 float c[4];
-                                if (samp_uniform4(st.node, qx, qy, st.pix, 0, c, nullptr)) {
+                                if (samp_uniform4(st.node, qx, qy, st.pix, 0, c, nullptr, samp_lod())) {
                                     acc = _mm_add_ps(acc, _mm_mul_ps(_mm_set1_ps(4.f), _mm_loadu_ps(c)));
                                     continue;
                                 }
@@ -2816,13 +3189,16 @@ private:
                 for (int x = x0; x < x1; x++, out += 4) {
                     SampStart st{sn, inv, pix};
                     if (!no_uniform) {
-                        // The footprint of the 16 samples (their convex hull, inset from the pixel's corners).
-                        const Pt c[4] = {inv.apply({x + 0.125, y + 0.125}), inv.apply({x + 0.875, y + 0.125}),
-                                         inv.apply({x + 0.875, y + 0.875}), inv.apply({x + 0.125, y + 0.875})};
+                        // The footprint of the 16 samples (their convex hull, inset from the pixel's corners), or
+                        // for the box filter the whole pixel.
+                        const double e0 = box_filter ? 0.0 : 0.125, e1 = box_filter ? 1.0 : 0.875;
+                        const Pt c[4] = {inv.apply({x + e0, y + e0}), inv.apply({x + e1, y + e0}),
+                                         inv.apply({x + e1, y + e1}), inv.apply({x + e0, y + e1})};
                         SampPath path;
-                        if (samp_uniform(sn, c, pix, 0, out, &path)) { if (tr_samp) uni_hits++; continue; }
+                        if (samp_uniform(sn, c, pix, 0, out, &path, box_filter ? samp_cut() : samp_lod())) { if (tr_samp) uni_hits++; continue; }
                         if (tr_samp) uni_miss++;
                         st = path.start(sn, inv, pix, *pc_);
+                        if (box_filter && pixel_area(st, x, y, out)) continue;
                     }
                     const Mat &sm = st.m;
                     // Quarter by quarter (4 samples each): a uniform quarter needs no sampling either.
@@ -2834,7 +3210,7 @@ private:
                                 const Pt c[4] = {sm.apply({x + a0, y + b0}), sm.apply({x + a1, y + b0}),
                                                  sm.apply({x + a1, y + b1}), sm.apply({x + a0, y + b1})};
                                 float l[4];
-                                if (samp_uniform(st.node, c, st.pix, 0, l, nullptr)) {
+                                if (samp_uniform(st.node, c, st.pix, 0, l, nullptr, samp_lod())) {
                                     for (int k = 0; k < 4; k++) acc[k] += 4 * l[k];
                                     continue;
                                 }
