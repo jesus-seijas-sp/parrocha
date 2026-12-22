@@ -99,7 +99,11 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   normally). The clips are replayed in parallel row bands. A convex clip is not binned into the bands: each band
   finds its rows' crossings on the polygon's two y-monotone chains, from bounds computed in one walk up each chain
   (`PARROCHA_NOCHAINS=1` bins every edge); the interpreter prepares the next clips while it waits for a replay
-  (`PARROCHA_NC_NOHELP=1`). The result is identical either way.
+  (`PARROCHA_NC_NOHELP=1`). A clip close to a circle gets a disk inside it and an annulus holding its boundary:
+  rows whose live samples are inside the disk keep them, and most other rows learn their crossings' sample
+  columns from the annulus; only rows it leaves undecided read the polygon, one chain when one side is settled
+  (`PARROCHA_NC_NODISK=1` reads the polygon for every row). Clips are flattened and classified (convex, disk)
+  four points at a time (`PARROCHA_NC_NOSIMD=1`: one at a time). The result is identical either way.
 - **Fonts**: Type 1 (with its charstring interpreter), CFF/Type 1C, TrueType (with composite glyphs), Type 3,
   and CID-keyed composite fonts (embedded CMaps with mixed-width codespaces, vertical writing).
 - **Functions and shadings**: PostScript (type 4) functions are compiled to a register program (built from a
