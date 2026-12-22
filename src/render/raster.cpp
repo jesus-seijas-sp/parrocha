@@ -22,6 +22,10 @@ namespace {
 
 // PARROCHA_NOSTEEP4=1: the walk's batched steep runs off (Acc::queue).
 const bool no_steep4 = getenv("PARROCHA_NOSTEEP4") != nullptr;
+// PARROCHA_NORUN4AVX=1: the batched steep rows computed lane by lane in plain C++ (Acc::run4_avx2).
+[[maybe_unused]] const bool no_run4avx = getenv("PARROCHA_NORUN4AVX") != nullptr;
+// PARROCHA_NOSHALLOW4=1: shallow edges are not batched (Acc::Run).
+[[maybe_unused]] const bool no_shallow4 = getenv("PARROCHA_NOSHALLOW4") != nullptr;
 
 struct Cell {
     i32 x;
@@ -196,9 +200,15 @@ struct Acc {
     // four edges add in their order; rows outside the shared ones run edge by edge, as in seg(). Only edges whose
     // x stays a pixel or two inside the canvas qualify (no clamp to drop), so each value is computed exactly as
     // seg() computes it: the same image.
+    //
+    // Shallow runs (1 <= |dx/dy| <= 5, x moving one to five pixels a row) batch the same way where AVX2 is at hand:
+    // at each whole row the four edges' values are computed together, each edge's cells (at most seven) are one
+    // vector, and the four are added in order into a 16-cell window held in registers (Acc::run4s_avx2). Their x
+    // stays 20 pixels inside the right edge, so the window never reaches past the row. PARROCHA_NOSHALLOW4=1.
     struct Run {
         double px, py, qx, qy, dir, dxdy, x;
         int ystart, yend, ya, yb;
+        bool steep;
     };
     Run q_[4];
     int nq_ = 0;
@@ -207,10 +217,22 @@ struct Acc {
     bool queue(double px, double py, double qx, double qy, double dir) {
         if (!batch || !stride) return false;
         if (qy <= py) return true;  // adds nothing (as seg())
-        Run r{px, py, qx, qy, dir, (qx - px) / (qy - py), px, std::max(0, int(std::floor(py))), std::min(h, int(std::ceil(qy))), 0, 0};
+        Run r{px, py, qx, qy, dir, (qx - px) / (qy - py), px, std::max(0, int(std::floor(py))), std::min(h, int(std::ceil(qy))), 0, 0, true};
         r.ya = std::max(0, int(std::ceil(py)));
         r.yb = std::min(r.yend, int(std::floor(qy)));
-        if (!(std::fabs(r.dxdy) < 1) || r.yb - r.ya < 8 || !(std::fmin(px, qx) >= 1) || !(std::fmax(px, qx) <= W - 2)) return false;
+        if (r.yb - r.ya < 8 || !(std::fmin(px, qx) >= 1)) return false;
+        const double adx = std::fabs(r.dxdy);
+        if (adx < 1) {
+            if (!(std::fmax(px, qx) <= W - 2)) return false;
+        } else {
+#if defined(__AVX2__)
+            if (no_shallow4 || !(adx <= 5) || !(std::fmax(px, qx) <= W - 20)) return false;
+            r.steep = false;
+#else
+            return false;
+#endif
+        }
+        if (nq_ && q_[0].steep != r.steep) flush();  // a batch is of one kind
         q_[nq_++] = r;
         if (nq_ == 4) run4();
         return true;
@@ -233,6 +255,20 @@ struct Acc {
         for (Run &r : q_) seg_rows(r, r.ystart, Y0);
         double x[4], dd[4], dir[4];
         for (int k = 0; k < 4; k++) x[k] = q_[k].x, dd[k] = q_[k].dxdy, dir[k] = q_[k].dir;
+#if defined(__AVX2__)
+        if (!q_[0].steep) {
+            run4s_avx2(Y0, Y1, x, dd, dir);
+            for (int k = 0; k < 4; k++) q_[k].x = x[k];
+            for (Run &r : q_) seg_rows(r, Y1, r.yend);
+            return;
+        }
+#endif
+#if defined(__AVX2__)
+        if (!no_run4avx) {
+            run4_avx2(Y0, Y1, x, dd, dir);
+            Y0 = Y1;
+        }
+#endif
         for (int y = Y0; y < Y1; y++) {
             float *rb = dp + size_t(y) * stride;
             float v0[4], v1[4], v2[4];
@@ -283,12 +319,167 @@ struct Acc {
         for (Run &r : q_) seg_rows(r, Y1, r.yend);
     }
 
+#if defined(__AVX2__)
+    // run4()'s rows [Y0, Y1), the four edges in the lanes of one vector: the same operations on each lane (min and
+    // max as std::min/max pick, IEEE double throughout, then rounded to float), so the same values. In the 4-cell
+    // window each edge's three values are one vector, shifted one cell where it starts one further right, and the
+    // window takes the four in order.
+    [[gnu::noinline]] void run4_avx2(int Y0, int Y1, double *xs, const double *dds, const double *dirs) {
+        __m256d x = _mm256_loadu_pd(xs);
+        const __m256d dd = _mm256_loadu_pd(dds), dir = _mm256_loadu_pd(dirs);
+        const __m256d one = _mm256_set1_pd(1.0), half = _mm256_set1_pd(0.5);
+        for (int y = Y0; y < Y1; y++) {
+            float *rb = dp + size_t(y) * stride;
+            const __m256d xnext = _mm256_add_pd(x, dd);
+            const __m256d x0 = _mm256_min_pd(xnext, x), x1 = _mm256_max_pd(xnext, x);
+            const __m256d x0f = _mm256_floor_pd(x0);
+            const __m256d xmf = _mm256_sub_pd(_mm256_mul_pd(half, _mm256_add_pd(x, xnext)), x0f);
+            const __m256d s = _mm256_div_pd(one, _mm256_sub_pd(x1, x0));
+            const __m256d x0fr = _mm256_sub_pd(x0, x0f);
+            const __m256d hs = _mm256_mul_pd(half, s), u = _mm256_sub_pd(one, x0fr);
+            const __m256d a0 = _mm256_mul_pd(_mm256_mul_pd(hs, u), u);
+            const __m256d c1 = _mm256_ceil_pd(x1);
+            const __m256d x1f = _mm256_add_pd(_mm256_sub_pd(x1, c1), one);
+            const __m256d am = _mm256_mul_pd(_mm256_mul_pd(hs, x1f), x1f);
+            const __m256d two = _mm256_cmp_pd(c1, _mm256_add_pd(x0f, one), _CMP_LE_OQ);
+            const __m256d dxm = _mm256_mul_pd(dir, xmf);
+            const __m128 v0 = _mm256_cvtpd_ps(_mm256_blendv_pd(_mm256_mul_pd(dir, a0), _mm256_sub_pd(dir, dxm), two));
+            const __m128 v1 = _mm256_cvtpd_ps(
+                _mm256_blendv_pd(_mm256_mul_pd(dir, _mm256_sub_pd(_mm256_sub_pd(one, a0), am)), dxm, two));
+            const __m128 v2 = _mm256_cvtpd_ps(_mm256_blendv_pd(_mm256_mul_pd(dir, am), _mm256_setzero_pd(), two));
+            const __m128i xi = _mm256_cvttpd_epi32(x0f);
+            x = xnext;
+            alignas(16) int xa[4];
+            _mm_store_si128(reinterpret_cast<__m128i *>(xa), xi);
+            // Lane minimum and maximum of xi.
+            __m128i mn = _mm_min_epi32(xi, _mm_shuffle_epi32(xi, 0x4E)), mx = _mm_max_epi32(xi, _mm_shuffle_epi32(xi, 0x4E));
+            mn = _mm_min_epi32(mn, _mm_shuffle_epi32(mn, 0xB1));
+            mx = _mm_max_epi32(mx, _mm_shuffle_epi32(mx, 0xB1));
+            const int base = _mm_cvtsi128_si32(mn);
+            if (_mm_cvtsi128_si32(mx) - base <= 1) {
+                __m128 t0 = v0, t1 = v1, t2 = v2, t3 = _mm_setzero_ps();
+                _MM_TRANSPOSE4_PS(t0, t1, t2, t3);  // t_k = (v0[k], v1[k], v2[k], 0)
+                const __m128 o = _mm_castsi128_ps(_mm_cmpgt_epi32(xi, mn));  // lanes one cell further right
+                float *row = rb + base;
+                __m128 w = _mm_loadu_ps(row);
+                const __m128 tk[4] = {t0, t1, t2, t3};
+                for (int k = 0; k < 4; k++) {
+                    const __m128 sh = _mm_castsi128_ps(_mm_slli_si128(_mm_castps_si128(tk[k]), 4));
+                    const __m128 ok = _mm_castsi128_ps(_mm_shuffle_epi32(_mm_castps_si128(o), k * 0x55));
+                    w = _mm_add_ps(w, _mm_blendv_ps(tk[k], sh, ok));
+                }
+                _mm_storeu_ps(row, w);
+            } else {
+                alignas(16) float a[3][4];
+                _mm_store_ps(a[0], v0);
+                _mm_store_ps(a[1], v1);
+                _mm_store_ps(a[2], v2);
+                for (int k = 0; k < 4; k++) {
+                    float *row = rb + xa[k];
+                    row[0] += a[0][k];
+                    row[1] += a[1][k];
+                    row[2] += a[2][k];
+                }
+            }
+        }
+        _mm256_storeu_pd(xs, x);
+    }
+#endif
+
+    // run4()'s whole rows [Y0, Y1) of four shallow edges (see Run). Per row, the values of seg()'s step() for a
+    // whole row (dy = 1, d = dir, no clamp), lane by lane as step_to() computes them, rounded to float; then each
+    // edge's cells as a vector (cell j from its first: 0 and 1 the ends' neighbours, then the middle ones, the
+    // second last and the last; + 0 past its end) shifted into the window. A row whose edges spread over more than
+    // 8 cells, or with an edge of more than 8 cells, runs edge by edge through step().
+    [[gnu::noinline]] void run4s_avx2(int Y0, int Y1, double *xs, const double *dds, const double *dirs) {
+        __m256d x = _mm256_loadu_pd(xs);
+        const __m256d dd = _mm256_loadu_pd(dds), dir = _mm256_loadu_pd(dirs);
+        const __m256d one = _mm256_set1_pd(1.0), half = _mm256_set1_pd(0.5), three = _mm256_set1_pd(3.0),
+                      onehalf = _mm256_set1_pd(1.5);
+        const __m256i jv = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), seven = _mm256_set1_epi32(7),
+                      eight = _mm256_set1_epi32(8);
+        const __m256i ge2 = _mm256_cmpgt_epi32(jv, _mm256_set1_epi32(1));
+        for (int y = Y0; y < Y1; y++) {
+            const __m256d xnext = _mm256_add_pd(x, dd);
+            const __m256d x0 = _mm256_min_pd(xnext, x), x1 = _mm256_max_pd(xnext, x);
+            const __m256d x0f = _mm256_floor_pd(x0), c1 = _mm256_ceil_pd(x1);
+            const __m128i xi0 = _mm256_cvttpd_epi32(x0f), nv = _mm_sub_epi32(_mm256_cvttpd_epi32(c1), xi0);
+            __m128i mn = _mm_min_epi32(xi0, _mm_shuffle_epi32(xi0, 0x4E)), mx = _mm_max_epi32(xi0, _mm_shuffle_epi32(xi0, 0x4E));
+            mn = _mm_min_epi32(mn, _mm_shuffle_epi32(mn, 0xB1));
+            mx = _mm_max_epi32(mx, _mm_shuffle_epi32(mx, 0xB1));
+            __m128i nmx = _mm_max_epi32(nv, _mm_shuffle_epi32(nv, 0x4E));
+            nmx = _mm_max_epi32(nmx, _mm_shuffle_epi32(nmx, 0xB1));
+            const int base = _mm_cvtsi128_si32(mn);
+            if (_mm_cvtsi128_si32(mx) - base > 8 || _mm_cvtsi128_si32(nmx) > 7) {
+                alignas(32) double xa[4];
+                _mm256_store_pd(xa, x);
+                for (int k = 0; k < 4; k++) step(y, xa[k], q_[k].dxdy, q_[k].py, q_[k].qy, q_[k].dir);
+                x = _mm256_load_pd(xa);
+                continue;
+            }
+            const __m256d xmf = _mm256_sub_pd(_mm256_mul_pd(half, _mm256_add_pd(x, xnext)), x0f);
+            const __m256d s = _mm256_div_pd(one, _mm256_sub_pd(x1, x0));
+            const __m256d x0fr = _mm256_sub_pd(x0, x0f);
+            const __m256d hs = _mm256_mul_pd(half, s), u = _mm256_sub_pd(one, x0fr);
+            const __m256d a0 = _mm256_mul_pd(_mm256_mul_pd(hs, u), u);
+            const __m256d x1f = _mm256_add_pd(_mm256_sub_pd(x1, c1), one);
+            const __m256d am = _mm256_mul_pd(_mm256_mul_pd(hs, x1f), x1f);
+            const __m256d a1 = _mm256_mul_pd(s, _mm256_sub_pd(onehalf, x0fr));
+            const __m256d nd = _mm256_cvtepi32_pd(nv);
+            const __m256d a2 = _mm256_add_pd(a1, _mm256_mul_pd(_mm256_sub_pd(nd, three), s));
+            const __m256d two = _mm256_cmp_pd(nd, one, _CMP_LE_OQ), n2 = _mm256_cmp_pd(nd, _mm256_set1_pd(2.0), _CMP_EQ_OQ);
+            const __m256d dxm = _mm256_mul_pd(dir, xmf);
+            const __m128 F0 = _mm256_cvtpd_ps(_mm256_blendv_pd(_mm256_mul_pd(dir, a0), _mm256_sub_pd(dir, dxm), two));
+            const __m256d f1n = _mm256_blendv_pd(_mm256_mul_pd(dir, _mm256_sub_pd(a1, a0)),
+                                                 _mm256_mul_pd(dir, _mm256_sub_pd(_mm256_sub_pd(one, a0), am)), n2);
+            const __m128 F1 = _mm256_cvtpd_ps(_mm256_blendv_pd(f1n, dxm, two));
+            const __m128 Fm = _mm256_cvtpd_ps(_mm256_mul_pd(dir, s));
+            const __m128 Fl2 = _mm256_cvtpd_ps(_mm256_mul_pd(dir, _mm256_sub_pd(_mm256_sub_pd(one, a2), am)));
+            const __m128 Fl = _mm256_cvtpd_ps(_mm256_mul_pd(dir, am));
+            x = xnext;
+            alignas(16) int na[4], oa[4];
+            _mm_store_si128(reinterpret_cast<__m128i *>(na), nv);
+            _mm_store_si128(reinterpret_cast<__m128i *>(oa), _mm_sub_epi32(xi0, mn));
+            float *row = dp + size_t(y) * stride + base;
+            __m256 wlo = _mm256_loadu_ps(row), whi = _mm256_loadu_ps(row + 8);
+            auto lane = [](__m128 v, int k) {
+                switch (k) {
+                case 0: return _mm256_broadcastss_ps(v);
+                case 1: return _mm256_broadcastss_ps(_mm_shuffle_ps(v, v, 0x55));
+                case 2: return _mm256_broadcastss_ps(_mm_shuffle_ps(v, v, 0xAA));
+                default: return _mm256_broadcastss_ps(_mm_shuffle_ps(v, v, 0xFF));
+                }
+            };
+            for (int k = 0; k < 4; k++) {
+                const __m256i n = _mm256_set1_epi32(na[k]), o = _mm256_set1_epi32(oa[k]);
+                const __m256i mid = _mm256_and_si256(ge2, _mm256_cmpgt_epi32(_mm256_sub_epi32(n, _mm256_set1_epi32(1)), jv));
+                const __m256i l2 = _mm256_and_si256(ge2, _mm256_cmpeq_epi32(jv, _mm256_sub_epi32(n, _mm256_set1_epi32(1))));
+                const __m256i l1 = _mm256_and_si256(ge2, _mm256_cmpeq_epi32(jv, n));
+                __m256 v = _mm256_and_ps(lane(Fm, k), _mm256_castsi256_ps(mid));
+                v = _mm256_blendv_ps(v, lane(Fl2, k), _mm256_castsi256_ps(l2));
+                v = _mm256_blendv_ps(v, lane(Fl, k), _mm256_castsi256_ps(l1));
+                v = _mm256_blend_ps(v, lane(F1, k), 0x02);
+                v = _mm256_blend_ps(v, lane(F0, k), 0x01);
+                // Cell j of the edge is window cell o + j: the low half takes j = p - o, the high one j = p + 8 - o.
+                const __m256 lo = _mm256_and_ps(_mm256_permutevar8x32_ps(v, _mm256_and_si256(_mm256_sub_epi32(jv, o), seven)),
+                                                _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_add_epi32(jv, _mm256_set1_epi32(1)), o)));
+                const __m256 hi = _mm256_and_ps(_mm256_permutevar8x32_ps(v, _mm256_and_si256(_mm256_sub_epi32(_mm256_add_epi32(jv, eight), o), seven)),
+                                                _mm256_castsi256_ps(_mm256_cmpgt_epi32(o, jv)));
+                wlo = _mm256_add_ps(wlo, lo);
+                whi = _mm256_add_ps(whi, hi);
+            }
+            _mm256_storeu_ps(row, wlo);
+            _mm256_storeu_ps(row + 8, whi);
+        }
+        _mm256_storeu_pd(xs, x);
+    }
+
     // seg()'s rows [ya, yb) of a queued edge, continuing its x.
     void seg_rows(Run &r, int ya, int yb) {
         double x = r.x;
         const double dxdy = r.dxdy, py = r.py, qy = r.qy, dir = r.dir;
         for (int y = std::max(ya, r.ystart); y < yb; y++) {
-            if (y < r.ya || y >= r.yb) {
+            if (!r.steep || y < r.ya || y >= r.yb) {
                 step(y, x, dxdy, py, qy, dir);
                 continue;
             }
@@ -456,7 +647,6 @@ struct UnionLines {
         // written would wait on that store.
         std::vector<i32> grid;
         u32 spare = 0;
-        std::vector<i64> gu, gs;
     };
 
     const Polys &p;
@@ -621,13 +811,9 @@ struct UnionLines {
     // the left, each line's winding number carried into the next tile.
     void run_band(Scratch &sc_, int k) {
         auto &tl = sc_.tl;
-        auto &grid = sc_.grid;
         auto &spare = sc_.spare;
-        auto &gu = sc_.gu;
-        auto &gs = sc_.gs;
         alignas(32) i32 wc[BL];  // per line: the winding number at the tile's left edge
         i64 wcl[BL];             // the same, without the 2^23 bound
-        size_t ro[BL];           // per line: its row's offset in gu/gs
         {
             // The directions alternate, so both finish together.
             const int di = k < m2 ? (k & 1) : (dirs[0].nb > dirs[1].nb ? 0 : 1), band = k < m2 ? k >> 1 : (k - m2) / 1 + m2 / 2;
@@ -639,11 +825,6 @@ struct UnionLines {
             const i32 icmax = i32(cmax);  // x < w keeps x·2^fb below 2^31: an i32 conversion gives the same cell
             const i32 full = 1 << fb;
             if (tl.size() < size_t(T)) tl.resize(size_t(T));
-            if (grid.size() < (tcells + 16) * BL) grid.assign((tcells + 16) * BL, 0);
-            if (gu.size() < size_t(B) * size_t(w)) {
-                gu.resize(size_t(B) * size_t(w));
-                gs.resize(size_t(B) * size_t(w));
-            }
             // The cell of e's crossing of line l, or -1 right of the canvas (changes no visible pixel); left of it,
             // the first cell.
             auto cell = [&](const E &e, i64 l) -> i64 {
@@ -664,12 +845,17 @@ struct UnionLines {
                 const int t0 = c0 < 0 ? T - 1 : int(c0 >> (fb + TS)), t1 = c1 < 0 ? T - 1 : int(c1 >> (fb + TS));
                 for (int t = std::min(t0, t1); t <= std::max(t0, t1); t++) tl[size_t(t)].push_back(i);
             }
-            std::fill(gu.begin(), gu.begin() + size_t(B) * size_t(w), 0);
-            std::fill(gs.begin(), gs.begin() + size_t(B) * size_t(w), 0);
             std::fill(wc, wc + BL, 0);
             std::fill(wcl, wcl + BL, 0);
-            for (int j = 0; j < BL; j++) ro[j] = size_t(std::min(j, nl - 1) / L) * size_t(w);
-            for (int t = 0; t < T; t++) {
+            // Each pixel is summed once per band (the tiles split the line), so its rows' GU and GS go straight out.
+            float *ou = D.tr ? vu.data() : gu_out, *os = D.tr ? vs.data() : gs_out;
+            auto out = [&](int px, int r, i64 u, i64 g) {
+                const size_t o = D.tr ? size_t(px) * size_t(W) + size_t(ra + r) : size_t(ra + r) * size_t(W) + size_t(px);
+                ou[o] = float(double(u) * sc);
+                os[o] = float(double(g) * sc);
+            };
+            // One tile: its edges' crossings into the cells, then the cells summed from the left.
+            auto tile = [&](int t, i32 *grid) {
                 const i32 itb = i32(i64(t) << (fb + TS)), ic = i32(tcells);
                 const double X0 = t == 0 ? -HUGE_VAL : double(t * TW), X1 = t == T - 1 ? HUGE_VAL : double((t + 1) * TW);
                 for (const u32 i : tl[size_t(t)]) {
@@ -709,30 +895,29 @@ struct UnionLines {
                 }
                 const int px0 = t * TW, px1 = std::min(w, px0 + TW);
                 for (int px = px0; px < px1; px++) {
-                    i32 *c = grid.data() + (size_t(px - px0) << fb) * BL;
+                    i32 *c = grid + (size_t(px - px0) << fb) * BL;
+                    i64 u[BL], g[BL];
                     if (D.lanes32) {
                         // The winding number of each line, summed from the left, 8 lines per vector.
                         typedef i32 v8 __attribute__((vector_size(32)));
                         constexpr int NV = BL / 8;
-                        v8 wv[NV], z[NV] = {}, g[NV] = {};
+                        v8 wv[NV], z[NV] = {}, gv[NV] = {};
                         std::memcpy(wv, wc, sizeof wv);
                         for (int q = 0; q < full; q++, c += BL) {
-                            v8 a[NV];
-                            std::memcpy(a, c, sizeof a);
-                            std::memset(c, 0, sizeof a);
+                            v8 av[NV];
+                            std::memcpy(av, c, sizeof av);
+                            std::memset(c, 0, sizeof av);
                             for (int v = 0; v < NV; v++) {
-                                wv[v] += a[v];
+                                wv[v] += av[v];
                                 z[v] += (wv[v] == 0);  // -1 per cell at winding 0
-                                g[v] += wv[v];
+                                gv[v] += wv[v];
                             }
                         }
                         std::memcpy(wc, wv, sizeof wv);
-                        for (int j = 0; j < nl; j++) {
-                            gu[ro[j] + size_t(px)] += full + z[j / 8][j % 8];
-                            gs[ro[j] + size_t(px)] += g[j / 8][j % 8];
-                        }
+                        for (int j = 0; j < BL; j++) u[j] = full + z[j / 8][j % 8], g[j] = gv[j / 8][j % 8];
                     } else {
-                        i64 u[BL] = {}, g[BL] = {};
+                        std::fill(u, u + BL, 0);
+                        std::fill(g, g + BL, 0);
                         for (int q = 0; q < full; q++, c += BL)
                             for (int j = 0; j < BL; j++) {
                                 wcl[j] += c[j];
@@ -740,21 +925,16 @@ struct UnionLines {
                                 u[j] += wcl[j] != 0;
                                 g[j] += wcl[j];
                             }
-                        for (int j = 0; j < nl; j++) {
-                            gu[ro[j] + size_t(px)] += u[j];
-                            gs[ro[j] + size_t(px)] += g[j];
-                        }
+                    }
+                    for (int r = 0; r * L < nl; r++) {  // a row's L lines
+                        i64 su = 0, sg = 0;
+                        for (int j = r * L; j < std::min(nl, (r + 1) * L); j++) su += u[j], sg += g[j];
+                        out(px, r, su, sg);
                     }
                 }
-            }
-            float *ou = D.tr ? vu.data() : gu_out, *os = D.tr ? vs.data() : gs_out;
-            for (int r = ra; r < rb; r++)
-                for (int x = 0; x < w; x++) {
-                    const size_t o = D.tr ? size_t(x) * size_t(W) + size_t(r) : size_t(r) * size_t(W) + size_t(x);
-                    const size_t q = size_t(r - ra) * size_t(w) + size_t(x);
-                    ou[o] = float(double(gu[q]) * sc);
-                    os[o] = float(double(gs[q]) * sc);
-                }
+            };
+            if (sc_.grid.size() < (tcells + 16) * BL) sc_.grid.assign((tcells + 16) * BL, 0);
+            for (int t = 0; t < T; t++) tile(t, sc_.grid.data());
         }
     }
 
@@ -1044,6 +1224,17 @@ SpanMask rasterize_plan(const Polys &p, Rule rule, int W, int H, SparsePlan *pla
     bool dust_candidate = edges >= 10000 && abs_area <= double(edges) && rule == Rule::NonZero;
     double area = double(W + 2) * double(y1 - y0);
     static const bool trace = getenv("PARROCHA_TRAZA") != nullptr;
+    // A dust path of thin needles: the coverage model of random overlaps, with the true union where it does not
+    // hold (needle_model). PARROCHA_OVILLO_EXACT=1: the exact union everywhere (below).
+    static const bool exact_dust = getenv("PARROCHA_OVILLO_EXACT") != nullptr;
+    if (dust_candidate && !exact_dust && est > area / 8) {
+        auto t0 = std::chrono::steady_clock::now();
+        if (needle_model(p, W, y0, y1 - y0, m)) {
+            if (trace) fprintf(stderr, "needle model: %zu edges, %.4fs\n", edges, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            return m;
+        }
+        if (trace) fprintf(stderr, "needle model: not needles (%.4fs)\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
     if (trace) {
         static std::atomic<u64> nd{0}, ns{0}, rows_d{0}, rows_s{0}, cells_est{0};
         static bool reg = [] { atexit([] { fprintf(stderr, "rasterize: dense %llu (%llu rows), sparse %llu (%llu rows, est cells %llu)\n",

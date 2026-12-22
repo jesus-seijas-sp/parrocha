@@ -178,7 +178,10 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   and joining them (`PARROCHA_NOPARMASK=1` builds intersections serially, `PARROCHA_SMASKSERIAL=1` soft masks).
   A big path is walked in 16 row bands in parallel; in a band, four consecutive steep edges (under a pixel of x
   per row) that share rows step through them together, at each row in path order, so every cell still takes its
-  additions in the same order (`PARROCHA_NOSTEEP4=1` walks them one by one). A dust candidate's union lines (see
+  additions in the same order (`PARROCHA_NOSTEEP4=1` walks them one by one); with AVX2 the four edges of a row
+  are computed in one vector (`PARROCHA_NORUN4AVX=1`: lane by lane), and four shallow edges (1 to 5 px of x per
+  row) are batched the same way, a row's cells built per edge and added in path order
+  (`PARROCHA_NOSHALLOW4=1`: one by one). A dust candidate's union lines (see
   the level-of-detail table) are prepared and followed in the same parallel loop as the walk, by threads with no
   band left, before it is known whether the path is dust; if it is not they are dropped
   (`PARROCHA_NOUNIONOVERLAP=1`: after the walk, only for dust). Its area and cell estimate are summed over
@@ -212,6 +215,7 @@ on device-space size alone (never on recognising a file) and can be turned off f
 | Dot (round-capped zero-length stroke) < ¼ px wide | a run of such strokes with the same colour, alpha and clip as one mask: the dots' ink areas summed per pixel, capped at 1 | `PARROCHA_NODOTS=1` (one mask per stroke) |
 | Stroke < ½ px wide | joins dropped, caps as square extensions | — |
 | Path of ≥ 10,000 edges enclosing ≤ 1 px² each, overlapping itself in ≥ 1 pixel in 20 | per pixel, its non-zero union: the exact area S of its pieces times the share of it not counted twice, measured where the winding number is followed along one line per pixel row and one per column (in cells of 1/256 px); exact where pieces only touch | — (`PARROCHA_UNIONLINES=n`: n lines each way, rounded down to a power of two up to 16) |
+| Path of ≥ 4,096 needles (thin triangles: base ≤ ½ px and ≤ a tenth of their length) pointing every way, that comes down to convex loops all turning one way | per pixel 1 − exp(−A), A the needles' area spread along their axes with weight 1 − s towards the tip: the expected cover of pieces that overlap at random, the model of pdf-arena's ovillo reference; the true union (16×16 samples a pixel) in 16 px tiles touched by any other shape, with ≤ 48 needles, or whose needles share one or two directions, and nowhere if 32 sampled rows and columns of the true union disagree with the model (the idea comes from teseo) | `PARROCHA_OVILLO_EXACT=1`: the exact non-zero union everywhere (row above). The model is what the arena's reference draws, so it scores closer to it; the exact union is the true coverage of the path, which the model only approximates |
 | Shape inside a 2×2 px box | per pixel, the summed area of its pieces, capped at 1 | — |
 
 ## Acknowledgements
