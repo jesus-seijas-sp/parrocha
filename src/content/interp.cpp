@@ -367,6 +367,8 @@ struct Stroker {
 
 // ------------------------------------------------------------------------------------------ state
 
+struct PendingSMask { Obj sm, res; Mat ctm; };  // an ExtGState /SMask dictionary, its resources, the CTM at gs
+
 struct GState {
     Mat ctm;
     float fill[3] = {0, 0, 0}, stroke[3] = {0, 0, 0};
@@ -378,6 +380,7 @@ struct GState {
     int bm = 0;  // blend mode (Canvas::blend numbering)
     StrokeStyle ss;
     std::shared_ptr<SpanMask> clip;
+    std::shared_ptr<const struct PendingSMask> psm;  // a soft mask set by gs and not built yet (part of the clip)
     // Nested-clip run: clips applied in this state and its ancestors (q copies it). A Q that would restore a
     // state with fewer clips widens the clip, which the run cannot model; an equal count restores the same clip.
     u32 nested_clips = 0;
@@ -1980,6 +1983,7 @@ struct PatternCtx {
     std::unordered_set<u64> active;  // patterns being rendered (cycle guard)
     double tex_scale = 1;            // texels per device pixel of the group texture being built (1 on the page)
     int dev_tex = 0;                 // page-level groups textured in the device frame (at most 8 a page)
+    int group_tex = 0;               // transparency group textures being built (nesting)
     // Rectangle-set conversions (samp_compile) by the exact bytes of the path (points, subpath starts, rule):
     // the same stroked shape recurs across pattern cells. Empty optional: not a rectangle set.
     std::unordered_map<std::string, std::optional<std::vector<Rect>>> rectsets;
@@ -2111,6 +2115,7 @@ public:
         GState g = base ? *base : GState{};
         g.ctm = ctm;
         g.clip = std::move(clip0);
+        g.psm.reset();
         gs_.push_back(g);
         path_.clear();
         path_.move({bbox[0], bbox[1]});
@@ -8106,7 +8111,15 @@ private:
 
     // Soft mask (§11.6.5.2): the mask group is rendered at page resolution over its backdrop; its luminosity
     // (or alpha) becomes fractional clip coverage, so every later paint in this graphics state is masked.
-    Result<bool> apply_smask(const Obj &sm, const Obj &res) {
+    // A soft mask set by gs is built when something is painted under it (lazily: PARROCHA_NOLAZYSMASK=1 builds it
+    // at once). A form XObject builds only the part under its BBox, for itself: a mask group painted over a whole
+    // page or group for one small form (pdf-arena's fractal: every level, for its centre copy) costs that form's area.
+    Result<bool> materialize_smask(const Rect *region) {
+        std::shared_ptr<const PendingSMask> p = std::move(g().psm);
+        g().psm.reset();
+        return apply_smask(p->sm, p->res, p->ctm, region);
+    }
+    Result<bool> apply_smask(const Obj &sm, const Obj &res, const Mat &ctm0, const Rect *region = nullptr) {
         TRY(so, doc_.get(sm, st_.intern("S")));
         TRY(gf, doc_.get(sm, st_.intern("G")));
         if (!so.is(Kind::Name) || !gf.is(Kind::Stream)) return true;
@@ -8145,13 +8158,14 @@ private:
         double bb[4] = {-1e9, -1e9, 1e9, 1e9};
         TRY(bbo, doc_.get(gf, st_.intern("BBox")));
         if (bbo.is(Kind::Array) && bbo.a == 4) for (int i = 0; i < 4; i++) bb[i] = st_.array(bbo)[size_t(i)].num();
-        const Mat mm = fm.then(g().ctm);
+        const Mat mm = fm.then(ctm0);
         // Cache: the same mask group under the same matrix and backdrop gives the same coverage.
         u64 ck = key * 0x9E3779B97F4A7C15ull ^ u64(lumin);
         auto mix = [&](double d) { u64 u; std::memcpy(&u, &d, 8); ck = (ck ^ u) * 0x100000001B3ull; };
         for (double d : {mm.a, mm.b, mm.c, mm.d, mm.e, mm.f, double(bc[0]), double(bc[1]), double(bc[2])}) mix(d);
         if (has_tr)
             for (int i = 0; i < 256; i++) mix(double(trl[size_t(i)]));
+        if (region) for (double d : {region->x0, region->y0, region->x1, region->y1}) mix(d + 0.25);
         static u64 sm_calls = 0, sm_hits = 0, sm_px = 0;
         static bool sm_reg = [] { if (getenv("PARROCHA_TRAZA")) atexit([] { fprintf(stderr, "smask: %llu calls, %llu cache hits, %llu px rendered\n", (unsigned long long)sm_calls, (unsigned long long)sm_hits, (unsigned long long)sm_px); }); return true; }();
         (void)sm_reg;
@@ -8175,6 +8189,10 @@ private:
                     bx0 = std::clamp(int(std::floor(mnx)), 0, cv_.w); bx1 = std::clamp(int(std::ceil(mxx)), 0, cv_.w);
                     by0 = std::clamp(int(std::floor(mny)), 0, cv_.h); by1 = std::clamp(int(std::ceil(mxy)), 0, cv_.h);
                 }
+            }
+            if (region && qb == 0) {
+                bx0 = std::clamp(int(region->x0), bx0, std::max(bx0, bx1)); bx1 = std::clamp(int(region->x1), bx0, std::max(bx0, bx1));
+                by0 = std::clamp(int(region->y0), by0, std::max(by0, by1)); by1 = std::clamp(int(region->y1), by0, std::max(by0, by1));
             }
             const int bw = std::max(0, bx1 - bx0), bh = std::max(0, by1 - by0);
             sm_px += u64(bw) * u64(bh);
@@ -8258,7 +8276,12 @@ private:
             else if (k == "LC" && v.is(Kind::Int)) g().ss.cap = int(std::clamp<i64>(v.i, 0, 2));
             else if (k == "LJ" && v.is(Kind::Int)) g().ss.join = int(std::clamp<i64>(v.i, 0, 2));
             else if (k == "ML" && v.is_num()) g().ss.miter = v.num();
-            else if (k == "SMask" && v.is(Kind::Dict)) TRYV(apply_smask(v, res));
+            else if (k == "SMask" && v.is(Kind::Dict)) {
+                static const bool eager = getenv("PARROCHA_NOLAZYSMASK") != nullptr;
+                if (g().psm) TRYV(materialize_smask(nullptr));
+                if (eager) TRYV(apply_smask(v, res, g().ctm));
+                else g().psm = std::make_shared<const PendingSMask>(PendingSMask{v, res, g().ctm});
+            }
             else if (k == "BM") {
                 Obj b = v;
                 if (b.is(Kind::Array) && b.a > 0) b = st_.array(b)[0];
@@ -8314,11 +8337,11 @@ private:
         } else if (big) {
             // Size from the form's own scale (not the rotated device box), in quarter-octave steps.
             double sxn = std::hypot(G.ctm.a, G.ctm.b) * std::fabs(v[2] - v[0]), syn = std::hypot(G.ctm.c, G.ctm.d) * std::fabs(v[3] - v[1]);
-            static const double tex_os = [] { const char *e = getenv("PARROCHA_TEXOS"); return e ? std::atof(e) : 1.0; }();
+            static const double tex_os = [] { const char *e = getenv("PARROCHA_TEXOS"); return e ? std::atof(e) : 2.0; }();
             static const int tex_osmin = [] { const char *e = getenv("PARROCHA_TEXOSMIN"); return e ? std::atoi(e) : 1; }();
             // Inside a texture built `tex_scale` times finer than the device, sizes are in device pixels again.
             dev_need = std::fmax(sxn, syn) / pc_->tex_scale;
-            static const double tex_osmax = [] { const char *e = getenv("PARROCHA_TEXOSMAX"); return e ? std::atof(e) : 1e9; }();
+            static const double tex_osmax = [] { const char *e = getenv("PARROCHA_TEXOSMAX"); return e ? std::atof(e) : 600.0; }();
             lvl_os = pc_->depth >= tex_osmin && dev_need * tex_os <= tex_osmax ? tex_os : 1.0;
             need = std::fmax(64.0, dev_need * lvl_os);
             qstep = int(std::ceil(4.0 * std::log2(need / 64.0)));
@@ -8379,6 +8402,7 @@ private:
                 const double ts0 = pc_->tex_scale;
                 if (dev) pc_->tex_scale = 1;
                 else if (big) pc_->tex_scale = lvl_os;
+                if (big) pc_->group_tex++;
                 Interp sub(doc_, tc, pc_, m);
                 double bb[4] = {x0, y0, x1, y1};
                 GState base = G;
@@ -8387,6 +8411,7 @@ private:
                 (void)sub.run_tile(Bytes{data->data(), data->size()}, fres && fres->is(Kind::Dict) ? *fres : parent_res, m, bb,
                                    nullptr, &base);
                 pc_->tex_scale = ts0;
+                if (big) pc_->group_tex--;
                 pc_->depth--;
                 pc_->active.erase(id);
             }
@@ -8440,6 +8465,118 @@ private:
         const PatternCtx::FormTex &T = *tex;
         static const int tex_ns = [] { const char *e = getenv("PARROCHA_TEXNS"); return e ? std::atoi(e) : 2; }();
         static const bool tex_bil = getenv("PARROCHA_TEXBIL") != nullptr;
+        // Group textures (and forms inside them) are resampled with a cubic (Catmull-Rom) where a pixel spans
+        // fewer than 1.5 texels, and with n×n bilinear samples (n ≈ texels a pixel) where it spans more; a texture
+        // in the device frame is copied (PARROCHA_NOTEXCUB=1: 2×2 nearest samples, as forms). Nearest samples of a
+        // texture of about one texel a pixel move each texel by up to half a pixel: a blur that compounds through
+        // every level of nested groups.
+        static const bool tex_cub = getenv("PARROCHA_NOTEXCUB") == nullptr;
+        const bool cub = tex_cub && (big || pc_->group_tex > 0);
+        const double tps = std::sqrt(std::fabs(d2t.a * d2t.d - d2t.b * d2t.c));  // texels per device pixel
+        const bool exact = d2t.a == 1 && d2t.b == 0 && d2t.c == 0 && d2t.d == 1 && d2t.e == std::floor(d2t.e) &&
+                           d2t.f == std::floor(d2t.f) && std::fabs(d2t.e) < 1e9 && std::fabs(d2t.f) < 1e9;
+        const int cub_n = tps < 1.5 ? 1 : std::max(2, int(tps + 0.5));
+        auto shader_c = [L = T.S, tx = T.rgba.data(), e = d2t, exact, n = cub_n](int y, int xa, int xb, float *out) {
+            typedef float v4f __attribute__((vector_size(16)));
+            const size_t row = size_t(L) * 4;
+            auto ld = [](const float *p) { v4f r; std::memcpy(&r, p, 16); return r; };
+            auto st = [](float *o, v4f a) {
+                // Cubic lobes overshoot: back to a valid premultiplied colour.
+                const float al = std::clamp(a[3], 0.f, 1.f);
+                o[0] = std::clamp(a[0], 0.f, al);
+                o[1] = std::clamp(a[1], 0.f, al);
+                o[2] = std::clamp(a[2], 0.f, al);
+                o[3] = al;
+            };
+            if (exact) {
+                const int u0 = int(e.e), v = y + int(e.f);
+                for (int x = xa; x < xb; x++, out += 4) {
+                    const int u = x + u0;
+                    v4f a = {0, 0, 0, 0};
+                    if (u >= 0 && u < L && v >= 0 && v < L) a = ld(tx + size_t(v) * row + size_t(u) * 4);
+                    std::memcpy(out, &a, 16);
+                }
+                return;
+            }
+            // Integer part by truncation of a shifted positive value (no floor call): coordinates below -8 are
+            // outside anyway.
+            auto split = [](double u, int &i, float &f) {
+                const double s = u + 8.0;
+                i = int(s);
+                f = float(s - i);
+                i -= 8;
+            };
+            if (n == 1) {
+                double u = e.a * (xa + 0.5) + e.c * (y + 0.5) + e.e - 0.5, v = e.b * (xa + 0.5) + e.d * (y + 0.5) + e.f - 0.5;
+                for (int x = xa; x < xb; x++, out += 4, u += e.a, v += e.b) {
+                    v4f acc = {0, 0, 0, 0};
+                    if (!(u > -3 && v > -3 && u < L + 2 && v < L + 2)) { std::memcpy(out, &acc, 16); continue; }
+                    int iu, iv;
+                    float t, s2;
+                    split(u, iu, t);
+                    split(v, iv, s2);
+                    iu--;
+                    iv--;
+                    const float wx[4] = {t * ((2 - t) * t - 1) * 0.5f, (t * t * (3 * t - 5) + 2) * 0.5f, t * ((4 - 3 * t) * t + 1) * 0.5f,
+                                         t * t * (t - 1) * 0.5f};
+                    const float wy[4] = {s2 * ((2 - s2) * s2 - 1) * 0.5f, (s2 * s2 * (3 * s2 - 5) + 2) * 0.5f,
+                                         s2 * ((4 - 3 * s2) * s2 + 1) * 0.5f, s2 * s2 * (s2 - 1) * 0.5f};
+                    if (iu >= 0 && iv >= 0 && iu + 3 < L && iv + 3 < L) {
+                        const float *r = tx + size_t(iv) * row + size_t(iu) * 4;
+                        for (int j = 0; j < 4; j++, r += row)
+                            acc += (ld(r) * wx[0] + ld(r + 4) * wx[1] + ld(r + 8) * wx[2] + ld(r + 12) * wx[3]) * wy[j];
+                    } else {
+                        for (int j = 0; j < 4; j++) {
+                            const int vv = iv + j;
+                            if (vv < 0 || vv >= L) continue;
+                            v4f h = {0, 0, 0, 0};
+                            for (int i = 0; i < 4; i++)
+                                if (iu + i >= 0 && iu + i < L) h += ld(tx + size_t(vv) * row + size_t(iu + i) * 4) * wx[i];
+                            acc += h * wy[j];
+                        }
+                    }
+                    st(out, acc);
+                }
+                return;
+            }
+            // n×n bilinear samples (at most 4×4), each stepped by the matrix's x column from pixel to pixel.
+            const int nn = std::min(n, 4);
+            const float inv = 1.f / float(nn * nn);
+            double su[16], sv[16];
+            for (int j = 0; j < nn; j++)
+                for (int i = 0; i < nn; i++) {
+                    const double px = xa + (i + 0.5) / nn, py = y + (j + 0.5) / nn;
+                    su[j * nn + i] = e.a * px + e.c * py + e.e - 0.5;
+                    sv[j * nn + i] = e.b * px + e.d * py + e.f - 0.5;
+                }
+            const int ns = nn * nn;
+            for (int x = xa; x < xb; x++, out += 4) {
+                v4f acc = {0, 0, 0, 0};
+                for (int k = 0; k < ns; k++) {
+                    const double u = su[k], v = sv[k];
+                    su[k] += e.a;
+                    sv[k] += e.b;
+                    if (!(u > -2 && v > -2 && u < L + 1 && v < L + 1)) continue;
+                    int iu, iv;
+                    float t, s2;
+                    split(u, iu, t);
+                    split(v, iv, s2);
+                    if (iu >= 0 && iv >= 0 && iu + 1 < L && iv + 1 < L) {
+                        const float *r = tx + size_t(iv) * row + size_t(iu) * 4;
+                        const v4f top = ld(r) + (ld(r + 4) - ld(r)) * t, bot = ld(r + row) + (ld(r + row + 4) - ld(r + row)) * t;
+                        acc += top + (bot - top) * s2;
+                    } else {
+                        const float w[4] = {(1 - t) * (1 - s2), t * (1 - s2), (1 - t) * s2, t * s2};
+                        for (int q = 0; q < 4; q++) {
+                            const int uu = iu + (q & 1), vv = iv + (q >> 1);
+                            if (uu >= 0 && uu < L && vv >= 0 && vv < L) acc += ld(tx + size_t(vv) * row + size_t(uu) * 4) * w[q];
+                        }
+                    }
+                }
+                acc *= inv;
+                std::memcpy(out, &acc, 16);
+            }
+        };
         auto shader_n = [&](int y, int xa, int xb, float *out) {
             const int n = tex_ns;
             const int S1 = T.S - 1;
@@ -8472,6 +8609,7 @@ private:
             }
         };
         auto shader = [&](int y, int xa, int xb, float *out) {
+            if (cub) return shader_c(y, xa, xb, out);
             if (tex_ns != 2) return shader_n(y, xa, xb, out);
             // The 4 sample positions of pixel xa, stepped by the matrix's x column for each next pixel.
             Pt q[4];
@@ -8498,7 +8636,8 @@ private:
         if (big) {
             sync_canvas();
             cv_.blend = G.bm;
-            cv_.paint_shader(mk, shader, G.fa, G.clip.get());
+            static const unsigned tex_ppt = [] { const char *e = getenv("PARROCHA_TEXPPT"); return e ? unsigned(std::atoi(e)) : 2048u; }();
+            cv_.paint_shader(mk, shader, G.fa, G.clip.get(), cub ? tex_ppt : 16384u);
             cv_.blend = 0;
         } else {
             cv_.paint_shader(mk, shader, 1.f, G.clip.get());
@@ -9260,7 +9399,10 @@ private:
     Result<bool> draw_xobject(const Obj &xo0, const Obj &res, u32 depth) {
         Obj xo = xo0;
         Obj sub = st_.get(xo, st_.intern("Subtype"));
-        if (sub.is(Kind::Name) && st_.name_str(sub.a) == "Image") return draw_image(xo, res);
+        if (sub.is(Kind::Name) && st_.name_str(sub.a) == "Image") {
+            if (g().psm) TRYV(materialize_smask(nullptr));
+            return draw_image(xo, res);
+        }
         if (!sub.is(Kind::Name) || st_.name_str(sub.a) != "Form") {
             stats.skipped++;
             return true;
@@ -9286,6 +9428,7 @@ private:
             if (ok) g().ctm = Mat{v[0], v[1], v[2], v[3], v[4], v[5]}.then(g().ctm);
         }
         TRY(bb, doc_.get(xo, st_.intern("BBox")));
+        if (g().psm && !(bb.is(Kind::Array) && bb.a == 4)) TRYV(materialize_smask(nullptr));
         if (bb.is(Kind::Array) && bb.a == 4) {
             auto a = st_.array(bb);
             double v[4];
@@ -9293,6 +9436,10 @@ private:
             // Device bounds of the BBox: forms entirely off the canvas or the clip draw nothing (exact cull).
             Rect dr = Rect::none();
             for (Pt c : {Pt{v[0], v[1]}, Pt{v[2], v[1]}, Pt{v[2], v[3]}, Pt{v[0], v[3]}}) dr.add(g().ctm.apply(c));
+            if (g().psm) {  // the form paints inside its BBox: the soft mask there, for this form only
+                const Rect rg{std::floor(dr.x0) - 2, std::floor(dr.y0) - 2, std::ceil(dr.x1) + 2, std::ceil(dr.y1) + 2};
+                if (std::isfinite(rg.x0) && std::isfinite(rg.x1) && std::isfinite(rg.y0) && std::isfinite(rg.y1)) TRYV(materialize_smask(&rg));
+            }
             Rect lim{0, 0, double(cv_.w), double(cv_.h)};
             if (const SpanMask *cl = g().clip.get()) {
                 lim.y0 = std::fmax(lim.y0, cl->y0);
@@ -9376,6 +9523,20 @@ private:
         return r;
     }
 
+    // Operators that paint nothing and leave the clip alone: a pending soft mask waits through them (Do builds
+    // the part under the form's BBox itself).
+    static bool smask_waits(u32 opc) {
+        switch (opc) {
+        case opcode("m"): case opcode("l"): case opcode("c"): case opcode("v"): case opcode("y"): case opcode("h"):
+        case opcode("re"): case opcode("q"): case opcode("Q"): case opcode("cm"): case opcode("g"): case opcode("G"):
+        case opcode("rg"): case opcode("RG"): case opcode("k"): case opcode("K"): case opcode("w"): case opcode("J"):
+        case opcode("j"): case opcode("M"): case opcode("d"): case opcode("i"): case opcode("ri"): case opcode("BMC"):
+        case opcode("BDC"): case opcode("EMC"): case opcode("MP"): case opcode("DP"): case opcode("cs"): case opcode("CS"):
+        case opcode("sc"): case opcode("SC"): case opcode("scn"): case opcode("SCN"): case opcode("gs"): case opcode("Do"):
+            return true;
+        default: return false;
+        }
+    }
     // Operators that never touch the canvas themselves, or only through the deferred paths.
     static bool painter_safe(u32 opc) {
         switch (opc) {
@@ -9598,6 +9759,7 @@ private:
                 }
             }
             const u32 opc = op.size() <= 3 ? opcode_rt(op) : 0xFFFFFFFFu;
+            if (g().psm && !smask_waits(opc)) TRYV(materialize_smask(nullptr));
             if (painter_ && !painter_safe(opc)) sync_canvas();
             auto arg = [&](int i, int count) { return nn >= count ? num[nn - count + i] : 0.0; };
             bool ok_args = true;
