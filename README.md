@@ -109,7 +109,12 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   unit sequence, from the Domain and refined by each test's outcome, proves no NaN reaches them (batches with a
   NaN input run the unmerged sequence; `PARROCHA_NONANMERGE=1` turns it off), with range
   analysis that moves integer-valued code to 32-bit integer lanes and SIMD kernels for the hot operators;
-  long chains of `(c + a·b + k) mod p` with a small odd p run exactly in 16-bit Montgomery form;
+  long chains of `(c + a·b + k) mod p` with a small odd p run exactly in 16-bit Montgomery form (on x86-64 they
+  also take `(c + a·m + k) mod p` steps with m a constant, leave a sum unreduced wherever a bound analysis proves
+  every later use stays inside 16 bits, reduce with one mulhrs instead of Barrett where cheaper, and fold the
+  constant k into an offset carried by the register where it is never multiplied by another register; long chains
+  run on batches of 1024 lanes; `PARROCHA_NOLAZYCHAIN=1` turns all this off, `PARROCHA_NOCHAINOFF=1` only the
+  offsets);
   the body of an iterated function (each unit's test and update) is compiled to a fused loop that keeps its
   registers in vector registers (NEON on ARM64, AVX2 on x86-64 Linux): same operations, same order, no FMA,
   checked bit for bit against the interpreter before use and never writable and executable at once
