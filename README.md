@@ -129,6 +129,7 @@ on device-space size alone (never on recognising a file) and can be turned off f
 | Form ≤ 64 px | a texture rendered once per power-of-two size and resampled | `PARROCHA_NOFORMTEX=1` |
 | Transparency group ≤ 2048 px | a texture in quarter-octave sizes, resampled; a cached texture one step larger, or one step smaller but at most 3% short of the needed size, is reused instead of a rebuild | `PARROCHA_NOBIGTEX=1`, `PARROCHA_NONEARTEX=1` (reuse only) |
 | Glyph < ½ px | its ink area, as a box of side em/2 around its ink centroid | `PARROCHA_NODUST=1` |
+| Glyph < 16 px | its curves flattened area-preserving: each chord piece bent through an apex 4/3 of the way to the curve, so thin crescents (‿ ⁀) keep their ink (plain 0.2 px chords leave 0.43 of it at 1.6 px) | `PARROCHA_NOGLYPHAREA=1` |
 | Stroke < ¼ px wide | its ink area along the pixels each segment crosses (joins and caps dropped; dashes as alpha); a round-capped zero-length subpath, its dot's ink area in the pixel it sits in | `PARROCHA_NOHAIR=1` |
 | Dot (round-capped zero-length stroke) < ¼ px wide | a run of such strokes with the same colour, alpha and clip as one mask: the dots' ink areas summed per pixel, capped at 1 | `PARROCHA_NODOTS=1` (one mask per stroke) |
 | Stroke < ½ px wide | joins dropped, caps as square extensions | — |

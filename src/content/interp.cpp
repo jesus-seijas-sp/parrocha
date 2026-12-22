@@ -4955,6 +4955,62 @@ private:
         return r;
     }
 
+    // Small glyphs keep their ink: below kGlyphAreaEm px a glyph's curves are flattened here, each piece a chord
+    // pair through an apex at the piece's middle pushed 4/3 of the way from the chord to the curve (the triangle
+    // then has the area between the curve and its chord, exactly for quadratics, so TrueType glyphs keep their
+    // exact area). Plain chords lose that area on every convex side and gain it on every concave one, which
+    // cancels for ordinary strokes but not for a thin crescent: at 1.6 px a Noto ‿ or ⁀ under the 0.2 px
+    // tolerance flattens to 0.43 of its ink. Pieces are cut as flatten() would (same tolerance, device space);
+    // the apex is affine-invariant, so it is computed in glyph space. PARROCHA_NOGLYPHAREA=1 turns it off.
+    static constexpr double kGlyphAreaEm = 16;
+    const bool no_glyph_area_ = getenv("PARROCHA_NOGLYPHAREA") != nullptr;
+    void add_glyph_area(const GlyphPath *gp, const Mat &gm, const Mat &dev) {
+        const float *pp = gp->pts.data();
+        Pt cur{}, start{};
+        const double tl = tol();
+        for (u8 v : gp->verbs) {
+            switch (v) {
+            case 0:
+                cur = start = {pp[0], pp[1]};
+                path_.move(gm.apply(cur));
+                pp += 2;
+                break;
+            case 1:
+                cur = {pp[0], pp[1]};
+                path_.line(gm.apply(cur));
+                pp += 2;
+                break;
+            case 2: {
+                const Pt a = cur, b{pp[0], pp[1]}, c{pp[2], pp[3]}, d{pp[4], pp[5]};
+                pp += 6;
+                const Pt da = dev.apply_vec(a), db = dev.apply_vec(b), dc = dev.apply_vec(c), dd = dev.apply_vec(d);
+                const double ddx = std::max(std::fabs(da.x - 2 * db.x + dc.x), std::fabs(db.x - 2 * dc.x + dd.x));
+                const double ddy = std::max(std::fabs(da.y - 2 * db.y + dc.y), std::fabs(db.y - 2 * dc.y + dd.y));
+                const double h = std::hypot(ddx, ddy);
+                int n = std::isfinite(h) ? std::clamp(int(std::ceil(std::sqrt(0.75 * h / tl))), 1, 512) : 1;
+                auto at = [&](double t) {
+                    const double u = 1 - t, w0 = u * u * u, w1 = 3 * u * u * t, w2 = 3 * u * t * t, w3 = t * t * t;
+                    return Pt{w0 * a.x + w1 * b.x + w2 * c.x + w3 * d.x, w0 * a.y + w1 * b.y + w2 * c.y + w3 * d.y};
+                };
+                Pt p0 = a;
+                for (int i = 1; i <= n; i++) {
+                    const Pt p1 = i == n ? d : at(double(i) / n), m = at((i - 0.5) / n);
+                    const Pt mid{(p0.x + p1.x) / 2, (p0.y + p1.y) / 2};
+                    path_.line(gm.apply({mid.x + 4.0 / 3 * (m.x - mid.x), mid.y + 4.0 / 3 * (m.y - mid.y)}));
+                    path_.line(gm.apply(p1));
+                    p0 = p1;
+                }
+                cur = d;
+                break;
+            }
+            default:
+                path_.close();
+                cur = start;
+                break;
+            }
+        }
+    }
+
     // Shows one string: glyph outlines go into one path, filled once (opaque same-colour glyphs paint the same
     // pixels as glyph-by-glyph painting, up to anti-aliasing at overlaps).
     void show_text(const std::string &str) {
@@ -5075,6 +5131,12 @@ private:
                             tm_ = Mat{1, 0, 0, 1, tx0, 0}.then(tm_);
                             continue;
                         }
+                        if (em < kGlyphAreaEm && !no_glyph_area_) {
+                            add_glyph_area(gp, gm, gm.then(G.ctm));
+                            double tx = (fe->widths[ch] * G.tfs + G.tc + (ch == 32 ? G.tw : 0)) * G.th;
+                            tm_ = Mat{1, 0, 0, 1, tx, 0}.then(tm_);
+                            continue;
+                        }
                         bool chords = em * 0.25 < tol();
                         const float *pp = gp->pts.data();
                         for (u8 v : gp->verbs) {
@@ -5083,7 +5145,8 @@ private:
                             case 1: path_.line(gm.apply({pp[0], pp[1]})); pp += 2; break;
                             case 2:
                                 // A glyph curve bulges at most ~em/4 from its chord: under the flattening tolerance
-                                // for glyphs below 0.8 px the chord is the flattened curve.
+                                // for glyphs below 0.8 px the chord is the flattened curve (reached only with
+                                // PARROCHA_NOGLYPHAREA: add_glyph_area takes glyphs under kGlyphAreaEm).
                                 if (chords) path_.line(gm.apply({pp[4], pp[5]}));
                                 else path_.cubic(gm.apply({pp[0], pp[1]}), gm.apply({pp[2], pp[3]}), gm.apply({pp[4], pp[5]}));
                                 pp += 6;
@@ -5135,13 +5198,17 @@ private:
                 if (std::isfinite(em) && em > 0.05 && o.x > -r && o.y > -r && o.x < W + r && o.y < H + r)
                     if (const GlyphPath *gp = fe->glyph_cid(c)) {
                         Mat gm = Mat{fm[0], fm[1], fm[2], fm[3], fm[4], fm[5]}.then(trm);
-                        const float *pp = gp->pts.data();
-                        for (u8 v : gp->verbs) {
-                            switch (v) {
-                            case 0: path_.move(gm.apply({pp[0], pp[1]})); pp += 2; break;
-                            case 1: path_.line(gm.apply({pp[0], pp[1]})); pp += 2; break;
-                            case 2: path_.cubic(gm.apply({pp[0], pp[1]}), gm.apply({pp[2], pp[3]}), gm.apply({pp[4], pp[5]})); pp += 6; break;
-                            default: path_.close(); break;
+                        if (em < kGlyphAreaEm && !no_glyph_area_) {
+                            add_glyph_area(gp, gm, gm.then(G.ctm));
+                        } else {
+                            const float *pp = gp->pts.data();
+                            for (u8 v : gp->verbs) {
+                                switch (v) {
+                                case 0: path_.move(gm.apply({pp[0], pp[1]})); pp += 2; break;
+                                case 1: path_.line(gm.apply({pp[0], pp[1]})); pp += 2; break;
+                                case 2: path_.cubic(gm.apply({pp[0], pp[1]}), gm.apply({pp[2], pp[3]}), gm.apply({pp[4], pp[5]})); pp += 6; break;
+                                default: path_.close(); break;
+                                }
                             }
                         }
                     }
