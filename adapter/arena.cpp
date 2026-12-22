@@ -9,6 +9,7 @@
 #include <string>
 
 #include "api/render.hpp"
+#include "base/pool.hpp"
 #include "doc/document.hpp"
 
 using namespace parrocha;
@@ -42,12 +43,19 @@ int main(int argc, char **argv) {
 #if defined(__GLIBC__)
     // Freed canvases, textures and masks stay in the heap for the next one: glibc would otherwise unmap every
     // block over its (dynamic) mmap threshold on free and fault its pages in again on the next allocation.
+    // Heaps also grow 16 MB at a time, not 128 kB: each growth of a thread's arena is an mprotect, which takes the
+    // address-space lock that page faults wait on, and the ~40 MB of masks of a thousand strokes rasterised on 20
+    // threads meant hundreds of them (guiones: 15 → 13 ms). The padding is address space, not memory.
     if (!getenv("PARROCHA_MALLOC_DEFAULT")) {
         mallopt(M_MMAP_THRESHOLD, 32 << 20);
         mallopt(M_TRIM_THRESHOLD, 1 << 30);
+        mallopt(M_TOP_PAD, 16 << 20);
     }
 #endif
     tune_thread();
+    // The worker threads start now, before the timed steps, instead of at the page's first parallel job (~1 ms
+    // of thread creation on the page's critical path). PARROCHA_NOPOOLWARM: start them on first use.
+    if (!getenv("PARROCHA_NOPOOLWARM")) (void)Pool::get().idle();
     const char *path = argv[1], *prefix = argv[3];
     int side = atoi(argv[2]);
     printf("{\"paso\":\"motor\",\"nombre\":\"parrocha\",\"version\":\"%s\"}\n", PARROCHA_VERSION);

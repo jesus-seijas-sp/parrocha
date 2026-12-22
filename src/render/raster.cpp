@@ -793,30 +793,21 @@ SpanMask intersect(const SpanMask &a, const SpanMask &b) {
     SpanMask m;
     int y0 = std::max(a.y0, b.y0), y1 = std::min(a.y0 + a.h, b.y0 + b.h);
     if (y1 <= y0) return m;
-    m.y0 = y0;
-    m.h = y1 - y0;
-    m.row.resize(size_t(m.h) + 1);
-    for (int y = y0; y < y1; y++) {
-        u32 first = u32(m.spans.size());
-        m.row[size_t(y - y0)] = first;
+    static const bool serial = getenv("PARROCHA_NOPARMASK") != nullptr;
+    const bool big = !serial && a.spans.size() + b.spans.size() >= 65536;
+    build_mask<true>(m, y0, y1 - y0, big, [&](int y, auto &out) {
         auto ra = a.at_row(y), rb = b.at_row(y);
         size_t i = 0, j = 0;
         while (i < ra.size() && j < rb.size()) {
             i32 x0 = std::max(ra[i].x0, rb[j].x0), x1 = std::min(ra[i].x1, rb[j].x1);
             if (x1 > x0) {
                 float v = std::min(ra[i].a, rb[j].a);
-                if (v > 0.f) {
-                    if (m.spans.size() > first && m.spans.back().x1 == x0 && m.spans.back().a == v)
-                        m.spans.back().x1 = x1;
-                    else
-                        m.spans.push_back({x0, x1, v});
-                }
+                if (v > 0.f) out.put(Span{x0, x1, v});
             }
             if (ra[i].x1 < rb[j].x1) i++;
             else j++;
         }
-    }
-    m.row[size_t(m.h)] = u32(m.spans.size());
+    });
     return m;
 }
 

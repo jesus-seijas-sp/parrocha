@@ -43,6 +43,9 @@ public:
         busy_.store(false);
     }
 
+    // Whether a parallel_for from here would get the workers (not nested in a worker, no other job running).
+    bool idle() { return !in_worker() && !busy_.load(); }
+
 private:
     Pool() {
         unsigned k = std::max(1u, std::min(32u, cpu_count())) - 1;

@@ -6369,23 +6369,27 @@ private:
             // Outside the box the coverage is the constant backdrop value qb: a zero backdrop (the usual black
             // for Luminosity, always for Alpha) leaves only the box rows; otherwise full rows with constant ends.
             const int ry0 = qb == 0 ? by0 : 0, ry1 = qb == 0 ? std::max(by0, by1) : cv_.h;
-            m->y0 = ry0;
-            m->h = ry1 - ry0;
-            m->row.resize(size_t(m->h) + 1);
             const float fb = qb >= 255 ? 1.f : float(qb) / 255.f;
-            // Rows convert independently: big masks are converted in row bands on the pool, then concatenated.
-            auto conv_rows = [&](int ya, int yb, std::vector<Span> &out, u32 *rows) {
-            for (int y = ya; y < yb; y++) {
-                rows[y - ya] = u32(out.size());
+            // Rows convert independently: big masks are converted in row bands on the pool (build_mask), whose
+            // counting pass keeps each pixel's level in `lv` for its writing pass (the group canvas is read once).
+            static const bool serial_conv = getenv("PARROCHA_SMASKSERIAL") != nullptr;
+            const bool big = !serial_conv && cpu_count() > 1 && u64(bw) * u64(bh) >= 65536;
+            std::vector<u8, Canvas::NoInit<u8>> lv;
+            if (big && tc) lv.resize(size_t(bw) * size_t(bh));
+            auto conv_row = [&](int y, auto &out) {
                 const bool in = tc && y >= by0 && y < by1;
                 if (!in) {
-                    if (qb > 0) out.push_back({0, cv_.w, fb});
-                    continue;
+                    if (qb > 0) out.put(Span{0, cv_.w, fb});
+                    return;
                 }
+                using Out = std::decay_t<decltype(out)>;
+                constexpr bool counting = std::is_same_v<Out, SpanCount<false>>, writing = std::is_same_v<Out, SpanWrite<false>>;
+                u8 *lr = lv.empty() ? nullptr : lv.data() + size_t(y - by0) * size_t(bw);
                 int run_q = qb, run_x = 0;
                 for (int x = bx0; x <= bx1; x++) {
                     int q;
                     if (x == bx1) q = qb;
+                    else if (writing && lr) q = lr[x - bx0];
                     else {
                         size_t i = size_t(y - by0) * size_t(bw) + size_t(x - bx0);
                         float a = tc->alpha[i];
@@ -6396,42 +6400,17 @@ private:
                         }
                         q = round_nonneg(std::clamp(v, 0.f, 1.f) * 255);
                         if (has_tr) q = trl[size_t(q)];
+                        if (counting && lr) lr[x - bx0] = u8(q);
                     }
                     if (q != run_q) {
-                        if (run_q > 0 && x > run_x) out.push_back({run_x, x, run_q >= 255 ? 1.f : float(run_q) / 255.f});
+                        if (run_q > 0 && x > run_x) out.put(Span{run_x, x, run_q >= 255 ? 1.f : float(run_q) / 255.f});
                         run_q = q;
                         run_x = x;
                     }
                 }
-                if (run_q > 0 && cv_.w > run_x) out.push_back({run_x, cv_.w, run_q >= 255 ? 1.f : float(run_q) / 255.f});
-            }
+                if (run_q > 0 && cv_.w > run_x) out.put(Span{run_x, cv_.w, run_q >= 255 ? 1.f : float(run_q) / 255.f});
             };
-            static const bool serial_conv = getenv("PARROCHA_SMASKSERIAL") != nullptr;
-            const unsigned hw = cpu_count();
-            if (!serial_conv && hw > 1 && u64(bw) * u64(bh) >= 65536 && m->h >= 32) {
-                const int nb = std::min(m->h / 8, int(std::min(hw, 32u)) * 2);
-                auto bs = std::vector<std::vector<Span>>(size_t(nb));
-                std::atomic<int> next{0};
-                Pool::get().parallel_for(int(std::min(hw, 32u)), [&](int) {
-                    for (int k; (k = next.fetch_add(1)) < nb;) {
-                        const int ya = ry0 + int(i64(m->h) * k / nb), yb = ry0 + int(i64(m->h) * (k + 1) / nb);
-                        conv_rows(ya, yb, bs[size_t(k)], m->row.data() + (ya - ry0));
-                    }
-                });
-                size_t tot = 0;
-                for (auto &b : bs) tot += b.size();
-                m->spans.resize(tot);
-                size_t at = 0;
-                for (int k = 0; k < nb; k++) {
-                    const int ya = int(i64(m->h) * k / nb), yb = int(i64(m->h) * (k + 1) / nb);
-                    for (int r = ya; r < yb; r++) m->row[size_t(r)] += u32(at);
-                    std::memcpy(m->spans.data() + at, bs[size_t(k)].data(), bs[size_t(k)].size() * sizeof(Span));
-                    at += bs[size_t(k)].size();
-                }
-            } else {
-                conv_rows(ry0, ry1, m->spans, m->row.data());
-            }
-            m->row[size_t(m->h)] = u32(m->spans.size());
+            build_mask<false>(*m, ry0, ry1 - ry0, big, conv_row);
             if (smask_cache_.size() < 4096) smask_cache_.emplace(ck, m);
         }
         g().clip = g().clip ? std::make_shared<SpanMask>(intersect(*g().clip, *m)) : m;
@@ -6536,7 +6515,7 @@ private:
             double y0 = std::fmin(v[1], v[3]), y1 = std::fmax(v[1], v[3]);
             double sx = S / (x1 - x0), sy = S / (y1 - y0);
             Mat m{sx, 0, 0, -sy, -x0 * sx, y1 * sy};
-            auto data = doc_.stream_data(xo);
+            auto data = doc_.stream_data_shared(xo);  // decoded once: a form is often textured at several sizes or colours
             auto fres = doc_.get(xo, st_.intern("Resources"));
             if (data) {
                 pc_->active.insert(id);
@@ -6645,7 +6624,7 @@ private:
             double y0 = std::fmin(v[1], v[3]), y1 = std::fmax(v[1], v[3]);
             double sx = N / (x1 - x0), sy = N / (y1 - y0);
             Mat m{sx, 0, 0, -sy, -x0 * sx, y1 * sy};
-            auto data = doc_.stream_data(xo);
+            auto data = doc_.stream_data_shared(xo);
             TRY(fres, doc_.get(xo, st_.intern("Resources")));
             if (data) {
                 pc_->active.insert(key);

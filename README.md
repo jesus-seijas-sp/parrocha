@@ -139,11 +139,18 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   keeps it over a pixel away), or all but one convex subpath that holds the whole window, gets its empty or full
   mask without walking its rows: the same mask, for huge shapes off or around the page (`PARROCHA_NOOFFBOX=1`
   walks them).
+  Large masks (clip intersections of 64k spans or more, soft masks of 64k pixels or more) are built on all cores
+  in two passes, counting each row's spans and then writing them in place, instead of growing per-thread lists
+  and joining them (`PARROCHA_NOPARMASK=1` builds intersections serially, `PARROCHA_SMASKSERIAL=1` soft masks).
   Forms and patterns too small to see are drawn once per size and reused.
 - **Memory**: on glibc the command-line tool keeps freed blocks in the heap (mmap threshold 32 MiB, trim
   threshold 1 GiB), so the canvases, textures and masks of one page reuse each other's pages instead of
   faulting fresh ones in (`PARROCHA_MALLOC_DEFAULT=1` keeps glibc's defaults). Peak memory can be a little
-  higher; pages with many nested groups render up to a fifth faster.
+  higher; pages with many nested groups render up to a fifth faster. Heaps grow 16 MiB at a time (glibc's
+  `M_TOP_PAD`; also off with `PARROCHA_MALLOC_DEFAULT=1`): every growth of a thread's heap holds the lock that
+  page faults wait on, and a thousand strokes rasterised in parallel otherwise grew them hundreds of times.
+  The tool starts its worker threads before opening the file rather than at the page's first parallel job
+  (`PARROCHA_NOPOOLWARM=1`: on first use).
 
 ## Level of detail
 
