@@ -8712,6 +8712,250 @@ private:
         const bool trc = getenv("PARROCHA_TRAZA") != nullptr;
         auto clk = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
         double ti0 = clk();
+        // Exact box filter for large axis-aligned downscaled device images (gray or RGB, 8-bit, streamed): every
+        // decoded byte goes into the device pixel(s) its sample overlaps, weighted by the overlapped fraction of the
+        // sample (16-bit fixed point, so sums are integers: exact and independent of delivery order). Each sample
+        // overlaps at most 2 pixels a way. Accumulated per output row under striped locks, from per-delivery
+        // partial sums; no buffer of the source. Opt-in (PARROCHA_IMGBOX=1): on pdf-arena's gigapixel it costs
+        // ~0.2 s of 1.5 s (resolving every window marker of the parallel inflate, ~15% of its output), for a
+        // difference to the reference of 0.000 instead of 1.47 (the 4×4 point sampler below: moiré).
+        static const bool img_box = getenv("PARROCHA_IMGBOX") != nullptr;
+        if (img_box && direct && (nc == 1 || nc == 3) && u64(IW) * u64(nc) * u64(IH) > (u64(256) << 20) &&
+            g().ctm.b == 0 && g().ctm.c == 0 && std::fabs(g().ctm.a) * 2 <= double(IW) && std::fabs(g().ctm.d) * 2 <= double(IH)) {
+            auto sp = doc_.filter_specs(xo);
+            const StreamInfo &si = st_.stream(xo);
+            Bytes f = doc_.file();
+            if (sp && sp->size() == 1 && (*sp)[0].name == st_.intern("FlateDecode") && (*sp)[0].predictor <= 1 && si.offset < f.n) {
+                const Mat &M = g().ctm;
+                // Per source column (row): first device pixel (relative to the window, -1 / w when outside) and
+                // the share (of 65536) of the sample in it; the rest goes to the next pixel.
+                struct Cut { i32 p; u32 q; };
+                auto cuts = [](i64 n, double scale, double off, int lo, int len) {
+                    std::vector<Cut> v(static_cast<size_t>(n));
+                    for (i64 i = 0; i < n; i++) {
+                        double a = scale * double(i) / double(n) + off, b = scale * double(i + 1) / double(n) + off;
+                        if (a > b) std::swap(a, b);
+                        a -= lo; b -= lo;
+                        double fp = std::floor(a);
+                        u32 q = 65536;
+                        if (fp + 1 < b) q = u32(std::lround((fp + 1 - a) / (b - a) * 65536.0));
+                        i32 p = i32(std::clamp(fp, -2.0, double(len) + 1));
+                        v[size_t(i)] = {p, q};
+                    }
+                    return v;
+                };
+                // Columns: u.x = c / IW → x = a·u.x + e. Rows: source row r spans u.y ∈ [1 − (r+1)/IH, 1 − r/IH].
+                std::vector<Cut> cc = cuts(IW, M.a, M.e, x0, w);
+                std::vector<Cut> rc = cuts(IH, -M.d, M.d + M.f, y0, h);
+                // Weight sums per device column / row (for the average and the coverage).
+                std::vector<u64> wx(size_t(w), 0), wy(size_t(h), 0);
+                auto addw = [](std::vector<u64> &W, const Cut &k, int len) {
+                    if (k.p >= 0 && k.p < len) W[size_t(k.p)] += k.q;
+                    if (k.q < 65536 && k.p + 1 >= 0 && k.p + 1 < len) W[size_t(k.p + 1)] += 65536 - k.q;
+                };
+                for (const Cut &k : cc) addw(wx, k, w);
+                for (const Cut &k : rc) addw(wy, k, h);
+                std::vector<u64> accb(size_t(w) * size_t(h) * size_t(nc), 0);
+                constexpr int NL = 256;
+                std::vector<std::mutex> locks(NL);
+                const size_t rowbytes = size_t(IW) * size_t(nc);
+                // One source row's bytes [o0, o1) (offsets in the row): column sums into the pixels they touch.
+                auto do_seg = [&](const Cut rk, size_t o0, size_t o1, auto &&get, std::vector<u64> &X) {
+                    const bool in0 = rk.p >= 0 && rk.p < h, in1 = rk.q < 65536 && rk.p + 1 >= 0 && rk.p + 1 < h;
+                    if (!in0 && !in1) return;
+                    const i64 c0 = i64(o0 / size_t(nc)), c1 = i64((o1 - 1) / size_t(nc));
+                    const int pa = std::max(0, std::min(cc[size_t(c0)].p, cc[size_t(c1)].p)), pb = std::min(w - 1, std::max(cc[size_t(c0)].p, cc[size_t(c1)].p) + 1);
+                    if (pb < pa) return;
+                    X.assign(size_t(pb - pa + 1) * size_t(nc), 0);
+                    size_t o = o0;
+                    while (o < o1) {
+                        const i64 c = i64(o / size_t(nc));
+                        const Cut k = cc[size_t(c)];
+                        if (k.q == 65536) {
+                            // A run of whole columns in pixel k.p: plain sums.
+                            i64 ce = c + 1;
+                            while (ce < IW && ce * nc < i64(o1) && cc[size_t(ce)].p == k.p && cc[size_t(ce)].q == 65536) ce++;
+                            const size_t oe = std::min(o1, size_t(ce) * size_t(nc));
+                            if (k.p >= pa && k.p <= pb) {
+                                u64 *x = X.data() + size_t(k.p - pa) * size_t(nc);
+                                if (nc == 1) {
+                                    u64 s = 0;
+                                    for (size_t j = o; j < oe; j++) s += get(j);
+                                    x[0] += s << 16;
+                                } else {
+                                    u64 s[3] = {0, 0, 0};
+                                    size_t j = o;
+                                    int ch = int(j % 3);
+                                    for (; j < oe && ch != 0; j++, ch = ch == 2 ? 0 : ch + 1) s[ch] += get(j);
+                                    for (; j + 3 <= oe; j += 3) { s[0] += get(j); s[1] += get(j + 1); s[2] += get(j + 2); }
+                                    for (; j < oe; j++, ch++) s[ch] += get(j);
+                                    for (int q = 0; q < 3; q++) x[q] += s[q] << 16;
+                                }
+                            }
+                            o = oe;
+                        } else {
+                            const size_t oe = std::min(o1, size_t(c + 1) * size_t(nc));
+                            for (; o < oe; o++) {
+                                const int ch = int(o % size_t(nc));
+                                const u64 v = get(o);
+                                if (k.p >= pa && k.p <= pb) X[size_t(k.p - pa) * size_t(nc) + size_t(ch)] += v * k.q;
+                                if (k.p + 1 >= pa && k.p + 1 <= pb) X[size_t(k.p + 1 - pa) * size_t(nc) + size_t(ch)] += v * (65536 - k.q);
+                            }
+                        }
+                    }
+                    auto add_row = [&](int py, u64 wq) {
+                        std::lock_guard<std::mutex> lk(locks[size_t(py) % NL]);
+                        u64 *a = accb.data() + (size_t(py) * size_t(w) + size_t(pa)) * size_t(nc);
+                        for (size_t i = 0; i < X.size(); i++) a[i] += X[i] * wq >> 16;
+                    };
+                    if (in0) add_row(rk.p, rk.q);
+                    if (in1) add_row(rk.p + 1, 65536 - rk.q);
+                };
+                // Whole source rows (the rest of a band's rows, ~all of them) are summed column-wise per thread
+                // into a row of u32 for the output row they fall in (vectorised: no per-byte bookkeeping), and
+                // that row is reduced to pixels only when the thread moves to another output row, or at the end.
+                struct BandAcc { int band = -1; size_t lo = SIZE_MAX, hi = 0; std::vector<u32> buf; std::vector<u64> X; };
+                std::vector<std::unique_ptr<BandAcc>> bands;
+                std::mutex bands_mu;
+                static std::atomic<u64> box_gen{0};
+                const u64 gen = ++box_gen;
+                auto mine = [&]() -> BandAcc & {
+                    static thread_local BandAcc *a = nullptr;
+                    static thread_local u64 a_gen = 0;
+                    if (a_gen != gen) {
+                        auto n = std::make_unique<BandAcc>();
+                        n->buf.assign(rowbytes, 0);
+                        a = n.get();
+                        a_gen = gen;
+                        std::lock_guard<std::mutex> lk(bands_mu);
+                        bands.push_back(std::move(n));
+                    }
+                    return *a;
+                };
+                auto flush = [&](BandAcc &A) {
+                    if (A.band >= 0 && A.lo < A.hi) {
+                        const u32 *b = A.buf.data();
+                        do_seg(Cut{A.band, 65536}, A.lo, A.hi, [b](size_t o) -> u32 { return b[o]; }, A.X);
+                        std::memset(A.buf.data() + A.lo, 0, (A.hi - A.lo) * sizeof(u32));
+                    }
+                    A.lo = SIZE_MAX;
+                    A.hi = 0;
+                };
+                auto put = [&](u64 pos, size_t n, auto &&get, auto &&vadd) {
+                    static thread_local std::vector<u64> X;
+                    u64 end = pos + n;
+                    for (i64 r = i64(pos / rowbytes); r < IH && u64(r) * rowbytes < end; r++) {
+                        const u64 rb = u64(r) * rowbytes;
+                        const size_t o0 = size_t(std::max(pos, rb) - rb), o1 = size_t(std::min<u64>(end, rb + rowbytes) - rb);
+                        if (o1 <= o0) continue;
+                        const Cut rk = rc[size_t(r)];
+                        if (rk.q == 65536) {
+                            if (rk.p < 0 || rk.p >= h) continue;
+                            BandAcc &A = mine();
+                            if (A.band != rk.p) { flush(A); A.band = rk.p; }
+                            vadd(A.buf.data() + o0, size_t(rb + o0 - pos), o1 - o0);
+                            A.lo = std::min(A.lo, o0);
+                            A.hi = std::max(A.hi, o1);
+                        } else {
+                            do_seg(rk, o0, o1, [&](size_t o) -> u32 { return get(rb + o - pos); }, X);
+                        }
+                    }
+                };
+                std::function<void(u64, const u8 *, size_t)> deliver_b = [&](u64 pos, const u8 *p, size_t n) {
+                    put(pos, n, [p](u64 k) -> u32 { return p[k]; }, [p](u32 *d, size_t at, size_t m) {
+                        const u8 *q = p + at;
+                        for (size_t i = 0; i < m; i++) d[i] += q[i];
+                    });
+                };
+                std::function<void(u64, const u16 *, size_t, const u8 *)> deliver_b16 = [&](u64 pos, const u16 *p, size_t n, const u8 *win) {
+#if defined(__AVX2__)
+                    // The window, padded for 4-byte gathers (markers index at most 32767 bytes into it).
+                    static thread_local std::vector<u8> wpad;
+                    wpad.resize(32768 + 4);
+                    std::memcpy(wpad.data(), win, 32768);
+                    const int *wp = reinterpret_cast<const int *>(wpad.data());
+#endif
+                    put(pos, n, [p, win](u64 k) -> u32 { const u16 v = p[k]; return v < 256 ? v : win[v - 256]; }, [&, p, win](u32 *d, size_t at, size_t m) {
+                        const u16 *q = p + at;
+                        size_t i = 0;
+#if defined(__AVX2__)
+                        const __m256i hi8 = _mm256_set1_epi16(short(0xFF00)), c255 = _mm256_set1_epi32(255), c256 = _mm256_set1_epi32(256),
+                                      cff = _mm256_set1_epi32(0xFF);
+                        auto resolve = [&](__m256i v32) {  // markers (≥ 256) to their window byte
+                            const __m256i mk = _mm256_cmpgt_epi32(v32, c255);
+                            const __m256i idx = _mm256_and_si256(_mm256_sub_epi32(v32, c256), mk);
+                            const __m256i gb = _mm256_and_si256(_mm256_i32gather_epi32(wp, idx, 1), cff);
+                            return _mm256_blendv_epi8(v32, gb, mk);
+                        };
+                        for (; i + 16 <= m; i += 16) {
+                            const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(q + i));
+                            __m256i lo = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(v)), hi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(v, 1));
+                            if (!_mm256_testz_si256(v, hi8)) {  // a window reference among them
+                                lo = resolve(lo);
+                                hi = resolve(hi);
+                            }
+                            __m256i *o = reinterpret_cast<__m256i *>(d + i);
+                            _mm256_storeu_si256(o, _mm256_add_epi32(_mm256_loadu_si256(o), lo));
+                            _mm256_storeu_si256(o + 1, _mm256_add_epi32(_mm256_loadu_si256(o + 1), hi));
+                        }
+#endif
+                        for (; i < m; i++) d[i] += q[i] < 256 ? q[i] : win[q[i] - 256];
+                    });
+                };
+                Bytes raw = f.sub(size_t(si.offset), size_t(std::min<u64>(si.length, f.n - si.offset)));
+                unsigned nt = std::max(1u, std::min(64u, cpu_count()));
+                bool ok = !getenv("PARROCHA_NOPINFLATE") && inflate_parallel(raw, nt, deliver_b, nullptr, true, nullptr, 0, &deliver_b16);
+                if (!ok) {
+                    for (auto &a : bands) { a->band = -1; a->lo = SIZE_MAX; a->hi = 0; std::fill(a->buf.begin(), a->buf.end(), 0); }
+                    std::fill(accb.begin(), accb.end(), 0);
+                    u64 pos = 0;
+                    std::function<void(const u8 *, size_t)> sink = [&](const u8 *p, size_t n) { deliver_b(pos, p, n); pos += n; };
+                    inflate(raw, 0, 0, &sink);
+                }
+                for (auto &a : bands) flush(*a);
+                if (trc) fprintf(stderr, "image %lldx%lld: box-filtered (parallel %d) at %.3fs\n", (long long)IW, (long long)IH, int(ok), clk() - ti0);
+                // Average, Decode, to RGB. Pixels the image covers whole are drawn as an image; the ones on its
+                // edge, as a mask with their coverage (so they mix with what is under them, like the box filter).
+                const double fx = double(IW) / std::fabs(M.a) * 65536.0, fy = double(IH) / std::fabs(M.d) * 65536.0;
+                std::vector<float> img(size_t(w) * size_t(h) * 3);
+                std::vector<u8> valid(size_t(w) * size_t(h));
+                SpanMask edge;
+                edge.y0 = y0;
+                edge.h = h;
+                edge.row.resize(size_t(h) + 1);
+                for (int py = 0; py < h; py++) {
+                    edge.row[size_t(py)] = u32(edge.spans.size());
+                    for (int px = 0; px < w; px++) {
+                        const size_t i = size_t(py) * size_t(w) + size_t(px);
+                        const double W = double(wx[size_t(px)]) * double(wy[size_t(py)]);
+                        const double cov = W / (fx * fy);
+                        valid[i] = cov > 0.9999;
+                        if (cov <= 1e-6) continue;
+                        if (!valid[i]) edge.spans.push_back({x0 + px, x0 + px + 1, float(cov)});
+                        float v[3];
+                        for (int k = 0; k < nc; k++) v[k] = dlo[k] + dsc[k] * float(double(accb[i * size_t(nc) + size_t(k)]) * 65536.0 / W / 255.0);
+                        if (nc == 1) v[1] = v[2] = v[0];
+                        for (int k = 0; k < 3; k++) img[i * 3 + size_t(k)] = v[k];
+                    }
+                }
+                edge.row[size_t(h)] = u32(edge.spans.size());
+                cv_.blend = g().bm;
+                cv_.img_alpha = g().fa;
+                cv_.paint_image(x0, y0, w, h, img.data(), valid.data(), clip);
+                if (!edge.spans.empty()) {
+                    auto shader = [&](int y, int xa, int xb, float *out) {
+                        for (int x = xa; x < xb; x++, out += 4) {
+                            const float *c = img.data() + (size_t(y - y0) * size_t(w) + size_t(x - x0)) * 3;
+                            out[0] = c[0]; out[1] = c[1]; out[2] = c[2]; out[3] = 1;
+                        }
+                    };
+                    cv_.paint_shader(edge, shader, g().fa, clip);
+                }
+                cv_.blend = 0;
+                cv_.img_alpha = 1;
+                return true;
+            }
+        }
         // Samples: source (row, col) for each of the 16 sub-positions of every pixel, bucketed by row.
         const size_t npx = size_t(w) * size_t(h);
         std::vector<u32> cnt(size_t(IH) + 1, 0);
