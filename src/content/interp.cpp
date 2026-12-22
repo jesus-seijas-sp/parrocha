@@ -392,6 +392,40 @@ struct FontEntry {
     std::vector<u16> cid2gid;          // empty: identity
     std::unordered_map<u32, double> cidw;  // CID → width / 1000
     double dw = 1.0;
+    // Type0 encoding: an embedded CMap's codespace and CID mappings; empty `codespace`: 2-byte identity.
+    struct CodeSpace { int n; u8 lo[4], hi[4]; };
+    struct CidRange { int n; u32 lo, hi, cid; };
+    std::vector<CodeSpace> codespace;
+    std::vector<CidRange> cidmap;
+    bool cmap_identity = true;  // codes not in `cidmap` are their CID (Identity base)
+    // Vertical writing (WMode 1): DW2 and W2 (position vector vx, vy and advance w1, / 1000).
+    bool vertical = false;
+    double dw2[2] = {0.88, -1.0};
+    std::unordered_map<u32, std::array<double, 3>> w2;  // CID → {w1, vx, vy}
+    // Next code of `s` at `i`: its CID, and how many bytes it took.
+    u32 next_cid(const std::string &s, size_t i, size_t *len) const {
+        if (codespace.empty()) {
+            *len = i + 1 < s.size() ? 2 : 1;
+            return *len == 2 ? (u32(u8(s[i])) << 8 | u8(s[i + 1])) : u8(s[i]);
+        }
+        for (int n = 1; n <= 4; n++) {
+            if (i + size_t(n) > s.size()) break;
+            for (const CodeSpace &c : codespace) {
+                if (c.n != n) continue;
+                bool in = true;
+                for (int k = 0; k < n && in; k++) in = u8(s[i + size_t(k)]) >= c.lo[k] && u8(s[i + size_t(k)]) <= c.hi[k];
+                if (!in) continue;
+                u32 code = 0;
+                for (int k = 0; k < n; k++) code = code << 8 | u8(s[i + size_t(k)]);
+                *len = size_t(n);
+                for (const CidRange &r : cidmap)
+                    if (r.n == n && code >= r.lo && code <= r.hi) return r.cid + (code - r.lo);
+                return cmap_identity ? code : 0;
+            }
+        }
+        *len = 1;  // no codespace matches: one byte, the .notdef CID
+        return 0;
+    }
     bool outline() const { return t1 || tt || cff; }
     const double *fm() const { return t1 ? t1->matrix : tt ? tt->matrix : cff ? cff->matrix : nullptr; }
     const GlyphPath *glyph_cid(u32 c) {
@@ -1194,6 +1228,7 @@ public:
     };
     std::unique_ptr<u8, MapFree> big_{nullptr, MapFree{}};
     bool big_raw(const Obj &s, Bytes *raw, u64 min_len = u64(16) << 20) {
+        if (doc_.encrypted()) return false;
         auto sp = doc_.filter_specs(s);
         if (!sp || sp->size() != 1 || (*sp)[0].name != st_.intern("FlateDecode") || (*sp)[0].predictor > 1) return false;
         const StreamInfo &si = st_.stream(s);
@@ -1898,7 +1933,24 @@ public:
         auto r = run(content, res, 0);
         feed_join();
         flush_text();
+        if (r && !nested_) {
+            while (gs_.size() > 1) gs_.pop_back();
+            (void)draw_annotations(pg, base, res);
+        }
         return r;
+    }
+
+    // Only the annotations (after a page drawn by the nested-clip run).
+    Result<bool> run_annotations(const PageInfo &pg, const Mat &base) {
+        pat_base_ = base;
+        GState g0;
+        g0.ctm = base;
+        gs_.push_back(g0);
+        TRY(res, doc_.resolve(pg.resources));
+        TRYV(draw_annotations(pg, base, res));
+        feed_join();
+        flush_text();
+        return true;
     }
 
     // Speculative nested-clip run; true when it drew the page.
@@ -2537,7 +2589,7 @@ private:
                 auto a = st_.array(mo);
                 pm = {a[0].num(), a[1].num(), a[2].num(), a[3].num(), a[4].num(), a[5].num()};
             }
-            return shade_axial_radial(sh, int(ty.i), pm.then(pat_base_), m, ga);
+            return shade_axial_radial(sh, int(ty.i), pm.then(pat_base_), m, ga, true);
         }
         PatInfo pi;
         TRY(ok, pattern_info(pat, pi));
@@ -3487,7 +3539,8 @@ private:
 
     // Axial (2) and radial (3) shadings over the mask m: one sample per pixel centre into a 1024-entry colour
     // table over the parameter domain. to_dev maps shading space to device space.
-    Result<bool> shade_axial_radial(const Obj &sh, int type, const Mat &to_dev, const SpanMask &m, float alpha) {
+    // `pattern`: painted as a shading pattern, where /Background fills what the shading leaves (not with `sh`).
+    Result<bool> shade_axial_radial(const Obj &sh, int type, const Mat &to_dev, const SpanMask &m, float alpha, bool pattern = false) {
         if (m.empty()) return true;
         auto nums = [&](const char *k) -> Result<std::vector<double>> {
             TRY(a, doc_.get(sh, st_.intern(k)));
@@ -3520,6 +3573,18 @@ private:
             float *o = &lut[size_t(i) * 3];
             if (ci.conv) ci.conv->rgb(c, o);
             else to_rgb(c, ci.n, o);
+        }
+        float bg[4] = {0, 0, 0, 0};
+        if (pattern) {
+            TRY(bgo, doc_.get(sh, st_.intern("Background")));
+            if (bgo.is(Kind::Array) && bgo.a == u32(ci.n)) {
+                double c[16] = {};
+                auto a = arr(bgo);
+                for (int k = 0; k < ci.n && k < 16; k++) { auto r = doc_.resolve(a[size_t(k)]); c[k] = r ? r->num() : 0; }
+                if (ci.conv) ci.conv->rgb(c, bg);
+                else to_rgb(c, ci.n, bg);
+                bg[3] = 1;
+            }
         }
         Mat inv;
         if (!to_dev.invert(&inv)) return true;
@@ -3565,7 +3630,7 @@ private:
             for (int x = xa; x < xb; x++, out += 4) {
                 Pt q = inv.apply({x + 0.5, y + 0.5});
                 double s = param(q.x, q.y);
-                if (std::isnan(s)) { out[0] = out[1] = out[2] = out[3] = 0; continue; }
+                if (std::isnan(s)) { for (int k = 0; k < 4; k++) out[k] = bg[k]; continue; }
                 int i = std::clamp(round_nonneg(std::clamp(s, 0.0, 1.0) * (LUT - 1)), 0, LUT - 1);
                 out[0] = lut[size_t(i) * 3]; out[1] = lut[size_t(i) * 3 + 1]; out[2] = lut[size_t(i) * 3 + 2];
                 out[3] = 1;
@@ -4572,8 +4637,93 @@ private:
 
     // Type0 (composite) font: one descendant CIDFont with an embedded TrueType or CFF program. Codes are two
     // bytes (Identity-H/V and other 2-byte CMaps read as CID = code).
+    // An embedded CMap stream: codespace ranges, cidrange / cidchar mappings, WMode, and a usecmap of the
+    // Identity CMaps (others are not available: their codes map to CID 0 unless mapped here).
+    void parse_cmap(Bytes text, FontEntry &fe, int depth) {
+        Lexer lx(text);
+        enum { Other, Space, Range, Char } sect = Other;
+        std::vector<Token> args;
+        fe.cmap_identity = false;
+        auto code_of = [](const Token &t, int *n, u32 *v) {
+            if (t.t != Tok::HexString && t.t != Tok::String) return false;
+            std::string b = t.t == Tok::HexString ? decode_hex_string(t.text) : decode_literal_string(t.text);
+            if (b.empty() || b.size() > 4) return false;
+            *n = int(b.size());
+            *v = 0;
+            for (unsigned char c : b) *v = *v << 8 | c;
+            return true;
+        };
+        for (int guard = 0; guard < (1 << 22); guard++) {
+            Token t = lx.next();
+            if (t.t == Tok::End || t.t == Tok::Bad) break;
+            if (t.t != Tok::Keyword) { args.push_back(t); if (args.size() > 8) args.erase(args.begin()); continue; }
+            const std::string_view k = t.text.sv();
+            if (k == "begincodespacerange") sect = Space;
+            else if (k == "begincidrange") sect = Range;
+            else if (k == "begincidchar") sect = Char;
+            else if (k == "endcodespacerange" || k == "endcidrange" || k == "endcidchar") sect = Other;
+            else if (k == "usecmap" && !args.empty() && args.back().t == Tok::Name) {
+                const std::string nm = decode_name(args.back().text);
+                if (nm == "Identity-H" || nm == "Identity-V") {
+                    fe.cmap_identity = true;
+                    if (fe.codespace.empty()) fe.codespace.push_back({2, {0, 0}, {255, 255}});
+                    if (nm == "Identity-V") fe.vertical = true;
+                }
+            } else if (k == "def" && args.size() >= 2 && args[args.size() - 2].t == Tok::Name &&
+                       decode_name(args[args.size() - 2].text) == "WMode" && args.back().t == Tok::Int) {
+                fe.vertical = args.back().i == 1;
+            }
+            args.clear();
+            (void)depth;
+            continue;
+        }
+        (void)sect;
+        // Second pass for the sections' operands (the loop above keeps only the last few tokens).
+        Lexer lx2(text);
+        sect = Other;
+        std::vector<Token> ops;
+        for (int guard = 0; guard < (1 << 22); guard++) {
+            Token t = lx2.next();
+            if (t.t == Tok::End || t.t == Tok::Bad) break;
+            if (t.t == Tok::Keyword) {
+                const std::string_view k = t.text.sv();
+                if (k == "begincodespacerange") { sect = Space; ops.clear(); continue; }
+                if (k == "begincidrange") { sect = Range; ops.clear(); continue; }
+                if (k == "begincidchar") { sect = Char; ops.clear(); continue; }
+                if (k == "endcodespacerange" || k == "endcidrange" || k == "endcidchar") { sect = Other; ops.clear(); continue; }
+                ops.clear();
+                continue;
+            }
+            if (sect == Other) continue;
+            ops.push_back(t);
+            const size_t want = sect == Range ? 3 : 2;
+            if (ops.size() < want) continue;
+            int n0, n1;
+            u32 a, b;
+            if (sect == Space && code_of(ops[0], &n0, &a) && code_of(ops[1], &n1, &b) && n0 == n1 && fe.codespace.size() < 4096) {
+                FontEntry::CodeSpace c{n0, {}, {}};
+                for (int i = 0; i < n0; i++) { c.lo[i] = u8(a >> (8 * (n0 - 1 - i))); c.hi[i] = u8(b >> (8 * (n0 - 1 - i))); }
+                fe.codespace.push_back(c);
+            } else if (sect == Range && code_of(ops[0], &n0, &a) && code_of(ops[1], &n1, &b) && ops[2].t == Tok::Int && ops[2].i >= 0 && fe.cidmap.size() < (1u << 20)) {
+                fe.cidmap.push_back({n0, a, b, u32(ops[2].i)});
+            } else if (sect == Char && code_of(ops[0], &n0, &a) && ops[1].t == Tok::Int && ops[1].i >= 0 && fe.cidmap.size() < (1u << 20)) {
+                fe.cidmap.push_back({n0, a, a, u32(ops[1].i)});
+            }
+            ops.clear();
+        }
+    }
+
     Result<bool> load_type0(const Obj &fd, FontEntry &fe) {
         fe.cid = true;
+        TRY(enc, doc_.get(fd, st_.intern("Encoding")));
+        if (enc.is(Kind::Name)) {
+            const std::string_view nm = st_.name_str(enc.a);
+            fe.vertical = nm.size() >= 2 && nm.substr(nm.size() - 2) == "-V";
+        } else if (enc.is(Kind::Stream)) {
+            if (auto data = doc_.stream_data(enc)) parse_cmap(Bytes{data->data(), data->size()}, fe, 0);
+            if (auto wm = doc_.get(enc, st_.intern("WMode")); wm && wm->is(Kind::Int)) fe.vertical = wm->i == 1;
+            if (fe.codespace.empty()) fe.cmap_identity = true;  // nothing usable: as Identity
+        }
         TRY(dfa, doc_.get(fd, st_.intern("DescendantFonts")));
         if (!dfa.is(Kind::Array) || dfa.a < 1) return true;
         TRY(cf, doc_.resolve(st_.array(dfa)[0]));
@@ -4602,6 +4752,35 @@ private:
                     for (u32 c = first; c <= last && c - first < 65536; c++) fe.cidw[c] = a2.num() / 1000.0;
                     i += 3;
                 } else break;
+            }
+        }
+        if (fe.vertical) {
+            TRY(dw2o, doc_.get(cf, st_.intern("DW2")));
+            if (dw2o.is(Kind::Array) && dw2o.a == 2) {
+                auto a = arr(dw2o);
+                fe.dw2[0] = a[0].num() / 1000.0;
+                fe.dw2[1] = a[1].num() / 1000.0;
+            }
+            TRY(w2o, doc_.get(cf, st_.intern("W2")));
+            if (w2o.is(Kind::Array)) {
+                const std::vector<Obj> w = arr(w2o);
+                for (size_t i = 0; i + 1 < w.size();) {
+                    TRY(a0, doc_.resolve(w[i]));
+                    TRY(a1, doc_.resolve(w[i + 1]));
+                    if (!a0.is_num()) break;
+                    const u32 first = u32(std::max(0.0, a0.num()));
+                    if (a1.is(Kind::Array)) {
+                        const std::vector<Obj> ws = arr(a1);
+                        for (size_t k = 0; k + 2 < ws.size() + 0 && k / 3 < 65536; k += 3)
+                            fe.w2[first + u32(k / 3)] = {ws[k].num() / 1000.0, ws[k + 1].num() / 1000.0, ws[k + 2].num() / 1000.0};
+                        i += 2;
+                    } else if (i + 4 < w.size()) {
+                        const u32 last = u32(std::max(0.0, a1.num()));
+                        const std::array<double, 3> v{w[i + 2].num() / 1000.0, w[i + 3].num() / 1000.0, w[i + 4].num() / 1000.0};
+                        for (u32 c = first; c <= last && c - first < 65536; c++) fe.w2[c] = v;
+                        i += 5;
+                    } else break;
+                }
             }
         }
         TRY(c2g, doc_.get(cf, st_.intern("CIDToGIDMap")));
@@ -4786,11 +4965,11 @@ private:
         if (!fe) { stats.skipped++; return; }
         if (fe->t3) { show_text_t3(fe, str); return; }
         if (fe->cid) { show_text_cid(fe, str); return; }
-        bool ink = fe->outline() && G.tr != 3 && G.tr != 7;
+        bool ink = fe->outline() && G.tr != 3;
         const double *fm = fe->fm();
         Mat trm0{G.tfs * G.th, 0, 0, G.tfs, 0, G.rise};
         double W = cv_.w, H = cv_.h;
-        const bool dust_ok = !no_dust_ && (G.tr == 0 || G.tr == 4) && !G.fill_pattern && !nested_;
+        const bool dust_ok = !no_dust_ && G.tr == 0 && !G.fill_pattern && !nested_;
         // Fast path for strings of dust glyphs. Within one string the glyphs differ only by a translation X along
         // the baseline in text space, so the device origin and the dust matrix are those of X = 0 shifted by
         // X·(M0.a, M0.b), M0 = Tm·CTM; the glyph size (em) is the same for all of them. Same arithmetic as the
@@ -4918,6 +5097,7 @@ private:
             double tx = (fe->widths[ch] * G.tfs + G.tc + (ch == 32 ? G.tw : 0)) * G.th;
             tm_ = Mat{1, 0, 0, 1, tx, 0}.then(tm_);
         }
+        if (G.tr >= 4) add_text_clip();
         if (!path_.verbs.empty()) {
             Mat ctm = G.ctm;
             (void)ctm;
@@ -4933,15 +5113,20 @@ private:
     // Composite-font text: 2-byte codes = CIDs; glyph outlines into one path, filled once (like show_text).
     void show_text_cid(FontEntry *fe, const std::string &str) {
         GState &G = g();
-        bool ink = fe->outline() && G.tr != 3 && G.tr != 7;
+        bool ink = fe->outline() && G.tr != 3;
         const double *fm = fe->fm();
         Mat trm0{G.tfs * G.th, 0, 0, G.tfs, 0, G.rise};
         Path saved;
         std::swap(saved, path_);
         double W = cv_.w, H = cv_.h;
-        for (size_t i = 0; i + 1 < str.size() + 1; i += 2) {
-            u32 c = i + 1 < str.size() ? (u32(u8(str[i])) << 8 | u8(str[i + 1])) : u8(str[i]);
-            Mat trm = trm0.then(tm_);
+        for (size_t i = 0, len = 1; i < str.size(); i += len) {
+            const u32 c = fe->next_cid(str, i, &len);
+            const bool space = len == 1 && u8(str[i]) == 32;
+            std::array<double, 3> v2{fe->dw2[1], fe->cid_width(c) / 2, fe->dw2[0]};
+            if (fe->vertical)
+                if (auto it = fe->w2.find(c); it != fe->w2.end()) v2 = it->second;
+            // Vertical: the glyph's origin moves to the current point minus its position vector (vx, vy).
+            Mat trm = fe->vertical ? Mat{G.tfs * G.th, 0, 0, G.tfs, -v2[1] * G.tfs, -v2[2] * G.tfs + G.rise}.then(tm_) : trm0.then(tm_);
             if (ink) {
                 Mat dev = trm.then(G.ctm);
                 double em = dev.expansion();
@@ -4961,9 +5146,15 @@ private:
                         }
                     }
             }
-            double tx = (fe->cid_width(c) * G.tfs + G.tc) * G.th;
-            tm_ = Mat{1, 0, 0, 1, tx, 0}.then(tm_);
+            if (fe->vertical) {
+                const double ty = v2[0] * G.tfs + G.tc + (space ? G.tw : 0);
+                tm_ = Mat{1, 0, 0, 1, 0, ty}.then(tm_);
+            } else {
+                double tx = (fe->cid_width(c) * G.tfs + G.tc + (space ? G.tw : 0)) * G.th;
+                tm_ = Mat{1, 0, 0, 1, tx, 0}.then(tm_);
+            }
         }
+        if (G.tr >= 4) add_text_clip();
         if (!path_.verbs.empty()) {
             bool f = G.tr == 0 || G.tr == 2 || G.tr == 4 || G.tr == 6;
             if (f && !G.fill_pattern) batch_text_fill();
@@ -4971,6 +5162,27 @@ private:
             if (G.tr == 1 || G.tr == 2 || G.tr == 5 || G.tr == 6) stroke();
         }
         path_ = std::move(saved);
+    }
+
+    // Text clipping (modes 4-7): the glyph outlines of the text object, in device space, applied at ET.
+    Polys text_clip_;
+    bool text_clip_on_ = false;
+    void add_text_clip() {
+        text_clip_on_ = true;
+        if (path_.verbs.empty()) return;
+        Polys t;
+        flatten(path_, g().ctm, tol(), t);
+        const u32 base = u32(text_clip_.pts.size());
+        for (u32 st : t.starts) text_clip_.starts.push_back(base + st);
+        for (const Pt &q : t.pts) { text_clip_.pts.push_back(q); text_clip_.bbox.add(q); }
+    }
+    void end_text_object() {
+        if (!text_clip_on_) return;
+        flush_text();
+        SpanMask m = rasterize(text_clip_, Rule::NonZero, cv_.w, cv_.h);
+        g().clip = std::make_shared<SpanMask>(g().clip ? intersect(*g().clip, m) : std::move(m));
+        text_clip_ = Polys{};
+        text_clip_on_ = false;
     }
 
     // Type 3 text: each glyph's CharProc runs as a content stream under FontMatrix × text rendering matrix.
@@ -5173,15 +5385,60 @@ private:
         auto o = doc_.resolve(ref);
         if (!o || !o->is(Kind::Dict)) return false;
         auto ty = doc_.get(*o, st_.intern("Type"));
-        if (ty && ty->is(Kind::Name) && st_.name_str(ty->a) == "OCMD") {
-            Obj gs = st_.get(*o, st_.intern("OCGs"));
-            if (gs.is(Kind::Ref)) return ocg_off(gs);
-            auto ga = doc_.resolve(gs);
-            if (!ga || !ga->is(Kind::Array) || ga->a == 0) return false;
-            for (const Obj &e : arr(*ga)) if (!ocg_off(e)) return false;
-            return true;
-        }
+        if (ty && ty->is(Kind::Name) && st_.name_str(ty->a) == "OCMD") return !ocmd_visible(*o);
         return ocg_off(ref);
+    }
+    // An OCMD: its /VE expression if it has a valid one, else /P (AnyOn by default) over /OCGs.
+    bool ocmd_visible(const Obj &md) {
+        auto ve = doc_.get(md, st_.intern("VE"));
+        if (ve && ve->is(Kind::Array) && ve->a >= 2) {
+            int r = ve_eval(*ve, 0);
+            if (r >= 0) return r;
+        }
+        std::vector<Obj> gs;
+        Obj g0 = st_.get(md, st_.intern("OCGs"));
+        if (g0.is(Kind::Ref)) {
+            auto r = doc_.resolve(g0);
+            if (r && r->is(Kind::Array)) for (const Obj &e : arr(*r)) gs.push_back(e);
+            else gs.push_back(g0);
+        } else if (g0.is(Kind::Array)) {
+            for (const Obj &e : arr(g0)) gs.push_back(e);
+        }
+        if (gs.empty()) return true;  // no OCGs: no effect on visibility
+        std::string p = "AnyOn";
+        if (auto po = doc_.get(md, st_.intern("P")); po && po->is(Kind::Name)) p = std::string(st_.name_str(po->a));
+        int on = 0;
+        for (const Obj &e : gs) on += ocg_off(e) ? 0 : 1;
+        const int n = int(gs.size());
+        if (p == "AllOn") return on == n;
+        if (p == "AnyOff") return on < n;
+        if (p == "AllOff") return on == 0;
+        return on > 0;
+    }
+    // A visibility expression: 1 visible, 0 hidden, -1 malformed.
+    int ve_eval(const Obj &e, int depth) {
+        if (depth > 32) return -1;
+        if (e.is(Kind::Ref)) {
+            auto r = doc_.resolve(e);
+            if (r && r->is(Kind::Array)) return ve_eval(*r, depth + 1);
+            return ocg_off(e) ? 0 : 1;
+        }
+        if (!e.is(Kind::Array) || e.a < 2) return -1;
+        auto a = arr(e);
+        if (!a[0].is(Kind::Name)) return -1;
+        const std::string op(st_.name_str(a[0].a));
+        if (op == "Not") {
+            int r = ve_eval(a[1], depth + 1);
+            return r < 0 ? -1 : !r;
+        }
+        if (op != "And" && op != "Or") return -1;
+        bool acc = op == "And";
+        for (size_t i = 1; i < a.size(); i++) {
+            int r = ve_eval(a[i], depth + 1);
+            if (r < 0) return -1;
+            acc = op == "And" ? acc && r : acc || r;
+        }
+        return acc;
     }
 
     // Named colour spaces resolved once per (resource dictionary, name).
@@ -5257,6 +5514,21 @@ private:
             for (int i = 0; i < n; i++) c[i] = st_.array(bco)[size_t(i)].num();
             to_rgb(c, n == 1 || n == 3 || n == 4 ? n : 1, bc);
         }
+        // /TR: a transfer function applied to the mask values (as 8-bit levels, like the coverage below).
+        std::array<u8, 256> trl;
+        bool has_tr = false;
+        TRY(tro, doc_.get(sm, st_.intern("TR")));
+        if (tro.is(Kind::Dict) || tro.is(Kind::Stream)) {
+            auto f = load_pdffn(tro, 1);
+            if (f && *f) {
+                for (int i = 0; i < 256; i++) {
+                    double x = i / 255.0, y[16] = {};
+                    (*f)->eval(&x, y);
+                    trl[size_t(i)] = u8(std::lround(std::clamp(std::isfinite(y[0]) ? y[0] : 0.0, 0.0, 1.0) * 255));
+                }
+                has_tr = true;
+            }
+        }
         Mat fm;
         TRY(mo, doc_.get(gf, st_.intern("Matrix")));
         if (mo.is(Kind::Array) && mo.a == 6) {
@@ -5271,6 +5543,8 @@ private:
         u64 ck = key * 0x9E3779B97F4A7C15ull ^ u64(lumin);
         auto mix = [&](double d) { u64 u; std::memcpy(&u, &d, 8); ck = (ck ^ u) * 0x100000001B3ull; };
         for (double d : {mm.a, mm.b, mm.c, mm.d, mm.e, mm.f, double(bc[0]), double(bc[1]), double(bc[2])}) mix(d);
+        if (has_tr)
+            for (int i = 0; i < 256; i++) mix(double(trl[size_t(i)]));
         static u64 sm_calls = 0, sm_hits = 0, sm_px = 0;
         static bool sm_reg = [] { if (getenv("PARROCHA_TRAZA")) atexit([] { fprintf(stderr, "smask: %llu calls, %llu cache hits, %llu px rendered\n", (unsigned long long)sm_calls, (unsigned long long)sm_hits, (unsigned long long)sm_px); }); return true; }();
         (void)sm_reg;
@@ -5281,7 +5555,8 @@ private:
             // Only the device box of the group's BBox is rendered: outside it the mask is the backdrop.
             float bv = 0;
             if (lumin) bv = 0.3f * bc[0] + 0.59f * bc[1] + 0.11f * bc[2];
-            const int qb = int(std::lround(std::clamp(bv, 0.f, 1.f) * 255));
+            int qb = int(std::lround(std::clamp(bv, 0.f, 1.f) * 255));
+            if (has_tr) qb = trl[size_t(qb)];
             int bx0 = 0, by0 = 0, bx1 = cv_.w, by1 = cv_.h;
             if (bb[0] > -1e8) {
                 double mnx = 1e300, mny = 1e300, mxx = -1e300, mxy = -1e300;
@@ -5342,6 +5617,7 @@ private:
                             v = 0.3f * r + 0.59f * gg + 0.11f * b;
                         }
                         q = round_nonneg(std::clamp(v, 0.f, 1.f) * 255);
+                        if (has_tr) q = trl[size_t(q)];
                     }
                     if (q != run_q) {
                         if (run_q > 0 && x > run_x) out.push_back({run_x, x, run_q >= 255 ? 1.f : float(run_q) / 255.f});
@@ -5420,7 +5696,7 @@ private:
     // Large transparency groups (`group`, up to 2048 px across): the group is rendered once per size and colour,
     // neutral (alpha 1, Normal, no clip), and each instance composites it with its own blend mode, alpha and
     // clip/soft mask, as a group is composited. Rotated or reflected copies of a group reuse the same texture.
-    bool form_texture(const Obj &xo, const double v[4], const Obj &parent_res, const Rect &dr, bool group = false) {
+    bool form_texture(const Obj &xo, const double v[4], const Obj &parent_res, const Rect &dr, bool group = false, bool knock = false) {
         double ext = std::fmax(dr.x1 - dr.x0, dr.y1 - dr.y0);
         static const bool no_big = getenv("PARROCHA_NOBIGTEX") != nullptr;
         if (ext > 64 && (!group || no_big || !(ext <= 2048))) return false;
@@ -5451,6 +5727,7 @@ private:
             for (float f : {G.fill[0], G.fill[1], G.fill[2], G.stroke[0], G.stroke[1], G.stroke[2], big ? 1.f : G.fa, big ? 1.f : G.sa})
                 k = (k ^ hf(f)) * 0x100000001B3ull;
             if (big) k = (k ^ 0xB16) * 0x100000001B3ull;
+            if (knock) k = (k ^ 0x4B0) * 0x100000001B3ull;
             return k;
         };
         u64 key = key_of(S);
@@ -5476,6 +5753,7 @@ private:
         else {
             n_build++;
             Canvas tc(S, S, true);
+            tc.knockout = knock;
             double x0 = std::fmin(v[0], v[2]), x1 = std::fmax(v[0], v[2]);
             double y0 = std::fmin(v[1], v[3]), y1 = std::fmax(v[1], v[3]);
             double sx = S / (x1 - x0), sy = S / (y1 - y0);
@@ -5617,6 +5895,42 @@ private:
     // like the reference. Large Flate images (no predictor) are inflated as a stream: samples are bucketed by
     // source row and filled as rows come out, so memory stays bounded whatever the image size.
     // xo: the image stream, or (inline images) a dictionary with full key names and the raw data in `inl`.
+    // A mask image (/SMask, or a stencil /Mask) as 8-bit opacity per sample: an /SMask's gray value, or 255
+    // where a stencil mask paints (its sample 0 after /Decode). Empty when it cannot be read.
+    struct MaskImg { i64 w = 0, h = 0; std::vector<u8> a; };
+    MaskImg decode_mask_image(const Obj &mo, bool stencil) {
+        MaskImg out;
+        auto num = [&](const char *k, i64 dflt) -> i64 {
+            auto r = doc_.get(mo, st_.intern(k));
+            return r && r->is(Kind::Int) ? r->i : dflt;
+        };
+        const i64 W = num("Width", 0), H = num("Height", 0), bpc = stencil ? 1 : num("BitsPerComponent", 8);
+        if (!(bpc == 1 || bpc == 2 || bpc == 4 || bpc == 8 || bpc == 16) || W <= 0 || H <= 0 || W > (1 << 16) || H > (1 << 16)) return out;
+        double dl = 0, dh = 1;
+        if (auto dec = doc_.get(mo, st_.intern("Decode")); dec && dec->is(Kind::Array) && dec->a >= 2) {
+            dl = st_.array(*dec)[0].num();
+            dh = st_.array(*dec)[1].num();
+        }
+        const size_t srow = (size_t(W) * size_t(bpc) + 7) / 8;
+        auto d = doc_.stream_data(mo, u64(srow) * u64(H) * 2 + 65536, true);
+        if (!d) return out;
+        const double mx = std::ldexp(1.0, int(bpc)) - 1;
+        out.w = W;
+        out.h = H;
+        out.a.resize(size_t(W) * size_t(H));
+        for (i64 r = 0; r < H; r++)
+            for (i64 c = 0; c < W; c++) {
+                const size_t bit = size_t(c) * size_t(bpc), at = size_t(r) * srow + bit / 8;
+                u32 v = 0;
+                if (bpc == 16) v = at + 1 < d->size() ? u32((*d)[at]) << 8 | (*d)[at + 1] : 0;
+                else if (at < d->size()) v = ((*d)[at] >> (8 - int(bpc) - int(bit % 8))) & ((1u << bpc) - 1);
+                const double x = dl + double(v) / mx * (dh - dl);
+                out.a[size_t(r) * size_t(W) + size_t(c)] =
+                    stencil ? (x < 0.5 ? 255 : 0) : u8(round_nonneg(float(std::clamp(x, 0.0, 1.0)) * 255));
+            }
+        return out;
+    }
+
     Result<bool> draw_image(const Obj &xo, const Obj &res, const Bytes *inl = nullptr) {
         if (oc_hidden_) return true;
         flush_text();
@@ -5654,10 +5968,24 @@ private:
                 for (int k = 0; k < ncs; k++) { dl[k] = a[size_t(2 * k)].num(); dh[k] = a[size_t(2 * k + 1)].num(); }
             }
         }
+        // Soft and explicit masks, and colour-key masking: an opacity byte per sample (RGBA below).
+        MaskImg smi;
+        std::vector<std::pair<u32, u32>> ckey;  // per component: masked when every sample is in its [min, max]
+        if (!mask && !inl) {
+            if (auto sm = doc_.get(xo, st_.intern("SMask")); sm && sm->is(Kind::Stream)) smi = decode_mask_image(*sm, false);
+            else if (auto mk = doc_.get(xo, st_.intern("Mask")); mk && mk->is(Kind::Stream)) smi = decode_mask_image(*mk, true);
+            else if (mk && mk->is(Kind::Array) && mk->a >= u32(2 * ncs)) {
+                auto a = st_.array(*mk);
+                for (int k = 0; k < ncs; k++)
+                    ckey.push_back({u32(std::max<i64>(0, a[size_t(2 * k)].is(Kind::Int) ? a[size_t(2 * k)].i : i64(a[size_t(2 * k)].num()))),
+                                    u32(std::max<i64>(0, a[size_t(2 * k + 1)].is(Kind::Int) ? a[size_t(2 * k + 1)].i : i64(a[size_t(2 * k + 1)].num())))});
+            }
+        }
+        const bool has_alpha = !smi.a.empty() || !ckey.empty();
         // Fast path: 8-bit device samples, streamed. Everything else is decoded whole and expanded here to 8-bit
-        // RGB (or, for stencil masks, 8-bit coverage), then sampled the same way.
-        const bool direct = !mask && !ci.conv && bpc == 8 && !inl;
-        int nc = direct ? ci.n : mask ? 1 : 3;
+        // RGB (or, for stencil masks, 8-bit coverage; with a mask, RGB plus opacity), then sampled the same way.
+        const bool direct = !mask && !ci.conv && bpc == 8 && !inl && !has_alpha && !doc_.encrypted();
+        int nc = direct ? ci.n : mask ? 1 : has_alpha ? 4 : 3;
         float dlo[4] = {0, 0, 0, 0}, dsc[4] = {1, 1, 1, 1};
         if (direct)
             for (int k = 0; k < nc; k++) { dlo[k] = float(dl[k]); dsc[k] = float(dh[k] - dl[k]); }
@@ -5691,9 +6019,23 @@ private:
                 };
                 for (i64 c = 0; c < IW; c++) {
                     double v[8];
-                    for (int k = 0; k < ncs; k++) v[k] = dl[k] + double(sample(size_t(c) * size_t(ncs) + size_t(k))) / mx * (dh[k] - dl[k]);
+                    bool keyed = !ckey.empty();
+                    for (int k = 0; k < ncs; k++) {
+                        const u32 sv = sample(size_t(c) * size_t(ncs) + size_t(k));
+                        if (keyed && !(sv >= ckey[size_t(k)].first && sv <= ckey[size_t(k)].second)) keyed = false;
+                        v[k] = dl[k] + double(sv) / mx * (dh[k] - dl[k]);
+                    }
                     u8 *o = pre.data() + (size_t(r) * size_t(IW) + size_t(c)) * size_t(nc);
                     if (mask) { o[0] = v[0] < 0.5 ? 255 : 0; continue; }  // sample 0 (after Decode) paints
+                    if (has_alpha) {
+                        u8 a = keyed ? 0 : 255;
+                        if (!smi.a.empty()) {  // the mask covers the same unit square: its sample at this one's centre
+                            const i64 mr = std::min(smi.h - 1, i64((double(r) + 0.5) * double(smi.h) / double(IH)));
+                            const i64 mc = std::min(smi.w - 1, i64((double(c) + 0.5) * double(smi.w) / double(IW)));
+                            a = smi.a[size_t(mr) * size_t(smi.w) + size_t(mc)];
+                        }
+                        o[3] = a;
+                    }
                     float rgb[3];
                     if (ci.conv) ci.conv->rgb(v, rgb);
                     else to_rgb(v, ci.n, rgb);
@@ -5866,6 +6208,36 @@ private:
             cv_.paint_shader(m, shader, g().fa, clip);
             return true;
         }
+        if (has_alpha) {
+            // Premultiplied average of the 16 sample positions (a missing sample is transparent).
+            std::vector<float> rgba(npx * 4, 0.f);
+            for (size_t i = 0; i < scol.size(); i++) {
+                const u8 *pz = sbytes.data() + i * 4;
+                const float a = pz[3] * (1.f / 255.f);
+                float *o = rgba.data() + size_t(spix[i]) * 4;
+                for (int k = 0; k < 3; k++) o[k] += a * (pz[k] * (1.f / 255.f));
+                o[3] += a;
+            }
+            SpanMask m;
+            m.y0 = y0;
+            m.h = h;
+            m.row.resize(size_t(h) + 1);
+            for (int r = 0; r < h; r++) {
+                m.row[size_t(r)] = u32(m.spans.size());
+                m.spans.push_back({x0, x1, 1.f});
+            }
+            m.row[size_t(h)] = u32(m.spans.size());
+            auto shader = [&](int y, int xa, int xb, float *out) {
+                for (int x = xa; x < xb; x++, out += 4) {
+                    const float *p = rgba.data() + (size_t(y - y0) * size_t(w) + size_t(x - x0)) * 4;
+                    for (int k = 0; k < 4; k++) out[k] = std::min(1.f, p[k] * (1.f / 16.f));
+                }
+            };
+            cv_.blend = g().bm;
+            cv_.paint_shader(m, shader, g().fa, clip);
+            cv_.blend = 0;
+            return true;
+        }
         // Per pixel: average of its samples.
         std::vector<float> acc(npx * 3, 0.f);
         std::vector<u8> nsm(npx, 0);
@@ -5903,7 +6275,65 @@ private:
         if (oc_hidden_) return true;
         auto ro = resource(res, "XObject", name);
         if (!ro || !ro->is(Kind::Stream)) return true;
-        Obj xo = *ro;
+        return draw_xobject(*ro, res, depth);
+    }
+
+    // The page's annotations, after its content: each one's normal appearance (/AP /N, or its /AS state) as a
+    // form placed by Algorithm 8.1 (the transformed /BBox fitted to /Rect). Hidden and NoView ones are not drawn.
+    Result<bool> draw_annotations(const PageInfo &pg, const Mat &base, const Obj &res) {
+        TRY(ann, doc_.get(pg.page, st_.intern("Annots")));
+        if (!ann.is(Kind::Array)) return true;
+        const std::vector<Obj> list = arr(ann);
+        for (size_t i = 0; i < list.size() && i < 100000; i++) {
+            auto a = doc_.resolve(list[i]);
+            if (!a || !a->is(Kind::Dict)) continue;
+            auto f = doc_.get(*a, st_.intern("F"));
+            const i64 flags = f && f->is(Kind::Int) ? f->i : 0;
+            if (flags & (2 | 32)) continue;  // Hidden, NoView
+            auto sub = doc_.get(*a, st_.intern("Subtype"));
+            if (sub && sub->is(Kind::Name) && st_.name_str(sub->a) == "Popup") continue;
+            auto ap = doc_.get(*a, st_.intern("AP"));
+            if (!ap || !ap->is(Kind::Dict)) continue;
+            auto n = doc_.get(*ap, st_.intern("N"));
+            if (!n) continue;
+            Obj form = *n;
+            if (form.is(Kind::Dict)) {  // appearance states: the one named by /AS
+                auto as = doc_.get(*a, st_.intern("AS"));
+                if (!as || !as->is(Kind::Name)) continue;
+                auto st = doc_.get(form, as->a);
+                if (!st || !st->is(Kind::Stream)) continue;
+                form = *st;
+            }
+            if (!form.is(Kind::Stream)) continue;
+            auto rect = doc_.get(*a, st_.intern("Rect"));
+            auto bbo = doc_.get(form, st_.intern("BBox"));
+            if (!rect || !rect->is(Kind::Array) || rect->a != 4 || !bbo || !bbo->is(Kind::Array) || bbo->a != 4) continue;
+            double r[4], b[4];
+            for (int k = 0; k < 4; k++) { r[k] = st_.array(*rect)[size_t(k)].num(); b[k] = st_.array(*bbo)[size_t(k)].num(); }
+            Mat fm;
+            if (auto mo = doc_.get(form, st_.intern("Matrix")); mo && mo->is(Kind::Array) && mo->a == 6) {
+                auto v = st_.array(*mo);
+                fm = {v[0].num(), v[1].num(), v[2].num(), v[3].num(), v[4].num(), v[5].num()};
+            }
+            Rect tb = Rect::none();
+            for (Pt c : {Pt{b[0], b[1]}, Pt{b[2], b[1]}, Pt{b[0], b[3]}, Pt{b[2], b[3]}}) tb.add(fm.apply(c));
+            const double rx0 = std::min(r[0], r[2]), rx1 = std::max(r[0], r[2]), ry0 = std::min(r[1], r[3]), ry1 = std::max(r[1], r[3]);
+            if (!(tb.x1 > tb.x0) || !(tb.y1 > tb.y0)) continue;
+            const double sx = (rx1 - rx0) / (tb.x1 - tb.x0), sy = (ry1 - ry0) / (tb.y1 - tb.y0);
+            const Mat A{sx, 0, 0, sy, rx0 - tb.x0 * sx, ry0 - tb.y0 * sy};
+            GState gst;
+            gst.ctm = A.then(base);
+            gs_.push_back(gst);
+            auto rr = draw_xobject(form, res, 1);
+            gs_.pop_back();
+            flush_text();
+            if (!rr) continue;
+        }
+        return true;
+    }
+
+    Result<bool> draw_xobject(const Obj &xo0, const Obj &res, u32 depth) {
+        Obj xo = xo0;
         Obj sub = st_.get(xo, st_.intern("Subtype"));
         if (sub.is(Kind::Name) && st_.name_str(sub.a) == "Image") return draw_image(xo, res);
         if (!sub.is(Kind::Name) || st_.name_str(sub.a) != "Form") {
@@ -5970,15 +6400,35 @@ private:
                 return true;
             }
             static const bool no_tex = getenv("PARROCHA_NOFORMTEX") != nullptr;
-            bool tgroup = false;
+            bool tgroup = false, isolated = false, knock = false;
             if (Obj gr = st_.get(xo, st_.intern("Group")); true) {
                 auto grd = doc_.resolve(gr);
                 if (grd && grd->is(Kind::Dict)) {
                     Obj sv = st_.get(*grd, st_.intern("S"));
                     tgroup = sv.is(Kind::Name) && st_.name_str(sv.a) == "Transparency";
+                    auto io = doc_.get(*grd, st_.intern("I"));
+                    auto ko = doc_.get(*grd, st_.intern("K"));
+                    isolated = io && io->is(Kind::Bool) && io->i;
+                    knock = ko && ko->is(Kind::Bool) && ko->i;
                 }
             }
-            if (!no_tex && v[2] != v[0] && v[3] != v[1] && form_texture(xo, v, res, dr, tgroup)) {
+            // A non-isolated group (the default) composites its elements with its backdrop. Its texture (an
+            // isolated rendering) gives the same pixels only when every blend inside is Normal: with another
+            // blend mode, and nothing to apply to the group as a whole, its elements are painted in place.
+            bool in_place = false;
+            if (tgroup && !isolated && !knock && g().bm == 0 && g().fa >= 1.f && g().sa >= 1.f) {
+                auto fr = doc_.get(xo, st_.intern("Resources"));
+                auto eg = fr && fr->is(Kind::Dict) ? doc_.get(*fr, st_.intern("ExtGState")) : Result<Obj>(Obj::null());
+                if (eg && eg->is(Kind::Dict))
+                    for (const DictEntry &e : st_.dict(*eg)) {
+                        auto gsd = doc_.resolve(e.val);
+                        if (!gsd || !gsd->is(Kind::Dict)) continue;
+                        auto bm = doc_.get(*gsd, st_.intern("BM"));
+                        Obj b0 = bm && bm->is(Kind::Array) && bm->a > 0 ? st_.array(*bm)[0] : bm ? *bm : Obj::null();
+                        if (b0.is(Kind::Name) && st_.name_str(b0.a) != "Normal" && st_.name_str(b0.a) != "Compatible") in_place = true;
+                    }
+            }
+            if (!no_tex && !in_place && v[2] != v[0] && v[3] != v[1] && form_texture(xo, v, res, dr, tgroup, knock)) {
                 gs_.pop_back();
                 form_stack_.erase(id);
                 return true;
@@ -6226,8 +6676,8 @@ private:
             } else if (opc == opcode("Do")) {
                 flush_text();
                 if (nnames > 0) TRYV(do_xobject(res, names[nnames - 1].text, depth));
-            } else if (opc == opcode("BT")) { tm_ = tlm_ = Mat{}; tm_pend_ = false; }
-            else if (opc == opcode("ET")) {}
+            } else if (opc == opcode("BT")) { tm_ = tlm_ = Mat{}; tm_pend_ = false; text_clip_ = Polys{}; text_clip_on_ = false; }
+            else if (opc == opcode("ET")) { end_text_object(); }
             else if (opc == opcode("Tf")) {
                 if (nnames > 0 && nn >= 1) {
                     g().tfs = arg(0, 1);
@@ -6375,7 +6825,13 @@ Result<RenderStats> draw_page(Document &doc, const PageInfo &page, const Mat &ba
     if (!getenv("PARROCHA_NONESTED") && nested_candidate(doc, page)) {
         Interp nin(doc, cv);
         auto r = nin.try_nested(page, base);
-        if (r && *r) return nin.stats;
+        if (r && *r) {
+            if (auto an = doc.get(page.page, doc.store().intern("Annots")); an && an->is(Kind::Array) && an->a > 0) {
+                Interp ain(doc, cv);
+                (void)ain.run_annotations(page, base);
+            }
+            return nin.stats;
+        }
     }
     Interp in(doc, cv);
     TRYV(in.run_page(page, base));

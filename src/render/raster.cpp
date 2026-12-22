@@ -510,6 +510,19 @@ void Canvas::paint_row(int y, std::span<const Span> spans, const float col[3], f
     if (nopaint) return;
     Deferred &d = def_[size_t(y)];
     static const bool nomerge = getenv("PARROCHA_NOSOLIDMERGE") != nullptr;
+    if (knockout && !alpha.empty()) {
+        for (const Span &s : spans) {
+            if (d.x1 > d.x0 && s.x0 < d.x1 && s.x1 > d.x0) { materialize(y, d.x0, d.x1); d.x1 = d.x0; }
+            float *p = rgb.data() + (size_t(y) * size_t(w) + size_t(s.x0)) * 3;
+            float *al = alpha.data() + size_t(y) * size_t(w);
+            const float sh = s.a, a = ga * s.a;
+            for (i32 x = s.x0; x < s.x1; x++, p += 3) {
+                for (int k = 0; k < 3; k++) p[k] = p[k] * (1.f - sh) + col[k] * a;
+                al[x] = al[x] * (1.f - sh) + a;
+            }
+        }
+        return;
+    }
     for (size_t k = 0; k < spans.size(); k++) {
         Span s = spans[k];
         float c = s.a * ga;
@@ -648,6 +661,14 @@ void Canvas::shade_row(int y, std::span<const Span> spans, const Shader &sh, flo
         float c = s.a * ga;
         float *p = rgb.data() + (size_t(y) * size_t(w) + size_t(s.x0)) * 3;
         float *al = alpha.empty() ? nullptr : alpha.data() + size_t(y) * size_t(w);
+        if (knockout && al) {
+            for (i32 x = s.x0; x < s.x1; x++, p += 3) {
+                const float *q = sbuf_.data() + size_t(x - s.x0) * 4;
+                for (int k = 0; k < 3; k++) p[k] = p[k] * (1.f - s.a) + q[k] * c;
+                al[x] = al[x] * (1.f - s.a) + q[3] * c;
+            }
+            continue;
+        }
         for (i32 x = s.x0; x < s.x1; x++, p += 3) {
             const float *q = sbuf_.data() + size_t(x - s.x0) * 4;  // premultiplied
             float bl[4];

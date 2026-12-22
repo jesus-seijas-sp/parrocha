@@ -36,6 +36,7 @@ Result<std::unique_ptr<Document>> Document::open(const char *path, const Budget 
         need_repair = !root || !root->is(Kind::Dict);
     }
     if (need_repair) TRYV(d->repair());
+    TRYV(d->setup_crypt());
     TRYV(d->init_pages());
     return d;
 }
@@ -353,10 +354,16 @@ Result<Obj> Document::parse_indirect_at(u64 off, i64 expect_num) {
     i64 num, gen;
     TRYV(ps.header(&num, &gen));
     if (expect_num >= 0 && num != expect_num) return fail(Err::Syntax, "object number mismatch");
-    TRY(o, ps.object());
+    TRY(o0, ps.object());
+    Obj o = o0;
+    const bool dec = crypt_.str != Crypt::None && num != crypt_num_;
     size_t after = lx.pos();
     Token t = lx.next();
-    if (!kw(t, "stream") || !o.is(Kind::Dict)) return o;
+    if (!kw(t, "stream") || !o.is(Kind::Dict)) return dec ? decrypt_strings(o, num, u32(gen), 0) : o;
+    if (dec) {
+        Obj ty = st_.get(o, n_Type);
+        if (!(ty.is(Kind::Name) && ty.a == n_XRef)) o = decrypt_strings(o, num, u32(gen), 0);
+    }
     size_t p = lx.pos();
     if (p < f.n && f.p[p] == '\r') p++;
     if (p < f.n && f.p[p] == '\n') p++;
@@ -385,7 +392,93 @@ Result<Obj> Document::parse_indirect_at(u64 off, i64 expect_num) {
         if (end > p && f.p[end - 1] == '\r') end--;
         len = end - p;
     }
+    if (crypt_.stm != Crypt::None && num != crypt_num_) {
+        std::lock_guard<std::mutex> lk(owner_mu_);
+        stream_owner_[p] = {num, u32(gen)};
+    }
     return st_.add_stream(o, p, len);
+}
+
+// Strings of an indirect object decrypted with its key (a new object; the stream data is done in stream_data).
+Obj Document::decrypt_strings(const Obj &o, i64 num, u32 gen, int depth) {
+    if (depth > 64) return o;
+    switch (o.kind) {
+    case Kind::String: {
+        auto sv = st_.str(o);
+        auto d = crypt_.decrypt(num, gen, crypt_.str, reinterpret_cast<const u8 *>(sv.data()), sv.size());
+        return st_.add_string(std::string_view(reinterpret_cast<const char *>(d.data()), d.size()));
+    }
+    case Kind::Array: {
+        std::vector<Obj> items(st_.array(o).begin(), st_.array(o).end());
+        for (Obj &e : items) e = decrypt_strings(e, num, gen, depth + 1);
+        return st_.add_array(items);
+    }
+    case Kind::Dict: {
+        std::vector<DictEntry> es(st_.dict(o).begin(), st_.dict(o).end());
+        for (DictEntry &e : es) e.val = decrypt_strings(e.val, num, gen, depth + 1);
+        return st_.add_dict(es);
+    }
+    default:
+        return o;
+    }
+}
+
+// The Standard security handler with the empty user password (RC4, V 1/2/4, and AESV2). Anything else is left
+// alone: the document then reads as if unencrypted.
+Result<bool> Document::setup_crypt() {
+    Obj er = st_.get(trailer_, n_Encrypt);
+    if (er.is(Kind::Null)) return true;
+    TRY(e, resolve(er));
+    if (!e.is(Kind::Dict)) return true;
+    if (er.is(Kind::Ref)) crypt_num_ = er.i;
+    auto name = [&](const Obj &d, const char *k) -> std::string {
+        auto v = get(d, st_.intern(k));
+        return v && v->is(Kind::Name) ? std::string(st_.name_str(v->a)) : std::string();
+    };
+    auto integer = [&](const Obj &d, const char *k, i64 dflt) -> i64 {
+        auto v = get(d, st_.intern(k));
+        return v && v->is(Kind::Int) ? v->i : dflt;
+    };
+    if (name(e, "Filter") != "Standard") return true;
+    const i64 V = integer(e, "V", 0), R = integer(e, "R", 2);
+    i64 len_bits = integer(e, "Length", 40);
+    Crypt::Method stm = Crypt::RC4, str = Crypt::RC4;
+    if (V == 4) {
+        auto cf = get(e, st_.intern("CF"));
+        auto method = [&](const std::string &f) -> Crypt::Method {
+            if (f.empty() || f == "Identity") return Crypt::None;
+            if (!cf || !cf->is(Kind::Dict)) return Crypt::None;
+            auto d = get(*cf, st_.intern(f));
+            if (!d || !d->is(Kind::Dict)) return Crypt::None;
+            const std::string m = name(*d, "CFM");
+            if (auto l = get(*d, st_.intern("Length")); l && l->is(Kind::Int)) len_bits = l->i <= 32 ? l->i * 8 : l->i;
+            return m == "AESV2" ? Crypt::AESV2 : m == "V2" ? Crypt::RC4 : Crypt::None;
+        };
+        stm = method(name(e, "StmF"));
+        str = method(name(e, "StrF"));
+        if (stm == Crypt::AESV2 || str == Crypt::AESV2) len_bits = 128;
+    } else if (V != 1 && V != 2) {
+        return true;  // AES-256 (V 5) and others: not handled
+    }
+    auto o = get(e, st_.intern("O"));
+    auto p = get(e, st_.intern("P"));
+    if (!o || !o->is(Kind::String) || !p || !p->is(Kind::Int)) return true;
+    std::string id0;
+    if (auto id = get(trailer_, st_.intern("ID")); id && id->is(Kind::Array) && id->a >= 1) {
+        auto f = resolve(st_.array(*id)[0]);
+        if (f && f->is(Kind::String)) id0 = std::string(st_.str(*f));
+    }
+    auto em = get(e, st_.intern("EncryptMetadata"));
+    crypt_.encrypt_metadata = !(em && em->is(Kind::Bool) && !em->i);
+    const size_t len = V == 1 ? 5 : size_t(std::clamp<i64>(len_bits / 8, 5, 16));
+    crypt_.key = standard_key(int(R), len, st_.str(*o), i32(p->i), id0, crypt_.encrypt_metadata);
+    crypt_.stm = stm;
+    crypt_.str = str;
+    // Objects read so far (the trailer's, the /Encrypt dictionary's) were parsed undecrypted: read them again.
+    for (size_t i = 0; i < state_.size(); i++)
+        if (state_[i] == 2 && i64(i) != crypt_num_) state_[i] = 0;
+    objstms_.clear();
+    return true;
 }
 
 Result<Obj> Document::resolve(const Obj &o) {
@@ -469,6 +562,7 @@ static u64 tcpu() { timespec ts; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts); re
 Result<bool> Document::decode_all_objstms(const std::function<void(unsigned, u64, const ObjStm &)> *visit, unsigned *nworkers) {
     if (nworkers) *nworkers = 1;
     if (bulk_decoded_) return true;
+    if (encrypted()) return true;  // object streams are read one by one through stream_data
     bulk_decoded_ = true;
     const bool trz = getenv("PARROCHA_TRAZA") != nullptr;
     auto clk = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
@@ -809,7 +903,21 @@ Result<std::vector<u8>> Document::stream_data(const Obj &so, u64 max_out, bool p
     if (max_out == 0) max_out = budget_.max_bytes;
     TRY(specs, filter_specs(so));
     const StreamInfo &si = st_.stream(so);
-    return decode_filters(file().sub(size_t(si.offset), size_t(si.length)), specs, max_out, partial);
+    Bytes raw = file().sub(size_t(si.offset), size_t(si.length));
+    if (crypt_.stm != Crypt::None) {
+        std::pair<i64, u32> owner{-1, 0};
+        {
+            std::lock_guard<std::mutex> lk(owner_mu_);
+            if (auto it = stream_owner_.find(si.offset); it != stream_owner_.end()) owner = it->second;
+        }
+        Obj ty = st_.get(so, n_Type);
+        const bool meta = ty.is(Kind::Name) && st_.name_str(ty.a) == "Metadata" && !crypt_.encrypt_metadata;
+        if (owner.first >= 0 && !(ty.is(Kind::Name) && ty.a == n_XRef) && !meta) {
+            auto d = crypt_.decrypt(owner.first, owner.second, crypt_.stm, raw.p, raw.n);
+            return decode_filters(Bytes{d.data(), d.size()}, specs, max_out, partial);
+        }
+    }
+    return decode_filters(raw, specs, max_out, partial);
 }
 
 std::shared_ptr<const std::vector<u8>> Document::stream_data_shared(const Obj &so) {

@@ -66,6 +66,9 @@ struct Canvas {
     // 13 Saturation, 14 Color, 15 Luminosity. Against the (opaque) canvas backdrop.
     int blend = 0;
     float img_alpha = 1;  // constant opacity applied by paint_image (fill alpha /ca)
+    // Knockout group (transparent canvases only): each fill or shader replaces what is under it in proportion
+    // to its shape (coverage), composited over the group's initial (transparent) backdrop, ISO 32000 §11.4.8.
+    bool knockout = false;
     void paint_shader(const SpanMask &m, const Shader &sh, float alpha, const SpanMask *clip);
     // dst = dst·(1 − α·cov·clip) + color·α·cov·clip.
     void paint(const SpanMask &m, const float color[3], float alpha, const SpanMask *clip);

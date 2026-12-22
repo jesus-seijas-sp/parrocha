@@ -11,6 +11,7 @@
 
 #include "../filter/inflate.hpp"
 #include "../syntax/lexer.hpp"
+#include "crypt.hpp"
 
 namespace parrocha {
 
@@ -100,6 +101,8 @@ public:
 
     // Statistics for the adapter / debugging.
     bool repaired() const { return repaired_; }
+    // Encrypted (Standard handler): stream bytes in the file are not the filter input, so raw fast paths step aside.
+    bool encrypted() const { return crypt_.stm != Crypt::None || crypt_.str != Crypt::None; }
     size_t xref_size() const { return xref_.size(); }
 
 private:
@@ -144,6 +147,13 @@ private:
     // dropped (not cached): the tree index reads them once, and keeping 4 M objects' bytes costs ~1 GB.
     struct ObjStm;
     Result<bool> decode_all_objstms(const std::function<void(unsigned, u64, const ObjStm &)> *visit = nullptr, unsigned *nworkers = nullptr);
+
+    Result<bool> setup_crypt();
+    Obj decrypt_strings(const Obj &o, i64 num, u32 gen, int depth);
+    Crypt crypt_;
+    i64 crypt_num_ = -1;  // the /Encrypt dictionary's object: never decrypted
+    std::mutex owner_mu_;
+    std::unordered_map<u64, std::pair<i64, u32>> stream_owner_;  // stream data offset -> (num, gen)
 
     MappedFile file_;
     Store st_;

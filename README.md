@@ -72,8 +72,9 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   streams are found with a byte map over the xref and decoded on demand; the page tree is walked through a
   compact index, so page 1,000,000 of a 2-million-page file opens in a fraction of a second.
 - **Filters**: an own inflate (table-driven, two interleaved decode chains, parallel decoding of large streams
-  split at block boundaries, release of consumed pages), CCITT G3/G4, baseline JPEG, LZW, ASCII85/hex, run-length,
-  PNG/TIFF predictors. Not yet: JBIG2, JPEG 2000, progressive JPEG.
+  split at block boundaries, release of consumed pages), CCITT G3/G4, baseline and progressive JPEG, LZW,
+  ASCII85/hex, run-length, PNG/TIFF predictors. Not yet: JBIG2, JPEG 2000. Standard security handler with the
+  empty user password (RC4 and AES-128, `/V` 1, 2 and 4).
 - **Content**: a pipelined lexer (chunks lexed in parallel, stitched in order; each run of numbers arrives with its
   operator as one token, already converted) feeds the interpreter, which
   records paths, text, images and shadings into display-list batches painted by a separate thread while parsing
@@ -83,12 +84,15 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   parallel row bands while the interpreter goes on (`PARROCHA_NOHAIRASYNC=1`). The result is identical either way.
 - **Rasteriser**: anti-aliased scan conversion into span masks, non-zero and even-odd, with clip intersection
   on spans; 8-bit RGBA compositing with all PDF blend modes (including over transparent backdrops, per
-  ISO 32000 §11.3.6), soft masks and transparency groups rendered as textures.
+  ISO 32000 §11.3.6), soft masks (with `/BC` and `/TR`) and transparency groups rendered as textures (knockout
+  groups replace instead of composite; a non-isolated group with a non-Normal blend inside is painted in place).
+  Image soft masks, stencil and colour-key masks; optional content with OCMD policies and visibility expressions;
+  text render modes 4-7 (text as clip); annotation appearances (`/AP /N`, placed by Algorithm 8.1).
   Consecutive fills of one colour paint together: where their coverages at a pixel add up to at most 1 they
   cannot overlap there, so their ink adds instead of compositing, and shapes that only touch leave no seam
   where their anti-aliased edges meet (`PARROCHA_NOSEAMLESS=1` composites each fill on its own).
 - **Fonts**: Type 1 (with its charstring interpreter), CFF/Type 1C, TrueType (with composite glyphs), Type 3,
-  and CID-keyed composite fonts.
+  and CID-keyed composite fonts (embedded CMaps with mixed-width codespaces, vertical writing).
 - **Functions and shadings**: PostScript (type 4) functions are compiled to a register program, with range
   analysis that moves integer-valued code to 32-bit integer lanes and SIMD kernels for the hot operators;
   long chains of `(c + a·b + k) mod p` with a small odd p run exactly in 16-bit Montgomery form;

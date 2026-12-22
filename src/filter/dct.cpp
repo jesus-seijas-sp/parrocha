@@ -196,6 +196,8 @@ struct Comp {
     size_t prows = 0;
     std::vector<u8> plane;
     i32 pred = 0;
+    std::vector<int16_t> coef;  // progressive: quantized coefficients per block (natural order), 64 per block
+    size_t bw = 0;          // progressive: blocks per row of `coef`
 };
 
 struct Jpeg {
@@ -209,6 +211,9 @@ struct Jpeg {
     bool frame = false, any_scan = false;
     u32 restart = 0;
     int adobe = -1;  // APP14 transform flag, -1 if absent
+    bool progressive = false;
+    int ss = 0, se = 63, ah = 0, al = 0;  // the current progressive scan
+    u32 eobrun = 0;
 
     Result<bool> sof(const u8 *s, size_t len, u64 max_out) {
         if (frame) return fail(Err::Corrupt, "JPEG has two frames");
@@ -242,6 +247,10 @@ struct Jpeg {
             c.stride = size_t(mcux) * size_t(c.h) * 8;
             c.prows = size_t(mcuy) * size_t(c.v) * 8;
             c.plane.assign(c.stride * c.prows, 128);
+            if (progressive) {
+                c.bw = c.stride / 8;
+                c.coef.assign(c.bw * (c.prows / 8) * 64, 0);
+            }
         }
         frame = true;
         return true;
@@ -310,6 +319,104 @@ struct Jpeg {
         return true;
     }
 
+    // Progressive: one block's part of the current scan (T.81 G.1.2), into its coefficients.
+    bool block_prog(BitIn &b, Comp &c, size_t bx, size_t by) {
+        if (by * 8 >= c.prows || bx * 8 >= c.stride) return true;
+        int16_t *co = c.coef.data() + (by * c.bw + bx) * 64;
+        if (ss == 0) {  // DC
+            if (ah == 0) {
+                int t = decode_sym(b, dc[c.td]);
+                if (t < 0 || t > 15) return false;
+                c.pred += t ? extend(b.bits(t), t) : 0;
+                if (c.pred > 65535 || c.pred < -65535) return false;
+                co[0] = int16_t(c.pred * (1 << al));
+            } else if (b.bits(1)) {
+                co[0] = int16_t(co[0] | (1 << al));
+            }
+            return true;
+        }
+        const Huff &ha = ac[c.ta];
+        if (ah == 0) {  // AC first
+            if (eobrun) { eobrun--; return true; }
+            for (int k = ss; k <= se;) {
+                int rs = decode_sym(b, ha);
+                if (rs < 0) return false;
+                int r = rs >> 4, sz = rs & 15;
+                if (sz == 0) {
+                    if (r < 15) {
+                        eobrun = (1u << r) - 1;
+                        if (r) eobrun += b.bits(r);
+                        break;
+                    }
+                    k += 16;
+                    continue;
+                }
+                k += r;
+                if (k > 63) return false;
+                co[kZigzag[k]] = int16_t(extend(b.bits(sz), sz) * (1 << al));
+                k++;
+            }
+            return true;
+        }
+        // AC refinement
+        const int bit = 1 << al;
+        auto refine = [&](int16_t *p) {
+            if (*p != 0 && b.bits(1) && (*p & bit) == 0) *p = int16_t(*p >= 0 ? *p + bit : *p - bit);
+        };
+        int k = ss;
+        if (eobrun) {
+            eobrun--;
+            for (; k <= se; k++) refine(&co[kZigzag[k]]);
+            return true;
+        }
+        while (k <= se) {
+            int rs = decode_sym(b, ha);
+            if (rs < 0) return false;
+            int r = rs >> 4, sz = rs & 15, val = 0;
+            if (sz == 0) {
+                if (r < 15) {
+                    eobrun = (1u << r) - 1;
+                    if (r) eobrun += b.bits(r);
+                    r = 64;  // refine the rest of this block
+                }
+            } else {
+                if (sz != 1) return false;
+                val = b.bits(1) ? bit : -bit;
+            }
+            while (k <= se) {
+                int16_t *p = &co[kZigzag[k++]];
+                if (*p != 0) refine(p);
+                else {
+                    if (r == 0) {
+                        if (val) *p = int16_t(val);
+                        break;
+                    }
+                    r--;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Progressive: dequantize and transform every block once all scans are in.
+    void finish_progressive() {
+        for (int i = 0; i < nc; i++) {
+            Comp &c = comp[i];
+            const u16 *qt = q[c.tq];
+            const size_t bh = c.prows / 8;
+            for (size_t by = 0; by < bh; by++)
+                for (size_t bx = 0; bx < c.bw; bx++) {
+                    const int16_t *co = c.coef.data() + (by * c.bw + bx) * 64;
+                    i32 v[64];
+                    for (int k = 0; k < 64; k++) {
+                        i64 r = i64(co[k]) * qt[k];
+                        v[k] = i32(r < -32767 ? -32767 : r > 32767 ? 32767 : r);
+                    }
+                    idct_block(v, c.plane.data() + by * 8 * c.stride + bx * 8, c.stride);
+                }
+        }
+    }
+
     // At a restart boundary: realign to the RSTn marker that should follow. false: none found.
     bool restart_sync(BitIn &b) {
         size_t p = b.pos;
@@ -344,7 +451,17 @@ struct Jpeg {
             Comp &c = comp[idx[i]];
             c.td = tables >> 4;
             c.ta = tables & 15;
-            if (c.td > 3 || c.ta > 3 || !dc[c.td].present || !ac[c.ta].present)
+            if (progressive) {
+                ss = s[1 + 2 * ns];
+                se = s[2 + 2 * ns];
+                ah = s[3 + 2 * ns] >> 4;
+                al = s[3 + 2 * ns] & 15;
+                if (ss > 63 || se > 63 || ss > se || al > 13 || (ss > 0 && ns != 1) || (ss == 0 && se != 0))
+                    return fail(Err::Corrupt, "bad progressive JPEG scan");
+                const bool need_dc = ss == 0 && ah == 0, need_ac = ss > 0;
+                if (c.td > 3 || c.ta > 3 || (need_dc && !dc[c.td].present) || (need_ac && !ac[c.ta].present))
+                    return fail(Err::Corrupt, "JPEG scan uses a missing Huffman table");
+            } else if (c.td > 3 || c.ta > 3 || !dc[c.td].present || !ac[c.ta].present)
                 return fail(Err::Corrupt, "JPEG scan uses a missing Huffman table");
             if (!qset[c.tq]) return fail(Err::Corrupt, "JPEG scan uses a missing quantization table");
             c.pred = 0;
@@ -354,6 +471,7 @@ struct Jpeg {
         if (ns > 1 && blocks_in_mcu > 10) return fail(Err::Corrupt, "JPEG MCU too large");
 
         BitIn b{in.p, in.n, pos};
+        eobrun = 0;
         size_t nx, ny;
         if (ns == 1) {
             const Comp &c = comp[idx[0]];
@@ -371,15 +489,17 @@ struct Jpeg {
                 if (restart && done && done % restart == 0) {
                     if (!restart_sync(b)) { ok = false; break; }
                     for (int i = 0; i < ns; i++) comp[idx[i]].pred = 0;
+                    eobrun = 0;
                 }
+                auto one = [&](Comp &c, size_t bx, size_t by) { return progressive ? block_prog(b, c, bx, by) : block(b, c, bx, by); };
                 if (ns == 1) {
-                    ok = block(b, comp[idx[0]], mx, my);
+                    ok = one(comp[idx[0]], mx, my);
                 } else {
                     for (int i = 0; i < ns && ok; i++) {
                         Comp &c = comp[idx[i]];
                         for (int v = 0; v < c.v && ok; v++)
                             for (int h = 0; h < c.h && ok; h++)
-                                ok = block(b, c, mx * size_t(c.h) + size_t(h), my * size_t(c.v) + size_t(v));
+                                ok = one(c, mx * size_t(c.h) + size_t(h), my * size_t(c.v) + size_t(v));
                     }
                 }
             }
@@ -480,7 +600,13 @@ Result<std::vector<u8>> dct_decode(Bytes in, u64 max_out, int *width, int *heigh
         pos += len;
         switch (m) {
         case 0xC0: case 0xC1: TRYV(j.sof(s, sl, max_out)); break;
-        case 0xC2: case 0xC6: case 0xCA: case 0xCE: return fail(Err::Unsupported, "progressive JPEG");
+        case 0xC2:
+            if (sl >= 6 && u64(s[1] << 8 | s[2]) * u64(s[3] << 8 | s[4]) * 2 * s[5] > max_out)  // coefficients
+                return fail(Err::Budget, "progressive JPEG exceeds the budget");
+            j.progressive = true;
+            TRYV(j.sof(s, sl, max_out));
+            break;
+        case 0xC6: case 0xCA: case 0xCE: return fail(Err::Unsupported, "hierarchical or arithmetic-coded progressive JPEG");
         case 0xC3: case 0xC5: case 0xC7: case 0xC9: case 0xCB: case 0xCD: case 0xCF:
             return fail(Err::Unsupported, "lossless, hierarchical or arithmetic-coded JPEG");
         case 0xC4: TRYV(j.dht(s, sl)); break;
@@ -503,6 +629,7 @@ Result<std::vector<u8>> dct_decode(Bytes in, u64 max_out, int *width, int *heigh
     }
     if (!j.frame) return fail(Err::Corrupt, "JPEG without a frame");
     if (!j.any_scan) return fail(Err::Corrupt, "JPEG without a scan");
+    if (j.progressive) j.finish_progressive();
 
     int nc = j.nc, W = j.W, H = j.H;
     bool transform;
