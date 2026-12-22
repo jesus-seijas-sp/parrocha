@@ -64,13 +64,13 @@ struct Node {
     double k = 0;  // Const value / Slot index
 };
 
-struct Item {  // parsed program element
-    enum Kind : u8 { Num, Word, If, IfElse } kind;
+struct Item {  // parsed program element (fields ordered for size: a large program has millions)
     double num = 0;
-    bool is_int = false;
     std::string_view word;
     u32 p1 = 0, p2 = 0;  // procedure indices
     u32 end = 0;         // source offset just after the item
+    enum Kind : u8 { Num, Word, If, IfElse } kind;
+    bool is_int = false;
 };
 
 struct Parsed {
@@ -764,8 +764,9 @@ int Type4::batch_hint() const {
     for (const auto &p : impl->programs)
         if (p.has_if) return LANES;
     static const int straight = getenv("PARROCHA_LANES") ? atoi(getenv("PARROCHA_LANES")) : 256;
-    // A long mod chain wants large batches (see chain_bounds); still several per row of a large shading.
-    static const int chained = getenv("PARROCHA_CHAINLANES") ? atoi(getenv("PARROCHA_CHAINLANES")) : 1024;
+    // A long mod chain wants batches as large as they come (see chain_bounds): its per-step overhead, paid once
+    // per batch, outweighs the coarser balance between threads.
+    static const int chained = getenv("PARROCHA_CHAINLANES") ? atoi(getenv("PARROCHA_CHAINLANES")) : LANES;
     for (const auto &p : impl->programs)
         if (p.exec_block > 0) return std::clamp(chained, 8, LANES);
     return std::clamp(straight, 8, LANES);
@@ -873,6 +874,7 @@ struct Gen {
         }
         for (u32 r : roots) last_at[r] = 0;
         for (u32 r : live_after) last_at[r] = 0;
+        code.reserve(code.size() + order.size());  // one instruction per node: no copies while growing
         for (size_t i = 0; i < order.size(); i++) {
             u32 n = order[i];
             const Node &nd = g.nodes[n];
@@ -1395,6 +1397,9 @@ Result<std::unique_ptr<Type4>> compile_type4(Bytes code, int nin, int nout, cons
     i++;
     if (code.n > 0xFFFFFFF0u) return fail(Err::Budget, "type 4: program too large");
     P.procs.emplace_back();  // the top level, parsed unit by unit below
+    // Room for every token up front (address space only: pages are touched as items arrive), so a program of
+    // millions of tokens is not copied, and its pages faulted in again, at each doubling.
+    P.procs[0].reserve(code.n / 3 + 16);
     auto fn = std::make_unique<Type4>();
     fn->impl = std::make_unique<Type4::Impl>();
     fn->nin = nin;
