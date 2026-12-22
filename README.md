@@ -155,6 +155,13 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   Large masks (clip intersections of 64k spans or more, soft masks of 64k pixels or more) are built on all cores
   in two passes, counting each row's spans and then writing them in place, instead of growing per-thread lists
   and joining them (`PARROCHA_NOPARMASK=1` builds intersections serially, `PARROCHA_SMASKSERIAL=1` soft masks).
+  A big path is walked in 16 row bands in parallel; in a band, four consecutive steep edges (under a pixel of x
+  per row) that share rows step through them together, at each row in path order, so every cell still takes its
+  additions in the same order (`PARROCHA_NOSTEEP4=1` walks them one by one). A dust candidate's union lines (see
+  the level-of-detail table) are prepared and followed in the same parallel loop as the walk, by threads with no
+  band left, before it is known whether the path is dust; if it is not they are dropped
+  (`PARROCHA_NOUNIONOVERLAP=1`: after the walk, only for dust). Its area and cell estimate are summed over
+  pieces in parallel (`PARROCHA_NOPAREST=1`) and its spans built in row bands. The result is identical either way.
   Forms and patterns too small to see are drawn once per size and reused.
 - **Memory**: on glibc the command-line tool keeps freed blocks in the heap (mmap threshold 32 MiB, trim
   threshold 1 GiB), so the canvases, textures and masks of one page reuse each other's pages instead of

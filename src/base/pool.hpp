@@ -84,6 +84,7 @@ private:
             void *b = ::operator new(64);
             sink = b;
             ::operator delete(b);
+            (void)sink;
         }
         u64_t seen = 0;
         for (;;) {
