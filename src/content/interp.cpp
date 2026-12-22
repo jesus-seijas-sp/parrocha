@@ -1991,6 +1991,24 @@ struct PatternCtx {
         bool ok = false;
         std::vector<double> phi;
     };
+    // A finer table (Interp::fine_prepare) for cells a few pixels across: the cell cut into r×r grid cells, each
+    // the exact mean of the content over it, as prefix sums along each row: fx[(j·(r+1) + i)·4 + c] is the
+    // integral over [0, i) grid cells of row j, per unit of height (premultiplied RGBA, in the node's units).
+    struct SampFine {
+        int r = 0;
+        double pix = 0;     // the device pixel (node units) it was built for
+        bool ok = false;
+        std::vector<float> fx;
+        // The table convolved with one pixel footprint (the device pixel's image in the node's space, sides e1
+        // and e2), on its own r×r grid: g[(j·r + i)·4 + c] is the mean over the footprint centred on grid point
+        // (i, j).
+        struct Conv {
+            double e1x, e1y, e2x, e2y, area;
+            int r;
+            std::vector<float> g;
+        };
+        std::vector<Conv> convs;
+    };
     struct SampNode {
         double bx0 = 0, by0 = 0, xs = 1, ys = 1;
         double ixs = 1, iys = 1;  // 1/xs, 1/ys (see cell_floor)
@@ -2001,16 +2019,20 @@ struct PatternCtx {
         std::array<float, 4> avg{0, 0, 0, 0};  // premultiplied mean of one cell
         int state = 0;        // 0 mean not computed, 1 computing, 2 done
         // Summed-area table of one cell for the box filter (Interp::samp_sat), built on first use.
-        struct SatSlot {
-            std::atomic<const SampSat *> p{nullptr};
-            SatSlot() = default;
-            SatSlot(SatSlot &&o) noexcept : p(o.p.load()) {}
-            SatSlot &operator=(SatSlot &&o) noexcept { p = o.p.load(); return *this; }
-        } sat;
+        template <class T> struct Slot {
+            std::atomic<const T *> p{nullptr};
+            Slot() = default;
+            Slot(Slot &&o) noexcept : p(o.p.load()) {}
+            Slot &operator=(Slot &&o) noexcept { p = o.p.load(); return *this; }
+        };
+        Slot<SampSat> sat;
+        Slot<SampFine> fine;  // and its fine table (Interp::fine_prepare), if any
     };
     std::unordered_map<u64, int> samp_idx;  // pattern stream → node (-1: outside the model)
     std::vector<SampNode> samp;
     std::mutex sat_mu;
+    std::mutex fine_mu;
+    std::vector<std::unique_ptr<SampFine>> fines;
     std::vector<std::unique_ptr<SampSat>> sats;
 };
 
@@ -3547,6 +3569,10 @@ private:
     // the vertices' heights (trapezoids), each cut into a few, every one taken as the box of its width at
     // mid-height (the same area).
     static void samp_sat_poly(const PatternCtx::SampNode &N, const PatternCtx::SampSat &T, const APoly &P, double acc[4]) {
+        sat_strips(N, P, samp_strips(), [&](double x0, double y0, double x1, double y1) { sat_box(N, T, x0, y0, x1, y1, acc); });
+    }
+    template <class Box>
+    static void sat_strips(const PatternCtx::SampNode &N, const APoly &P, int K, const Box &box) {
         const Rect b = P.box();
         if (!(b.y1 > b.y0)) return;
         // Keep the coordinates near the cell (whole periods do not change the content).
@@ -3555,7 +3581,6 @@ private:
         int ny = 0;
         for (int i = 0; i < P.n; i++) ys[ny++] = P.y[i];
         std::sort(ys, ys + ny);
-        const int K = samp_strips();
         for (int e = 0; e + 1 < ny; e++) {
           const double ea = ys[e], eb = ys[e + 1];
           if (!(eb > ea)) continue;
@@ -3571,7 +3596,7 @@ private:
                 xr = std::max(xr, x);
             }
             if (!(xr > xl)) continue;
-            sat_box(N, T, xl - ox, ya - oy, xr - ox, yb - oy, acc);
+            box(xl - ox, ya - oy, xr - ox, yb - oy);
           }
         }
     }
@@ -3586,6 +3611,476 @@ private:
             samp_sat_poly(N, *T, P, acc);
             return true;
         }
+        // Cells a few pixels across: from their fine table (samp_fine), when it was built at this scale.
+        if (const auto *F = fine_on_ ? N.fine.p.load(std::memory_order_acquire) : nullptr; F && F->ok && F->pix < 2 * pix && pix < 2 * F->pix) {
+            if (!fine_conv(N, *F, P, acc)) fine_poly(N, *F, P, acc);
+            return true;
+        }
+        return samp_area_cells(n, P, pix, depth, acc, budget);
+    }
+    // Fine tables: a cell between the sampler's level of detail and PARROCHA_SAMPFINE pixels across (default
+    // 20; 0: none) is integrated through an r×r table, r about PARROCHA_SAMPFINET (default 8) cells per pixel,
+    // each cell of it the exact box integral of the content (samp_area_cells, once per table cell) instead of
+    // cutting each pixel's footprint by the cell's ops and children. Built before a fill is shaded for the
+    // nodes that fill reaches at those sizes (fine_prepare), in parallel over the table's rows.
+    static double fine_px() {
+        static const double f = getenv("PARROCHA_SAMPFINE") ? atof(getenv("PARROCHA_SAMPFINE")) : 20;
+        return f;
+    }
+    // A node a fill reaches, at pixel `pix` (its units), a device pixel's sides being e1 and e2 in its space.
+    struct FineReq {
+        int n, depth;
+        double pix, e[4];
+        bool same(int k, const double f[4]) const {
+            const double tol = 1e-7 * (std::fabs(e[0]) + std::fabs(e[1]) + std::fabs(e[2]) + std::fabs(e[3]));
+            return k == n && std::fabs(f[0] - e[0]) <= tol && std::fabs(f[1] - e[1]) <= tol && std::fabs(f[2] - e[2]) <= tol &&
+                   std::fabs(f[3] - e[3]) <= tol;
+        }
+    };
+    // The nodes below n (n included) reached at sizes for a fine table, children first; J: device → n's space
+    // (linear part). Each (node, footprint) is visited once; at most 1024 visits.
+    void fine_nodes(int n, double pix, const Mat &J, int depth, std::vector<FineReq> &out, std::vector<FineReq> &seen) const {
+        const auto &N = pc_->samp[size_t(n)];
+        const double sz = std::max(N.xs, N.ys);
+        if (depth > 96 || !(sz >= samp_lod() * pix) || seen.size() >= 1024) return;
+        const Pt e1 = J.apply_vec({1, 0}), e2 = J.apply_vec({0, 1});
+        const FineReq q{n, depth, pix, {e1.x, e1.y, e2.x, e2.y}};
+        for (const auto &v : seen)
+            if (v.same(n, q.e)) return;
+        seen.push_back(q);
+        for (const auto &o : N.hot)
+            if (o.child >= 0) {
+                const auto &C = pc_->samp[size_t(o.child)];
+                Mat cj = J.then(C.inv);
+                cj.e = cj.f = 0;
+                fine_nodes(o.child, pix * C.inv_ex, cj, depth + 1, out, seen);
+            }
+        if (sz < fine_px() * pix) out.push_back(q);
+    }
+    // Builds the fine tables, and their convolutions with the fill's pixel footprints (up to 8 per table; other
+    // footprints go through fine_poly), that a fill from node n at pixel `pix` (n's units; inv: device → n's
+    // space) will read, before its shading. The tables of one depth are built together, deepest first (a table's
+    // cells read the finer tables below it), with the rows of all of them spread over the workers. A table built
+    // at another scale (beyond 2×) is rebuilt. True when the fill reaches some fine-table sized node and every
+    // such node has a usable table.
+    bool fine_prepare(int n, double pix, const Mat &inv) const {
+        if (!(fine_px() > samp_lod())) return false;
+        std::vector<FineReq> reqs, seen;
+        Mat J = inv;
+        J.e = J.f = 0;
+        fine_nodes(n, pix, J, 0, reqs, seen);
+        if (reqs.empty()) return false;
+        static const bool tr = getenv("PARROCHA_TRAZA") != nullptr;
+        static const double per_px = getenv("PARROCHA_SAMPFINET") ? std::max(1.0, atof(getenv("PARROCHA_SAMPFINET"))) : 8;
+        static const bool no_conv = getenv("PARROCHA_NOSAMPCONV") != nullptr;
+        // Grid points per pixel of the convolved tables (bilinear between them: at 4 the interpolation doubles the
+        // error on babel's zoom).
+        static const double conv_px = getenv("PARROCHA_SAMPCONVT") ? std::max(1.0, atof(getenv("PARROCHA_SAMPCONVT"))) : 8;
+        struct Job {
+            int k, depth;
+            double pix;
+            bool fresh;  // a new table (else the old one, with more footprints)
+            std::unique_ptr<PatternCtx::SampFine> t;
+            std::vector<const FineReq *> need;
+            std::vector<double> cellv;
+            // The cell cut along every rectangle edge into pieces of one op each (the topmost at the piece's
+            // centre; -1: none), when there are not too many: gx, gy the cuts, op[j·(gx.size() − 1) + i].
+            std::vector<double> gx, gy;
+            std::vector<int> op;
+        };
+        std::vector<Job> jobs;
+        for (const auto &rq : reqs) {
+            const int k = rq.n;
+            bool dup = false;
+            for (const auto &jb : jobs) dup |= jb.k == k;
+            if (dup) continue;
+            const auto &N = pc_->samp[size_t(k)];
+            const auto *old = N.fine.p.load(std::memory_order_acquire);
+            const bool reuse = old && old->pix < 2 * rq.pix && rq.pix < 2 * old->pix;
+            Job jb{k, rq.depth, rq.pix, !reuse, std::make_unique<PatternCtx::SampFine>(), {}, {}};
+            if (!no_conv)
+                for (const auto &q : reqs) {
+                    if (q.n != k) continue;
+                    bool have = false;
+                    if (reuse)
+                        for (const auto &c : old->convs) {
+                            const double ce[4] = {c.e1x, c.e1y, c.e2x, c.e2y};
+                            if (q.same(k, ce)) { have = true; break; }
+                        }
+                    if (!have) jb.need.push_back(&q);
+                }
+            if (reuse && (!old->ok || jb.need.empty())) continue;
+            if (reuse) {
+                *jb.t = *old;
+            } else {
+                jb.t->r = std::clamp(int(std::ceil(std::max(N.xs, N.ys) / rq.pix * per_px)), 8, 512);
+                jb.t->pix = rq.pix;
+                // The node's polygon ops and see-through children are left to the samples (as samp_area does).
+                jb.t->ok = true;
+                for (const auto &o : N.hot)
+                    if (o.kind == PatternCtx::SampHot::Poly || (o.child >= 0 && pc_->samp[size_t(o.child)].avg[3] < 0.99999f))
+                        jb.t->ok = false;
+            }
+            jobs.push_back(std::move(jb));
+        }
+        std::stable_sort(jobs.begin(), jobs.end(), [](const Job &a, const Job &b) { return a.depth > b.depth; });
+        for (size_t g0 = 0; g0 < jobs.size();) {
+            size_t g1 = g0;
+            while (g1 < jobs.size() && jobs[g1].depth == jobs[g0].depth) g1++;
+            const double t0 = now();
+            // The cells of the new tables: each the exact integral over it (samp_area_cells), a row per item.
+            std::vector<std::pair<size_t, int>> rows;
+            for (size_t q = g0; q < g1; q++)
+                if (jobs[q].fresh && jobs[q].t->ok) {
+                    const int R = jobs[q].t->r;
+                    jobs[q].cellv.assign(size_t(R) * R * 4, 0.0);
+                    for (int j = 0; j < R; j++) rows.push_back({q, j});
+                    fine_pieces(jobs[q].k, jobs[q].gx, jobs[q].gy, jobs[q].op);
+                    // The children's own tables first: built on first use under a lock, they would hold up the rows.
+                    for (const auto &o : pc_->samp[size_t(jobs[q].k)].hot)
+                        if (o.child >= 0) {
+                            const auto &C = pc_->samp[size_t(o.child)];
+                            if (!(std::max(C.xs, C.ys) >= samp_lod() * jobs[q].pix * C.inv_ex)) (void)samp_sat(o.child);
+                        }
+                }
+            std::vector<std::atomic<bool>> fail(jobs.size());
+            Pool::get().parallel_for(int(rows.size()), [&](int it) {
+                const auto [q, j] = rows[size_t(it)];
+                Job &jb = jobs[q];
+                const auto &N = pc_->samp[size_t(jb.k)];
+                const int R = jb.t->r;
+                const double gx = N.xs / R, gy = N.ys / R;
+                if (!jb.op.empty()) {
+                    if (!fine_row(jb.k, jb.pix, R, j, jb.gx, jb.gy, jb.op, &jb.cellv[size_t(j) * R * 4])) fail[q] = true;
+                    return;
+                }
+                for (int i = 0; i < R && !fail[q].load(std::memory_order_relaxed); i++) {
+                    APoly P;
+                    P.n = 4;
+                    const double x0 = N.bx0 + i * gx, x1 = N.bx0 + (i + 1) * gx, y0 = N.by0 + j * gy, y1 = N.by0 + (j + 1) * gy;
+                    P.x[0] = x0; P.y[0] = y0; P.x[1] = x1; P.y[1] = y0; P.x[2] = x1; P.y[2] = y1; P.x[3] = x0; P.y[3] = y1;
+                    int budget = 4096;
+                    apoly_over() = false;
+                    if (!samp_area_cells(jb.k, P, jb.pix, 0, &jb.cellv[(size_t(j) * R + size_t(i)) * 4], budget) || apoly_over())
+                        fail[q] = true;
+                }
+            });
+            for (size_t q = g0; q < g1; q++) {
+                Job &jb = jobs[q];
+                if (!jb.fresh || !jb.t->ok) continue;
+                if (fail[q].load()) { jb.t->ok = false; continue; }
+                // Prefix sums along each row in double, stored as float (a pixel's integral is a difference of
+                // nearby values).
+                const auto &N = pc_->samp[size_t(jb.k)];
+                const int R = jb.t->r;
+                const double igy = R / N.ys;
+                jb.t->fx.assign(size_t(R) * (R + 1) * 4, 0.f);
+                for (int jj = 0; jj < R; jj++) {
+                    double run[4] = {0, 0, 0, 0};
+                    float *f = &jb.t->fx[size_t(jj) * (R + 1) * 4];
+                    for (int ii = 0; ii < R; ii++)
+                        for (int c = 0; c < 4; c++) {
+                            run[c] += jb.cellv[(size_t(jj) * R + size_t(ii)) * 4 + size_t(c)] * igy;
+                            f[size_t(ii + 1) * 4 + size_t(c)] = float(run[c]);
+                        }
+                }
+                jb.cellv = {};
+            }
+            const double t1 = now();
+            // The convolutions: the footprint centred on each grid point, through the table (fine_poly).
+            std::vector<std::pair<size_t, int>> crows;  // (job, row), conv = the job's next ones in order
+            std::vector<std::pair<size_t, size_t>> cref;  // per item: job, conv index
+            for (size_t q = g0; q < g1; q++) {
+                Job &jb = jobs[q];
+                if (!jb.t->ok) continue;
+                for (const FineReq *rq : jb.need) {
+                    if (jb.t->convs.size() >= 8) break;
+                    PatternCtx::SampFine::Conv cv;
+                    cv.e1x = rq->e[0]; cv.e1y = rq->e[1]; cv.e2x = rq->e[2]; cv.e2y = rq->e[3];
+                    cv.area = std::fabs(cv.e1x * cv.e2y - cv.e1y * cv.e2x);
+                    if (!(cv.area > 0)) continue;
+                    const auto &N = pc_->samp[size_t(jb.k)];
+                    const int R = cv.r = std::clamp(int(std::ceil(std::max(N.xs, N.ys) / jb.pix * conv_px)), 4, 512);
+                    cv.g.assign(size_t(R) * R * 4, 0.f);
+                    jb.t->convs.push_back(std::move(cv));
+                    for (int j = 0; j < R; j++) { crows.push_back({q, j}); cref.push_back({q, jb.t->convs.size() - 1}); }
+                }
+            }
+            Pool::get().parallel_for(int(crows.size()), [&](int it) {
+                const auto [q, j] = crows[size_t(it)];
+                const Job &jb = jobs[q];
+                const PatternCtx::SampFine &T = *jb.t;
+                auto &cv = jb.t->convs[cref[size_t(it)].second];
+                const auto &N = pc_->samp[size_t(jb.k)];
+                const int R = cv.r;
+                const double gx = N.xs / R, gy = N.ys / R, hx = (cv.e1x + cv.e2x) / 2, hy = (cv.e1y + cv.e2y) / 2;
+                if (R == T.r) {  // on the table's own grid: the whole row at once
+                    APoly P;
+                    P.n = 4;
+                    P.x[0] = N.bx0 - hx; P.y[0] = N.by0 + j * gy - hy;
+                    P.x[1] = P.x[0] + cv.e1x; P.y[1] = P.y[0] + cv.e1y;
+                    P.x[2] = P.x[1] + cv.e2x; P.y[2] = P.y[1] + cv.e2y;
+                    P.x[3] = P.x[0] + cv.e2x; P.y[3] = P.y[0] + cv.e2y;
+                    fine_conv_row(N, T, P, cv.area, &cv.g[size_t(j) * R * 4]);
+                    return;
+                }
+                for (int i = 0; i < R; i++) {
+                    APoly P;
+                    P.n = 4;
+                    P.x[0] = N.bx0 + i * gx - hx; P.y[0] = N.by0 + j * gy - hy;
+                    P.x[1] = P.x[0] + cv.e1x; P.y[1] = P.y[0] + cv.e1y;
+                    P.x[2] = P.x[1] + cv.e2x; P.y[2] = P.y[1] + cv.e2y;
+                    P.x[3] = P.x[0] + cv.e2x; P.y[3] = P.y[0] + cv.e2y;
+                    double a[4] = {0, 0, 0, 0};
+                    fine_poly(N, T, P, a);
+                    for (int c = 0; c < 4; c++) cv.g[(size_t(j) * R + size_t(i)) * 4 + size_t(c)] = float(a[c] / cv.area);
+                }
+            });
+            if (tr)
+                fprintf(stderr, "pattern sampler: %zu fine tables at depth %d (%zu rows, %zu footprint rows), %.4fs + %.4fs\n", g1 - g0,
+                        jobs[g0].depth, rows.size(), crows.size(), t1 - t0, now() - t1);
+            std::lock_guard<std::mutex> lk(pc_->fine_mu);
+            for (size_t q = g0; q < g1; q++) {
+                pc_->samp[size_t(jobs[q].k)].fine.p.store(jobs[q].t.get(), std::memory_order_release);
+                pc_->fines.push_back(std::move(jobs[q].t));
+            }
+            g0 = g1;
+        }
+        for (const auto &rq : reqs) {
+            const auto *F = pc_->samp[size_t(rq.n)].fine.p.load(std::memory_order_acquire);
+            if (!(F && F->ok && F->pix < 2 * rq.pix && rq.pix < 2 * F->pix)) return false;
+        }
+        return true;
+    }
+    // The pieces of node n's cell for fine_row (see Job::op); op left empty when there would be over 65536 or
+    // the cell has polygon ops.
+    void fine_pieces(int n, std::vector<double> &gx, std::vector<double> &gy, std::vector<int> &op) const {
+        const auto &N = pc_->samp[size_t(n)];
+        const double X0 = N.bx0, Y0 = N.by0, X1 = N.bx0 + N.xs, Y1 = N.by0 + N.ys;
+        gx = {X0, X1};
+        gy = {Y0, Y1};
+        op.clear();
+        for (const auto &o : N.hot) {
+            if (o.kind == PatternCtx::SampHot::Poly) return;
+            const Rect *rs = o.kind == PatternCtx::SampHot::RectSet ? o.rects : &o.b;
+            const u32 nrs = o.kind == PatternCtx::SampHot::RectSet ? o.nrects : 1;
+            for (u32 r = 0; r < nrs; r++) {
+                gx.push_back(std::clamp(rs[r].x0, X0, X1)); gx.push_back(std::clamp(rs[r].x1, X0, X1));
+                gy.push_back(std::clamp(rs[r].y0, Y0, Y1)); gy.push_back(std::clamp(rs[r].y1, Y0, Y1));
+            }
+        }
+        std::sort(gx.begin(), gx.end()); gx.erase(std::unique(gx.begin(), gx.end()), gx.end());
+        std::sort(gy.begin(), gy.end()); gy.erase(std::unique(gy.begin(), gy.end()), gy.end());
+        if ((gx.size() - 1) * (gy.size() - 1) > 65536) return;
+        op.assign((gx.size() - 1) * (gy.size() - 1), -1);
+        for (size_t j = 0; j + 1 < gy.size(); j++)
+            for (size_t i = 0; i + 1 < gx.size(); i++) {
+                const double cx = (gx[i] + gx[i + 1]) / 2, cy = (gy[j] + gy[j + 1]) / 2;
+                int top = -1;
+                for (size_t k = N.hot.size(); k-- > 0 && top < 0;) {
+                    const auto &o = N.hot[k];
+                    const Rect *rs = o.kind == PatternCtx::SampHot::RectSet ? o.rects : &o.b;
+                    const u32 nrs = o.kind == PatternCtx::SampHot::RectSet ? o.nrects : 1;
+                    for (u32 r = 0; r < nrs; r++)
+                        if (cx >= rs[r].x0 && cx < rs[r].x1 && cy >= rs[r].y0 && cy < rs[r].y1) { top = int(k); break; }
+                }
+                op[j * (gx.size() - 1) + i] = top;
+            }
+    }
+    // Row j of node n's fine table (R×R grid cells, `out` its R cells): each grid cell's integral, piece by piece
+    // (the same integral samp_area_cells takes, without cutting polygons: a grid cell and a piece are boxes).
+    bool fine_row(int n, double pix, int R, int j, const std::vector<double> &gx, const std::vector<double> &gy,
+                  const std::vector<int> &op, double *out) const {
+        const auto &N = pc_->samp[size_t(n)];
+        const double cw = N.xs / R, ch = N.ys / R;
+        const double ty0 = N.by0 + j * ch, ty1 = N.by0 + (j + 1) * ch;
+        const size_t nx = gx.size() - 1;
+        size_t jj = size_t(std::upper_bound(gy.begin(), gy.end(), ty0) - gy.begin());
+        jj = jj > 0 ? jj - 1 : 0;
+        int budget = 1 << 20;
+        for (; jj + 1 < gy.size() && gy[jj] < ty1; jj++) {
+            const double y0 = std::max(ty0, gy[jj]), y1 = std::min(ty1, gy[jj + 1]);
+            if (!(y1 > y0)) continue;
+            for (size_t ii = 0; ii < nx; ii++) {
+                const int k = op[jj * nx + ii];
+                if (k < 0) continue;  // transparent
+                const auto &o = N.hot[size_t(k)];
+                const PatternCtx::SampNode *C = o.child >= 0 ? &pc_->samp[size_t(o.child)] : nullptr;
+                const double cpix = C ? pix * C->inv_ex : 0;
+                const bool mean = C && !(std::max(C->xs, C->ys) >= samp_cut() * cpix);
+                const int i0 = std::max(0, int(std::floor((gx[ii] - N.bx0) / cw))), i1 = std::min(R - 1, int(std::ceil((gx[ii + 1] - N.bx0) / cw)) - 1);
+                for (int i = i0; i <= i1; i++) {
+                    const double x0 = std::max(N.bx0 + i * cw, gx[ii]), x1 = std::min(N.bx0 + (i + 1) * cw, gx[ii + 1]);
+                    if (!(x1 > x0)) continue;
+                    const double a = (x1 - x0) * (y1 - y0);
+                    double *acc = out + size_t(i) * 4;
+                    if (!C) {
+                        for (int c = 0; c < 3; c++) acc[c] += double(o.col[c]) * a;
+                        acc[3] += a;
+                    } else if (mean) {
+                        for (int c = 0; c < 4; c++) acc[c] += double(C->avg[size_t(c)]) * a;
+                    } else {
+                        APoly cp;
+                        cp.n = 4;
+                        const Pt q[4] = {C->inv.apply({x0, y0}), C->inv.apply({x1, y0}), C->inv.apply({x1, y1}), C->inv.apply({x0, y1})};
+                        for (int v = 0; v < 4; v++) { cp.x[v] = q[v].x; cp.y[v] = q[v].y; }
+                        double ca[4] = {0, 0, 0, 0};
+                        apoly_over() = false;
+                        if (!samp_area(o.child, cp, cpix, 1, ca, budget) || apoly_over()) return false;
+                        const double dj = std::fabs(C->inv.det());
+                        for (int c = 0; c < 4; c++) acc[c] += ca[c] / dj;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    // A row of a convolved table on the table's own grid: out[i·4 + c] is the mean of the content over P moved i
+    // grid cells to the right (fine_poly's bands: moving P a whole grid cell along moves every band's ends by
+    // one entry of its row's prefix sums, so the row is a few running sums over the table's rows).
+    static void fine_conv_row(const PatternCtx::SampNode &N, const PatternCtx::SampFine &T, const APoly &P, double area, float *out) {
+        const int R = T.r;
+        const size_t RS = size_t(R + 1) * 4;
+        std::vector<double> acc(size_t(R) * 4, 0.0);
+        const Rect b = P.box();
+        if (!(b.y1 > b.y0)) return;
+        const double iR = 1.0 / R;
+        const double ox = std::floor((b.x0 - N.bx0) * N.ixs) * N.xs + N.bx0, oy = std::floor((b.y0 - N.by0) * N.iys) * N.ys + N.by0;
+        const double sx = N.ixs * R, sy = N.iys * R;
+        double px[APoly::CAP], py[APoly::CAP], ys[APoly::CAP];
+        for (int i = 0; i < P.n; i++) { px[i] = (P.x[i] - ox) * sx; ys[i] = py[i] = (P.y[i] - oy) * sy; }
+        std::sort(ys, ys + P.n);
+        const double hy = N.ys * iR;
+        // Adds w × F(row, u + i) to acc[i] for every i (F: the row's integral up to u grid cells, see fine_poly).
+        auto run = [&](const float *row, double u, double w) {
+            const double fu = std::floor(u);
+            const double t = u - fu;
+            const double kf = std::floor(fu * iR);
+            int k = int(kf), r = int(fu - kf * R);
+            const float *E = row + size_t(R) * 4;
+            for (int i = 0; i < R; i++) {
+                const float *a = row + size_t(r) * 4;
+                double *o = &acc[size_t(i) * 4];
+                for (int c = 0; c < 4; c++) o[c] += w * (k * double(E[c]) + (1 - t) * a[c] + t * a[4 + c]);
+                if (++r == R) { r = 0; k++; }
+            }
+        };
+        for (int e = 0; e + 1 < P.n; e++) {
+            const double ea = ys[e], eb = ys[e + 1];
+            if (!(eb > ea)) continue;
+            const double ym = (ea + eb) / 2;
+            double xl = 1e300, xr = -1e300, sl = 0, sr = 0;
+            for (int i = 0, j = P.n - 1; i < P.n; j = i++) {
+                const double y0 = py[j], y1 = py[i];
+                if ((y0 <= ym) == (y1 <= ym)) continue;
+                const double s = (px[i] - px[j]) / (y1 - y0), x = px[j] + (ym - y0) * s;
+                if (x < xl) { xl = x; sl = s; }
+                if (x > xr) { xr = x; sr = s; }
+            }
+            if (!(xr > xl)) continue;
+            for (double jj = std::floor(ea); jj < eb; jj++) {
+                const double ya = std::max(ea, jj), yb = std::min(eb, jj + 1), yc = (ya + yb) / 2 - ym;
+                const int row = jj >= 0 && jj < R ? int(jj) : int(jj - std::floor(jj * iR) * R);
+                const float *rp = T.fx.data() + size_t(row) * RS;
+                const double h = (yb - ya) * hy;
+                run(rp, xr + yc * sr, h);
+                run(rp, xl + yc * sl, -h);
+            }
+        }
+        for (size_t i = 0; i < size_t(R) * 4; i++) out[i] = float(acc[i] / area);
+    }
+    // A whole pixel footprint P (as pixel_area makes it, carried unclipped) whose shape has a convolved table:
+    // its mean, interpolated between the 4 nearest grid points, times its area. False otherwise.
+    static bool fine_conv(const PatternCtx::SampNode &N, const PatternCtx::SampFine &T, const APoly &P, double acc[4]) {
+        if (P.n != 4) return false;
+        const double d1x = P.x[1] - P.x[0], d1y = P.y[1] - P.y[0], d2x = P.x[3] - P.x[0], d2y = P.y[3] - P.y[0];
+        for (const auto &cv : T.convs) {
+            const double tol = 1e-6 * (std::fabs(cv.e1x) + std::fabs(cv.e1y) + std::fabs(cv.e2x) + std::fabs(cv.e2y));
+            if (!(std::fabs(d1x - cv.e1x) <= tol && std::fabs(d1y - cv.e1y) <= tol && std::fabs(d2x - cv.e2x) <= tol &&
+                  std::fabs(d2y - cv.e2y) <= tol && std::fabs(P.x[2] - P.x[0] - d1x - d2x) <= tol &&
+                  std::fabs(P.y[2] - P.y[0] - d1y - d2y) <= tol))
+                continue;
+            const int R = cv.r;
+            double u = ((P.x[0] + P.x[2]) / 2 - N.bx0) * N.ixs, v = ((P.y[0] + P.y[2]) / 2 - N.by0) * N.iys;
+            u = (u - std::floor(u)) * R;
+            v = (v - std::floor(v)) * R;
+            const int i0 = std::min(int(u), R - 1), j0 = std::min(int(v), R - 1);
+            const int i1 = i0 + 1 < R ? i0 + 1 : 0, j1 = j0 + 1 < R ? j0 + 1 : 0;
+            const float tu = float(u - i0), tv = float(v - j0);
+            const float *g = cv.g.data();
+            const float *a = g + (size_t(j0) * R + size_t(i0)) * 4, *b = g + (size_t(j0) * R + size_t(i1)) * 4;
+            const float *c = g + (size_t(j1) * R + size_t(i0)) * 4, *d = g + (size_t(j1) * R + size_t(i1)) * 4;
+            for (int k = 0; k < 4; k++) {
+                const float top = a[k] + tu * (b[k] - a[k]), bot = c[k] + tu * (d[k] - c[k]);
+                acc[k] += double(top + tv * (bot - top)) * cv.area;
+            }
+            return true;
+        }
+        return false;
+    }
+    // Colour × area of n's content over the convex polygon P (n's units) from its fine table: one band per row
+    // of the table that P crosses, each taken at its mid-height (its sides are straight, so its area is exact),
+    // integrated along the row from the row's prefix sums (linear inside a grid cell).
+    static void fine_poly(const PatternCtx::SampNode &N, const PatternCtx::SampFine &T, const APoly &P, double acc[4]) {
+        const Rect b = P.box();
+        if (!(b.y1 > b.y0)) return;
+        const int R = T.r;
+        const size_t RS = size_t(R + 1) * 4;
+        const double iR = 1.0 / R;
+        // In grid cells, from the corner of the cell nearest the polygon's (whole periods do not change the content).
+        const double ox = std::floor((b.x0 - N.bx0) * N.ixs) * N.xs + N.bx0, oy = std::floor((b.y0 - N.by0) * N.iys) * N.ys + N.by0;
+        const double sx = N.ixs * R, sy = N.iys * R;
+        double px[APoly::CAP], py[APoly::CAP], ys[APoly::CAP];
+        for (int i = 0; i < P.n; i++) { px[i] = (P.x[i] - ox) * sx; ys[i] = py[i] = (P.y[i] - oy) * sy; }
+        std::sort(ys, ys + P.n);
+        const float *fx = T.fx.data();
+        float o[4] = {0, 0, 0, 0};
+        // Adds w × the row's integral from the cell's left edge to u (grid cells, any number of periods along).
+        auto F = [&](const float *row, double u, float w) {
+            int i;
+            float t, kk = 0;
+            if (u >= 0 && u < R) {
+                i = int(u);
+                t = float(u - i);
+            } else {
+                const double k = std::floor(u * iR), r = u - k * R;
+                i = std::min(int(r), R - 1);
+                t = float(r - i);
+                kk = float(k) * w;
+            }
+            const float *a = row + size_t(i) * 4, *e = row + size_t(R) * 4;
+            for (int c = 0; c < 4; c++) o[c] += kk * e[c] + w * (a[c] + t * (a[4 + c] - a[c]));
+        };
+        const float hy = float(N.ys * iR);  // a grid row's height
+        // Between consecutive vertex heights the sides are two straight lines: each grid row there is one band,
+        // whose area is its width at mid-height times its height.
+        for (int e = 0; e + 1 < P.n; e++) {
+            const double ea = ys[e], eb = ys[e + 1];
+            if (!(eb > ea)) continue;
+            const double ym = (ea + eb) / 2;
+            double xl = 1e300, xr = -1e300, sl = 0, sr = 0;
+            for (int i = 0, j = P.n - 1; i < P.n; j = i++) {
+                const double y0 = py[j], y1 = py[i];
+                if ((y0 <= ym) == (y1 <= ym)) continue;
+                const double s = (px[i] - px[j]) / (y1 - y0), x = px[j] + (ym - y0) * s;
+                if (x < xl) { xl = x; sl = s; }
+                if (x > xr) { xr = x; sr = s; }
+            }
+            if (!(xr > xl)) continue;
+            for (double jj = std::floor(ea); jj < eb; jj++) {
+                const double ya = std::max(ea, jj), yb = std::min(eb, jj + 1), yc = (ya + yb) / 2 - ym;
+                const int row = jj >= 0 && jj < R ? int(jj) : int(jj - std::floor(jj * iR) * R);
+                const float *rp = fx + size_t(row) * RS;
+                const float h = float(yb - ya) * hy;
+                F(rp, xr + yc * sr, h);
+                F(rp, xl + yc * sl, -h);
+            }
+        }
+        for (int c = 0; c < 4; c++) acc[c] += o[c];
+    }
+    // samp_area by the cells P spans, cut by the ops of each.
+    bool samp_area_cells(int n, const APoly &P, double pix, int depth, double acc[4], int &budget) const {
+        const auto &N = pc_->samp[size_t(n)];
         const Rect pb = P.box();
         const double kx0 = std::floor((pb.x0 - N.bx0) / N.xs), kx1 = std::floor((pb.x1 - N.bx0) / N.xs);
         const double ky0 = std::floor((pb.y0 - N.by0) / N.ys), ky1 = std::floor((pb.y1 - N.by0) / N.ys);
@@ -3732,6 +4227,7 @@ private:
     std::unordered_map<u64, std::shared_ptr<Type4>> fn_cache_;
     PatternCtx own_pc_;
     PatternCtx *pc_;
+    bool fine_on_ = false;  // the fill being shaded reads the fine tables (paint_pattern)
     Mat pat_base_;  // pattern space parent: the page's default matrix, or the enclosing tile's
 
     struct PatInfo {
@@ -3999,7 +4495,12 @@ private:
             static const double area_px = getenv("PARROCHA_SAMPAREAPX") ? atof(getenv("PARROCHA_SAMPAREAPX")) : 16384;
             u64 fill_px = 0;
             for (const Span &sp : m.spans) fill_px += u64(sp.x1 - sp.x0);
-            const bool box_filter = area_on && (periodic || area_px <= 0 || double(fill_px) <= area_px);
+            bool box_filter = area_on && (periodic || area_px <= 0 || double(fill_px) <= area_px);
+            // Fine tables (fine_prepare) take the cost of the cells a few pixels across, most of the filter's: with
+            // them, the larger fills are box-filtered too. Only those read them (the others integrate exactly).
+            fine_on_ = area_on && !box_filter;  // (the tables read the finer ones below them as they are built)
+            if (fine_on_) fine_on_ = fine_prepare(sn, pix, inv);
+            if (fine_on_) box_filter = true;
             if (tr_samp && area_on)
                 fprintf(stderr, "pattern sampler: box filter %s (%s, %llu px)\n", box_filter ? "on" : "off",
                         periodic ? "periodic" : "not periodic", (unsigned long long)fill_px);
