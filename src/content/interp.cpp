@@ -3400,8 +3400,27 @@ private:
             const double pix = 1.0 / ex;  // a device pixel in pattern units
             static const bool no_uniform = getenv("PARROCHA_NOSAMPUNI") != nullptr;
             // Box filter of each pixel (samp_area) where the pattern allows it; PARROCHA_NOSAMPAREA=1: 16 samples.
-            static const bool box_filter = !no_uniform && getenv("PARROCHA_NOSAMPAREA") == nullptr;
+            static const bool area_on = !no_uniform && getenv("PARROCHA_NOSAMPAREA") == nullptr;
             static const bool tr_samp = getenv("PARROCHA_TRAZA") != nullptr;
+            static const bool no_period = getenv("PARROCHA_NOPATPERIOD") != nullptr;
+            const double spx = std::fabs(pi.m.a * pi.xstep), spy = std::fabs(pi.m.d * pi.ystep);
+            const double rpx = std::round(spx), rpy = std::round(spy);
+            int bx0 = cv_.w, bx1 = 0;
+            for (const Span &sp : m.spans) { bx0 = std::min(bx0, int(sp.x0)); bx1 = std::max(bx1, int(sp.x1)); }
+            const double area = double(std::max(0, bx1 - bx0)) * double(m.h);
+            const bool periodic = !no_period && pi.m.b == 0 && pi.m.c == 0 && rpx >= 4 && rpy >= 4 && rpx <= 4096 && rpy <= 4096 &&
+                std::fabs(spx - rpx) <= 1e-9 * rpx && std::fabs(spy - rpy) <= 1e-9 * rpy && rpx * rpy * 8 <= area;
+            // Speed first: the filter costs a few times the samples per pixel. A periodic fill shades one period of
+            // pixels (below), so there its cost is bounded; elsewhere it is kept for fills up to
+            // PARROCHA_SAMPAREAPX pixels (default 16384; 0: no limit) and larger ones take the 16 samples. The rule
+            // depends only on the fill's geometry: the output does not vary between runs.
+            static const double area_px = getenv("PARROCHA_SAMPAREAPX") ? atof(getenv("PARROCHA_SAMPAREAPX")) : 16384;
+            u64 fill_px = 0;
+            for (const Span &sp : m.spans) fill_px += u64(sp.x1 - sp.x0);
+            const bool box_filter = area_on && (periodic || area_px <= 0 || double(fill_px) <= area_px);
+            if (tr_samp && area_on)
+                fprintf(stderr, "pattern sampler: box filter %s (%s, %llu px)\n", box_filter ? "on" : "off",
+                        periodic ? "periodic" : "not periodic", (unsigned long long)fill_px);
             std::atomic<u64> uni_hits{0}, uni_miss{0};
             auto shader = [&, sn, pix](int y, int x0, int x1, float *out) {
 #ifdef __AVX2__
@@ -3488,14 +3507,7 @@ private:
             // positions themselves: they can differ from sampling each pixel only where rounding of the device ->
             // pattern transform would put a sample on the other side of an edge. PARROCHA_NOPATPERIOD=1 turns
             // it off.
-            static const bool no_period = getenv("PARROCHA_NOPATPERIOD") != nullptr;
-            const double spx = std::fabs(pi.m.a * pi.xstep), spy = std::fabs(pi.m.d * pi.ystep);
-            const double rpx = std::round(spx), rpy = std::round(spy);
-            int bx0 = cv_.w, bx1 = 0;
-            for (const Span &sp : m.spans) { bx0 = std::min(bx0, int(sp.x0)); bx1 = std::max(bx1, int(sp.x1)); }
-            const double area = double(std::max(0, bx1 - bx0)) * double(m.h);
-            if (!no_period && pi.m.b == 0 && pi.m.c == 0 && rpx >= 4 && rpy >= 4 && rpx <= 4096 && rpy <= 4096 &&
-                std::fabs(spx - rpx) <= 1e-9 * rpx && std::fabs(spy - rpy) <= 1e-9 * rpy && rpx * rpy * 8 <= area) {
+            if (periodic) {
                 const int px = int(rpx), py = int(rpy), X0 = bx0, Y0 = m.y0;
                 std::vector<float> tile(size_t(px) * size_t(py) * 4);
                 Pool::get().parallel_for(py, [&](int j) { shader(Y0 + j, X0, X0 + px, tile.data() + size_t(j) * size_t(px) * 4); });

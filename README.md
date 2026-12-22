@@ -129,8 +129,11 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   footprint. The footprint is cut by the cells and rectangles it crosses. Children larger than a quarter pixel
   (`PARROCHA_SAMPCUT`) are followed, and cells below the sampling level of detail are read from a 32×32
   summed-area table of the cell over 4 strips of each piece (`PARROCHA_SAMPSTRIPS`). On a deep nested zoom this
-  is about 4× closer to an exact render than the 16 point samples and costs 2–2.5× the pattern's time. Pixels
-  with polygon ops or see-through children keep the samples. `PARROCHA_NOSAMPAREA=1` turns the filter off
+  is about 4× closer to an exact render than the 16 point samples and costs 2–2.5× the pattern's time, so,
+  speed first, it is used where its cost is bounded: periodic fills (one period of pixels is shaded and
+  repeated) and fills of up to 16,384 pixels (`PARROCHA_SAMPAREAPX`; 0: every fill). Larger non-periodic fills,
+  such as a rotated far zoom, take the 16 samples. Pixels with polygon ops or see-through children keep the
+  samples. `PARROCHA_NOSAMPAREA=1` turns the filter off
   (the 16 samples, as before).
 - **Rasterisation**: a path whose every subpath is clear of the window (its box, or one of its edges' lines,
   keeps it over a pixel away), or all but one convex subpath that holds the whole window, gets its empty or full
