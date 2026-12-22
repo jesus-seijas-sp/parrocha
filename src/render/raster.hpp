@@ -49,6 +49,10 @@ struct SpanMask {
 constexpr float SOLID = 0.99995f;
 
 SpanMask rasterize(const Polys &p, Rule rule, int W, int H);
+// Non-zero coverage of a path of thousands of thin needles over window rows [y0, y0 + h) by the expected cover of
+// random overlaps, 1 − exp(−area), with the true union in the tiles where that model does not hold (needles.cpp).
+// False, leaving m alone, when the path is not such a path.
+bool needle_model(const Polys &p, int W, int y0, int h, SpanMask &m);
 SpanMask intersect(const SpanMask &a, const SpanMask &b);
 
 // Where a mask row's spans go (see build_mask). Merge: a span that touches the row's last one with the same
