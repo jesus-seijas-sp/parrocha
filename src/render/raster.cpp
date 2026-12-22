@@ -169,22 +169,17 @@ struct Acc {
 // seam. Where pieces do overlap, what is counted twice is measured, never assumed from the area. Lines in both
 // directions: a sliver lying along one direction, which its lines may miss, is crossed by those of the other.
 //
-// One direction per call, over the canvas rows [y0, y0 + H) of width W: rows (tr false) or columns (tr true, the
-// path with x and y swapped). Adds GU and GS, averaged over the lines, to gu_out/gs_out (H rows of W).
-void union_lines(const Polys &p, bool tr, int y0, int H, int W, float *gu_out, float *gs_out) {
+// Over the canvas rows [y0, y0 + H) of width W; writes GU and GS, averaged over the lines, to gu_out/gs_out (H rows
+// of W, the rows' share then the columns').
+void union_lines(const Polys &p, int y0, int H, int W, float *gu_out, float *gs_out) {
     static const int L = [] {
         const char *e = getenv("PARROCHA_UNIONLINES");
-        return e ? std::clamp(atoi(e), 1, 64) : 1;
+        int l = 1;  // a power of two up to 16 (a band is 16 lines)
+        while (e && l < 16 && 2 * l <= atoi(e)) l *= 2;
+        return l;
     }();
-    // Lines are rows 0..n-1 (line l at y = oy + (l + 0.5) / L), crossed over x in [0, w).
-    const int n = tr ? W : H, w = tr ? H : W;
-    const double oy = tr ? 0.0 : double(y0), ox = tr ? double(y0) : 0.0;
-    const i64 NL = i64(n) * L;
-    // Crossings as keys: the cell (1/2^fb px; one line's cells take at most 2 MiB), then one bit for the direction.
-    int wb = 1;
-    while ((i64(1) << wb) < i64(w)) wb++;
-    const int fb = std::max(2, std::min(8, 19 - wb));
-    const double fx = std::ldexp(1.0, fb);
+    const size_t NP = p.pts.size();
+    if (NP < 2 || p.starts.empty()) return;
     struct E {
         double x;   // x at line lf
         float dxl;  // its change per line (x is off by at most 1e-7 of the edge's run)
@@ -192,17 +187,47 @@ void union_lines(const Polys &p, bool tr, int y0, int H, int W, float *gu_out, f
         i32 ll : 31;
         u32 up : 1;  // direction bit
     };
-    // The edges that cross a line, in parallel chunks of the point list.
-    const size_t NP = p.pts.size();
-    if (NP < 2 || p.starts.empty()) return;
+    // One direction: the lines are rows 0..n-1 (line l at y = oy + (l + 0.5) / L) of the path, with x and y swapped
+    // for the columns (tr), crossed over x in [0, w).
+    struct Dir {
+        bool tr;
+        int n, w, fb, T, nb;
+        double oy, ox, fx;
+        i64 NL;
+        std::vector<E> sorted;  // the edges that cross a line, by first line
+        std::vector<i32> ends;  // sorted[i].ll, compact for the bands' scans
+        std::vector<u32> first;  // per line: the first edge in sorted that starts there
+        bool lanes32;
+    };
+    constexpr int BL = 16, TS = 6, TW = 1 << TS;  // a band is 16 lines; a tile, 64 px
     const int C = int(std::min<size_t>(64, NP / 8192 + 1));
-    std::vector<std::vector<E>> part(static_cast<size_t>(C));
-    {
+    auto prep = [&](Dir &D, bool tr) {
+        D.tr = tr;
+        D.n = tr ? W : H;
+        D.w = tr ? H : W;
+        D.oy = tr ? 0.0 : double(y0);
+        D.ox = tr ? double(y0) : 0.0;
+        D.NL = i64(D.n) * L;
+        // Crossings in cells of 1/2^fb px.
+        int wb = 1;
+        while ((i64(1) << wb) < i64(D.w)) wb++;
+        D.fb = std::max(2, std::min(8, 19 - wb));
+        D.fx = std::ldexp(1.0, D.fb);
+        D.T = (D.w + TW - 1) >> TS;
+        D.nb = (D.n + BL / L - 1) / (BL / L);
+        // The edges that cross a line, in parallel chunks of the point list, each with its count per first line;
+        // then sorted by first line (counting sort, in parallel by chunk: the same order as one pass).
+        const i64 NL = D.NL;
+        const double oy = D.oy, ox = D.ox;
+        std::vector<std::vector<E>> part(static_cast<size_t>(C));
+        std::vector<std::vector<u32>> cnt(static_cast<size_t>(C));
         std::atomic<int> nc{0};
         Pool::get().parallel_for(int(std::min<unsigned>(cpu_count(), unsigned(C))), [&](int) {
             for (int c; (c = nc.fetch_add(1)) < C;) {
                 const size_t i0 = NP * size_t(c) / size_t(C), i1 = NP * size_t(c + 1) / size_t(C);
                 std::vector<E> &v = part[size_t(c)];
+                std::vector<u32> &h = cnt[size_t(c)];
+                h.assign(size_t(NL), 0);
                 size_t s = size_t(std::upper_bound(p.starts.begin(), p.starts.end(), u32(i0)) - p.starts.begin());
                 s = s ? s - 1 : 0;
                 for (size_t i = i0; i < i1; i++) {
@@ -222,98 +247,203 @@ void union_lines(const Polys &p, bool tr, int y0, int H, int W, float *gu_out, f
                     const double dxdy = (hi.x - lo.x) / (hi.y - lo.y), y = oy + (lf + 0.5) / L;
                     // Swapping x and y reverses the orientation: undone, so both directions count windings alike.
                     v.push_back({lo.x + (y - lo.y) * dxdy, float(dxdy / L), i32(lf), i32(ll), (A.y < B.y) != tr ? 1u : 0u});
+                    h[size_t(lf)]++;
                 }
             }
         });
-    }
-    // By first line (counting sort), so a band takes on its edges as it walks down.
-    std::vector<u32> first(size_t(NL) + 1, 0);
-    for (const auto &v : part)
-        for (const E &e : v) first[size_t(e.lf) + 1]++;
-    for (i64 l = 0; l < NL; l++) first[size_t(l) + 1] += first[size_t(l)];
-    std::vector<E> sorted(first[size_t(NL)]);
-    std::vector<i32> ends(sorted.size());  // sorted[i].ll, compact for the bands' first scan
-    {
-        std::vector<u32> fp(first.begin(), first.end() - 1);
-        for (auto &v : part) {
-            for (const E &e : v) {
-                const u32 k = fp[size_t(e.lf)]++;
-                sorted[k] = e;
-                ends[k] = e.ll;
+        D.first.assign(size_t(NL) + 1, 0);
+        u32 at = 0;
+        for (i64 l = 0; l < NL; l++) {  // each chunk's offset per line, in place of its count
+            D.first[size_t(l)] = at;
+            for (int c = 0; c < C; c++) {
+                const u32 k = cnt[size_t(c)][size_t(l)];
+                cnt[size_t(c)][size_t(l)] = at;
+                at += k;
             }
-            std::vector<E>().swap(v);
         }
-    }
-    // Row bands in parallel. A pass takes R rows (at least 4 lines) from one walk over the active edges, which is
-    // what streams most memory; its crossings are listed per line, then added into one line's cells at a time.
-    const int nb = std::min(n, 64), R = std::max(1, 4 / L), RL = R * L;
+        D.first[size_t(NL)] = at;
+        D.sorted.resize(at);
+        D.ends.resize(at);
+        D.lanes32 = at < (u32(1) << 23);  // windings below 2^23: a pixel's 2^fb cells sum below 2^31
+        nc = 0;
+        Pool::get().parallel_for(int(std::min<unsigned>(cpu_count(), unsigned(C))), [&](int) {
+            for (int c; (c = nc.fetch_add(1)) < C;) {
+                std::vector<u32> &h = cnt[size_t(c)];
+                for (const E &e : part[size_t(c)]) {
+                    const u32 k = h[size_t(e.lf)]++;
+                    D.sorted[k] = e;
+                    D.ends[k] = e.ll;
+                }
+                std::vector<E>().swap(part[size_t(c)]);
+                std::vector<u32>().swap(h);
+            }
+        });
+    };
+    static const bool trace = getenv("PARROCHA_TRAZA") != nullptr;
+    auto t0 = std::chrono::steady_clock::now();
+    Dir dirs[2];
+    prep(dirs[0], false);
+    prep(dirs[1], true);
+    auto t1 = std::chrono::steady_clock::now();
+    // The columns' share, apart: rows and columns run at once, and the sum keeps the order rows + columns.
+    std::vector<float> vu(size_t(H) * size_t(W)), vs(size_t(H) * size_t(W));
+    // Bands of 16 lines (16/L rows or columns), both directions, in parallel; each band in tiles of 64 px from left
+    // to right. A band's edges are listed per tile their crossings fall in (x is monotone along an edge); then each
+    // tile's crossings go straight into the cells of the band's 16 lines (64 px: 1 MiB, in cache), which are summed
+    // from the left, each line's winding number carried into the next tile.
+    const int nt = dirs[0].nb + dirs[1].nb;
     std::atomic<int> next{0};
     Pool::get().parallel_for(int(std::min(cpu_count(), 32u)), [&](int) {
-        std::vector<u32> act;   // edges crossing the lines ahead (indices into sorted, increasing)
-        std::vector<u32> keys;  // RL lists of act.size() slots: an edge crosses a line once
-        u32 *kend[64];
-        std::vector<i32> grid(size_t(w) << fb, 0);  // one line: winding change per cell
-        std::vector<i64> gu(static_cast<size_t>(w)), gs(static_cast<size_t>(w));
-        const double wd = double(w), sc = 1.0 / (fx * L);
-        const u32 cmax = (u32(w) << fb) - 1;
-        for (int k; (k = next.fetch_add(1)) < nb;) {
-            const int ra = int(i64(n) * k / nb), rb = int(i64(n) * (k + 1) / nb);
-            const i64 la = i64(ra) * L;
-            act.clear();
-            for (u32 i = 0; i < first[size_t(la)]; i++)  // begun before the band, still running at its first line
-                if (ends[i] > la) act.push_back(i);
-            u32 nx = first[size_t(la)];
-            for (int r0 = ra; r0 < rb; r0 += R) {
-                const int r1 = std::min(rb, r0 + R);
-                const i64 l0 = i64(r0) * L, l1 = i64(r1) * L;
-                for (; nx < first[size_t(l1)]; nx++) act.push_back(nx);
-                const size_t cap = act.size();
-                if (keys.size() < cap * size_t(RL)) keys.resize(cap * size_t(RL));
-                for (int j = 0; j < RL; j++) kend[j] = keys.data() + size_t(j) * cap;
-                size_t na = 0;
-                for (size_t i = 0; i < act.size(); i++) {
-                    const u32 ei = act[i];
-                    const E e = sorted[ei];
-                    if (e.ll <= l0) continue;  // finished: dropped
-                    act[na++] = ei;
-                    const i64 a = std::max<i64>(e.lf, l0), b = std::min<i64>(e.ll, l1);
-                    for (i64 l = a; l < b; l++) {
-                        const double x = e.x + double(l - e.lf) * double(e.dxl);
-                        if (!(x < wd)) continue;  // right of the canvas: changes no visible pixel
-                        const u32 xi = x > 0 ? std::min(u32(x * fx), cmax) : 0u;  // left of it: from the start
-                        *kend[l - l0]++ = xi << 1 | e.up;
+        // Per tile: the band's edges crossing in it, as indices into sorted (4 bytes a visit: a copy of the edge
+        // would take hundreds of MB over the threads).
+        std::vector<std::vector<u32>> tl;
+        // Winding change per cell and line, the 16 lines of a cell side by side (64 bytes): a steep edge's crossings
+        // of the band fall in one or two cache lines, and the 16 lines are summed from the left together. Spare
+        // cells past the tile's end take what falls elsewhere; they rotate over 16, as adding into the one just
+        // written would wait on that store.
+        std::vector<i32> grid;
+        u32 spare = 0;
+        std::vector<i64> gu, gs;
+        alignas(32) i32 wc[BL];  // per line: the winding number at the tile's left edge
+        i64 wcl[BL];             // the same, without the 2^23 bound
+        size_t ro[BL];           // per line: its row's offset in gu/gs
+        const int m2 = 2 * std::min(dirs[0].nb, dirs[1].nb);
+        for (int k; (k = next.fetch_add(1)) < nt;) {
+            // The directions alternate, so both finish together.
+            const int di = k < m2 ? (k & 1) : (dirs[0].nb > dirs[1].nb ? 0 : 1), band = k < m2 ? k >> 1 : (k - m2) / 1 + m2 / 2;
+            const Dir &D = dirs[di];
+            const int n = D.n, w = D.w, fb = D.fb, T = D.T, B = BL / L;
+            const size_t tcells = size_t(TW) << fb;
+            const double fx = D.fx, wd = double(w), sc = 1.0 / (fx * L);
+            const u32 cmax = (u32(w) << fb) - 1;
+            const i32 icmax = i32(cmax);  // x < w keeps x·2^fb below 2^31: an i32 conversion gives the same cell
+            const i32 full = 1 << fb;
+            if (tl.size() < size_t(T)) tl.resize(size_t(T));
+            if (grid.size() < (tcells + 16) * BL) grid.assign((tcells + 16) * BL, 0);
+            if (gu.size() < size_t(B) * size_t(w)) {
+                gu.resize(size_t(B) * size_t(w));
+                gs.resize(size_t(B) * size_t(w));
+            }
+            // The cell of e's crossing of line l, or -1 right of the canvas (changes no visible pixel); left of it,
+            // the first cell.
+            auto cell = [&](const E &e, i64 l) -> i64 {
+                const double x = e.x + double(l - e.lf) * double(e.dxl);
+                if (!(x < wd)) return -1;
+                return x > 0 ? i64(std::min(u32(x * fx), cmax)) : 0;
+            };
+            const int ra = band * B, rb = std::min(n, ra + B);
+            const i64 la = i64(ra) * L, lb = i64(rb) * L;
+            const int nl = int(lb - la);
+            for (int t = 0; t < T; t++) tl[size_t(t)].clear();
+            for (u32 i = 0; i < D.first[size_t(lb)]; i++) {  // begun before the band's end, still running in it
+                if (D.ends[i] <= la) continue;
+                const E &e = D.sorted[i];
+                const i64 a = std::max<i64>(e.lf, la), b = std::min<i64>(e.ll, lb);
+                const i64 c0 = cell(e, a), c1 = cell(e, b - 1);
+                if (c0 < 0 && c1 < 0) continue;
+                const int t0 = c0 < 0 ? T - 1 : int(c0 >> (fb + TS)), t1 = c1 < 0 ? T - 1 : int(c1 >> (fb + TS));
+                for (int t = std::min(t0, t1); t <= std::max(t0, t1); t++) tl[size_t(t)].push_back(i);
+            }
+            std::fill(gu.begin(), gu.begin() + size_t(B) * size_t(w), 0);
+            std::fill(gs.begin(), gs.begin() + size_t(B) * size_t(w), 0);
+            std::fill(wc, wc + BL, 0);
+            std::fill(wcl, wcl + BL, 0);
+            for (int j = 0; j < BL; j++) ro[j] = size_t(std::min(j, nl - 1) / L) * size_t(w);
+            for (int t = 0; t < T; t++) {
+                const i32 itb = i32(i64(t) << (fb + TS)), ic = i32(tcells);
+                const double X0 = t == 0 ? -HUGE_VAL : double(t * TW), X1 = t == T - 1 ? HUGE_VAL : double((t + 1) * TW);
+                for (const u32 i : tl[size_t(t)]) {
+                    const E &f = D.sorted[i];
+                    const i64 fa = std::max<i64>(f.lf, la);
+                    const struct {
+                        double x;
+                        float dxl;
+                        i32 k0;       // the band's first line it crosses, minus lf
+                        i32 j0, cnt;  // that line within the band; how many lines it crosses
+                        i32 d;        // +1 or -1
+                    } e{f.x, f.dxl, i32(fa - f.lf), i32(fa - la), i32(std::min<i64>(f.ll, lb) - fa), f.up ? 1 : -1};
+                    i32 a = 0, b = e.cnt;  // of the edge's lines in the band
+                    if (std::fabs(double(e.dxl)) * double(b) > TW / 2) {
+                        // Crosses several tiles in the band: only the lines near this one (then checked exactly).
+                        double p0 = (X0 - e.x) / double(e.dxl) - e.k0, p1 = (X1 - e.x) / double(e.dxl) - e.k0;
+                        if (p0 > p1) std::swap(p0, p1);
+                        const double hi = double(b);
+                        a = i32(std::fmin(std::fmax(std::floor(p0) - 2, 0.0), hi));
+                        b = i32(std::fmax(std::fmin(std::ceil(p1) + 3, hi), 0.0));
+                        if (b <= a) continue;
                     }
+                    // All 16 lines of the band at once, branch-free (vectorises): the lines the edge does not cross
+                    // in this tile go to a spare cell.
+                    const i32 d = e.d, lo = e.j0 + a, hi = e.j0 + b, is = ic + i32(spare++ & 15);
+                    const i32 kq = e.k0 - e.j0;  // line la + q is line lf + kq + q
+                    const double ex = e.x, dx = double(e.dxl), lfx = fx, lwd = wd, lmax = double(icmax);
+                    alignas(32) i32 gi[BL], dd[BL];
+                    for (i32 q = 0; q < BL; q++) {
+                        const double x = ex + double(kq + q) * dx;
+                        const i32 c = i32(std::min(std::max(x * lfx, 0.0), lmax)) - itb;
+                        const bool ok = q >= lo && q < hi && x < lwd && u32(c) < u32(ic);
+                        gi[q] = (ok ? c : is) * BL + q;
+                        dd[q] = ok ? d : 0;
+                    }
+                    for (int q = 0; q < BL; q++) grid[size_t(gi[q])] += dd[q];
                 }
-                act.resize(na);
-                for (int r = r0; r < r1; r++) {
-                    std::fill(gu.begin(), gu.end(), 0);
-                    std::fill(gs.begin(), gs.end(), 0);
-                    for (int j = 0; j < L; j++) {
-                        const int jj = (r - r0) * L + j;
-                        for (const u32 *q = keys.data() + size_t(jj) * cap; q < kend[jj]; q++) grid[*q >> 1] += i32(*q & 1) * 2 - 1;
-                        i64 wn = 0;  // the winding number: the changes, summed from the left
-                        for (int px = 0; px < w; px++) {
-                            i32 *c = grid.data() + (size_t(px) << fb);
-                            i64 u = 0, g = 0;
-                            for (int q = 0; q < (1 << fb); q++) {
-                                wn += c[q];
-                                c[q] = 0;
-                                u += wn != 0;
-                                g += wn;
+                const int px0 = t * TW, px1 = std::min(w, px0 + TW);
+                for (int px = px0; px < px1; px++) {
+                    i32 *c = grid.data() + (size_t(px - px0) << fb) * BL;
+                    if (D.lanes32) {
+                        // The winding number of each line, summed from the left, 8 lines per vector.
+                        typedef i32 v8 __attribute__((vector_size(32)));
+                        constexpr int NV = BL / 8;
+                        v8 wv[NV], z[NV] = {}, g[NV] = {};
+                        std::memcpy(wv, wc, sizeof wv);
+                        for (int q = 0; q < full; q++, c += BL) {
+                            v8 a[NV];
+                            std::memcpy(a, c, sizeof a);
+                            std::memset(c, 0, sizeof a);
+                            for (int v = 0; v < NV; v++) {
+                                wv[v] += a[v];
+                                z[v] += (wv[v] == 0);  // -1 per cell at winding 0
+                                g[v] += wv[v];
                             }
-                            gu[size_t(px)] += u;
-                            gs[size_t(px)] += g;
                         }
-                    }
-                    for (int x = 0; x < w; x++) {
-                        const size_t o = tr ? size_t(x) * size_t(W) + size_t(r) : size_t(r) * size_t(W) + size_t(x);
-                        gu_out[o] += float(double(gu[size_t(x)]) * sc);
-                        gs_out[o] += float(double(gs[size_t(x)]) * sc);
+                        std::memcpy(wc, wv, sizeof wv);
+                        for (int j = 0; j < nl; j++) {
+                            gu[ro[j] + size_t(px)] += full + z[j / 8][j % 8];
+                            gs[ro[j] + size_t(px)] += g[j / 8][j % 8];
+                        }
+                    } else {
+                        i64 u[BL] = {}, g[BL] = {};
+                        for (int q = 0; q < full; q++, c += BL)
+                            for (int j = 0; j < BL; j++) {
+                                wcl[j] += c[j];
+                                c[j] = 0;
+                                u[j] += wcl[j] != 0;
+                                g[j] += wcl[j];
+                            }
+                        for (int j = 0; j < nl; j++) {
+                            gu[ro[j] + size_t(px)] += u[j];
+                            gs[ro[j] + size_t(px)] += g[j];
+                        }
                     }
                 }
             }
+            float *ou = D.tr ? vu.data() : gu_out, *os = D.tr ? vs.data() : gs_out;
+            for (int r = ra; r < rb; r++)
+                for (int x = 0; x < w; x++) {
+                    const size_t o = D.tr ? size_t(x) * size_t(W) + size_t(r) : size_t(r) * size_t(W) + size_t(x);
+                    const size_t q = size_t(r - ra) * size_t(w) + size_t(x);
+                    ou[o] = float(double(gu[q]) * sc);
+                    os[o] = float(double(gs[q]) * sc);
+                }
         }
     });
+    for (size_t i = 0; i < size_t(H) * size_t(W); i++) {
+        gu_out[i] += vu[i];
+        gs_out[i] += vs[i];
+    }
+    if (trace)
+        fprintf(stderr, "union lines: %zu + %zu edges, prepared in %.4fs, bands %.4fs\n", dirs[0].sorted.size(), dirs[1].sorted.size(),
+                std::chrono::duration<double>(t1 - t0).count(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count());
 }
 
 // The union's coverage from the exact signed area S and the line samples GU, GS (union_lines). Where the lines
@@ -485,8 +615,7 @@ SpanMask rasterize(const Polys &p, Rule rule, int W, int H) {
             auto t0 = std::chrono::steady_clock::now();
             ugu.assign(size_t(h) * size_t(W), 0.f);
             ugs.assign(size_t(h) * size_t(W), 0.f);
-            union_lines(p, false, y0, h, W, ugu.data(), ugs.data());
-            union_lines(p, true, y0, h, W, ugu.data(), ugs.data());
+            union_lines(p, y0, h, W, ugu.data(), ugs.data());
             if (trace)
                 fprintf(stderr, "dust path: %zu edges, %.1f px², %llu covered, %llu unit, %llu over; union lines %.4fs\n",
                         edges, abs_area, (unsigned long long)covered, (unsigned long long)unit, (unsigned long long)over,
