@@ -10,6 +10,7 @@
 #include "../src/func/type4.hpp"
 #include "../src/doc/document.hpp"
 #include "../src/filter/jpx.hpp"
+#include "../src/filter/jbig2.hpp"
 #include <random>
 #include <string>
 
@@ -820,6 +821,275 @@ static void jpx_tests() {
     CHECK(!jpx_decode(Bytes{}, 1 << 20));
 }
 
+// ---------------------------------------------------------------------------------------------- JBIG2
+
+// The MQ encoder of T.88 Annex E (E.2), used to build arithmetic coded test streams.
+struct MqEnc {
+    struct Q { u16 qe; u8 nmps, nlps, sw; };
+    static const Q *table() {
+        static const Q t[47] = {
+            {0x5601, 1, 1, 1},   {0x3401, 2, 6, 0},   {0x1801, 3, 9, 0},   {0x0AC1, 4, 12, 0},  {0x0521, 5, 29, 0},
+            {0x0221, 38, 33, 0}, {0x5601, 7, 6, 1},   {0x5401, 8, 14, 0},  {0x4801, 9, 14, 0},  {0x3801, 10, 14, 0},
+            {0x3001, 11, 17, 0}, {0x2401, 12, 18, 0}, {0x1C01, 13, 20, 0}, {0x1601, 29, 21, 0}, {0x5601, 15, 14, 1},
+            {0x5401, 16, 14, 0}, {0x5101, 17, 15, 0}, {0x4801, 18, 16, 0}, {0x3801, 19, 17, 0}, {0x3401, 20, 18, 0},
+            {0x3001, 21, 19, 0}, {0x2801, 22, 19, 0}, {0x2401, 23, 20, 0}, {0x2201, 24, 21, 0}, {0x1C01, 25, 22, 0},
+            {0x1801, 26, 23, 0}, {0x1601, 27, 24, 0}, {0x1401, 28, 25, 0}, {0x1201, 29, 26, 0}, {0x1101, 30, 27, 0},
+            {0x0AC1, 31, 28, 0}, {0x09C1, 32, 29, 0}, {0x08A1, 33, 30, 0}, {0x0521, 34, 31, 0}, {0x0441, 35, 32, 0},
+            {0x02A1, 36, 33, 0}, {0x0221, 37, 34, 0}, {0x0141, 38, 35, 0}, {0x0111, 39, 36, 0}, {0x0085, 40, 37, 0},
+            {0x0049, 41, 38, 0}, {0x0025, 42, 39, 0}, {0x0015, 43, 40, 0}, {0x0009, 44, 41, 0}, {0x0005, 45, 42, 0},
+            {0x0001, 45, 43, 0}, {0x5601, 46, 46, 0},
+        };
+        return t;
+    }
+    std::vector<u8> out{0};  // out[0] stands for the byte before the first (BPST - 1)
+    u32 a = 0x8000, c = 0;
+    int ct = 12;
+    std::vector<u8> idx, mps;
+    explicit MqEnc(size_t nctx) : idx(nctx, 0), mps(nctx, 0) {}
+    void byteout() {
+        u8 &b = out.back();
+        if (b == 0xFF) {
+            out.push_back(u8(c >> 20));
+            c &= 0xFFFFF;
+            ct = 7;
+        } else if (c < 0x8000000) {
+            out.push_back(u8(c >> 19));
+            c &= 0x7FFFF;
+            ct = 8;
+        } else {
+            b++;
+            if (b == 0xFF) {
+                c &= 0x7FFFFFF;
+                out.push_back(u8(c >> 20));
+                c &= 0xFFFFF;
+                ct = 7;
+            } else {
+                out.push_back(u8(c >> 19));
+                c &= 0x7FFFF;
+                ct = 8;
+            }
+        }
+    }
+    void renorm() {
+        do {
+            a <<= 1;
+            c <<= 1;
+            if (--ct == 0) byteout();
+        } while (!(a & 0x8000));
+    }
+    void encode(size_t cx, int d) {
+        const Q &q = table()[idx[cx]];
+        if (d == mps[cx]) {
+            a -= q.qe;
+            if (!(a & 0x8000)) {
+                if (a < q.qe) a = q.qe;
+                else c += q.qe;
+                idx[cx] = q.nmps;
+                renorm();
+            } else {
+                c += q.qe;
+            }
+        } else {
+            a -= q.qe;
+            if (a < q.qe) c += q.qe;
+            else a = q.qe;
+            if (q.sw) mps[cx] = u8(1 - mps[cx]);
+            idx[cx] = q.nlps;
+            renorm();
+        }
+    }
+    std::vector<u8> finish() {
+        const u32 t = c + a;
+        c |= 0xFFFF;
+        if (c >= t) c -= 0x8000;
+        c <<= ct;
+        byteout();
+        c <<= ct;
+        byteout();
+        if (out.back() != 0xFF) out.push_back(0xFF);
+        out.push_back(0xAC);
+        return std::vector<u8>(out.begin() + 1, out.end());
+    }
+};
+
+static void put32(std::vector<u8> &v, u32 x) {
+    for (int s = 24; s >= 0; s -= 8) v.push_back(u8(x >> s));
+}
+
+// A segment header (T.88 7.2) with no referred-to segments and a one-byte page association, then the data.
+static void segment(std::vector<u8> &v, u32 num, u8 type, u32 page, const std::vector<u8> &data) {
+    put32(v, num);
+    v.push_back(type);
+    v.push_back(0);
+    v.push_back(u8(page));
+    put32(v, u32(data.size()));
+    v.insert(v.end(), data.begin(), data.end());
+}
+
+static std::vector<u8> page_info(u32 w, u32 h, u8 flags = 0) {
+    std::vector<u8> d;
+    put32(d, w);
+    put32(d, h);
+    put32(d, 0);
+    put32(d, 0);
+    d.push_back(flags);
+    d.push_back(0);
+    d.push_back(0);
+    return d;
+}
+
+static std::vector<u8> region_info(u32 w, u32 h, u32 x, u32 y, u8 op) {
+    std::vector<u8> d;
+    put32(d, w);
+    put32(d, h);
+    put32(d, x);
+    put32(d, y);
+    d.push_back(op);
+    return d;
+}
+
+static int jbig2_px(const std::vector<u8> &out, int w, int x, int y) {  // 1 = black (PDF sample 0)
+    return ((out[size_t(y) * size_t((w + 7) / 8) + size_t(x >> 3)] >> (7 - (x & 7))) & 1) ^ 1;
+}
+
+static void jbig2_tests() {
+    // The MQ coder test sequence of T.88 H.2: 256 decisions in one context.
+    {
+        const std::vector<u8> bits = hex("00020051000000c00352872aaaaaaaaa82c02000fcd79ef6bf7fed904f46a3bf");
+        const std::vector<u8> want = hex("84c73bfce1a1430402200000410dbb86f4317fff88ff37471adb6adfffac");
+        MqEnc e(1);
+        for (int i = 0; i < 256; i++) e.encode(0, (bits[size_t(i >> 3)] >> (7 - (i & 7))) & 1);
+        CHECK(e.finish() == want);
+    }
+    // The test data stream of T.88 H.1 (a JBIG2 file, sequential organisation, three pages). Pages 1 (Huffman
+    // and MMR: symbol dictionary, text region, pattern dictionary, halftone and generic regions) and 2 (the same
+    // with arithmetic coding) give the same 64 x 56 page; page 3 (refinement and aggregate symbol coding) is 37 x 8.
+    const std::vector<u8> h1 = hex(
+        "974a42320d0a1a0a0100000003000000000001000000001800010000000100000001e9cbf40026af04bff0782fe000400000000130000100"
+        "00001300000040000000380000000000000000010000000000020001010000001c00010000000200000002e5cdf80079e0841081f0821086"
+        "1079f000800000000307420002010000003100000025000000080000000400000001000c0900100000000501100000000000000000000000"
+        "000000000c4007087041d0000000042700010000002c000000360000002c000000040000000b000126a071cea7ffffffffffffffffffffff"
+        "fffffffffffffffff8f0000000051001010000002d0104040000000f20d184611845f2f97c8f11c39e45f2f97d42850aaa84622feeec4462"
+        "22352a0a83b9dcee77800000000617200501000000570000002000000024000000100000000f000100000008000000090000000000000000"
+        "04000000aaaaaaaa8008008036d5556b5ad40040042ee952d2d2d28aa54a00200223e09524b4928a4a925492d24a292a4940040040000000"
+        "0731000100000000000000083000020000001300000040000000380000000000000000010000000000090001020000001b080002ff000000"
+        "02000000024fe78c200e1dc7cf0111c4b26fffac0000000a07400009020000001f00000025000000080000000400000001000c0800000005"
+        "8d6e5a124085ffac0000000b27000200000023000000360000002c000000040000000b000803fffdff02fefefe04eeed87fbcb2bffac0000"
+        "000c1001020000001c0604040000000f90716b6d99a7aa497df2e5481fdc68bc6e40bbffac0000000d17200c020000003e00000020000000"
+        "24000000100000000f0002000000080000000900000000000000000400000087cb821e66a414eb3c4a15faccd6f3b16f4cedbfa7bfffac00"
+        "00000e310002000000000000000f30000300000013000000250000000800000000000000000100000000001000010000000016080002ff00"
+        "000001000000014fe78d681b142f3fffac000000110021100300000020080202ffffffffff00000003000000024fe9d7d590c3b526a7fb6d"
+        "14983fffac00000012072011030000002500000025000000080000000000000000008c1200000004a95c8bf4c37d966a28e5768fffac0000"
+        "0013310003000000000000001433000000000000");
+    const Bytes hb{h1.data(), h1.size()};
+    int w1 = 0, hh1 = 0, w2 = 0, hh2 = 0, w3 = 0, hh3 = 0;
+    auto p1 = jbig2_decode(hb, {}, 1 << 20, &w1, &hh1, 1, true);
+    auto p2 = jbig2_decode(hb, {}, 1 << 20, &w2, &hh2, 2, true);
+    auto p3 = jbig2_decode(hb, {}, 1 << 20, &w3, &hh3, 3, true);
+    CHECK(p1 && p2 && p3 && w1 == 64 && hh1 == 56 && w2 == 64 && hh2 == 56 && w3 == 37 && hh3 == 8);
+    CHECK(p1 && p2 && *p1 == *p2);
+    if (p1 && p3) {
+        int black1 = 0, black3 = 0;
+        for (int y = 0; y < 56; y++)
+            for (int x = 0; x < 64; x++) black1 += jbig2_px(*p1, 64, x, y);
+        for (int y = 0; y < 8; y++)
+            for (int x = 0; x < 37; x++) black3 += jbig2_px(*p3, 37, x, y);
+        // The text "Cabac" line of page 3 equals the text region drawn on page 1 at (4, 1).
+        bool same = true;
+        for (int y = 0; y < 8; y++)
+            for (int x = 0; x < 37; x++) same = same && jbig2_px(*p3, 37, x, y) == jbig2_px(*p1, 64, x + 4, y + 1);
+        CHECK(same && black3 > 50 && black1 > black3);
+        CHECK(jbig2_px(*p1, 64, 4, 11) == 1 && jbig2_px(*p1, 64, 0, 0) == 0);  // the frame of the generic region
+    }
+    // A PDF stream may not start with the file header.
+    CHECK(!jbig2_decode(hb, {}, 1 << 20));
+
+    // A generic region with arithmetic coding (template 0, nominal AT pixels, TPGDON), drawn with XOR onto a page
+    // whose default pixel is black.
+    auto pic = [](int x, int y) { return int(((x * 7 + y * 3) % 11 < 4) || (x - 20) * (x - 20) + (y - 12) * (y - 12) < 60); };
+    const int gw = 45, gh = 27;
+    {
+        MqEnc e(1 << 16);
+        auto get = [&](int x, int y) { return x < 0 || y < 0 || x >= gw ? 0 : pic(x, y); };
+        int ltp = 0;
+        for (int y = 0; y < gh; y++) {
+            bool same = true;
+            for (int x = 0; x < gw; x++) same = same && get(x, y) == (y ? get(x, y - 1) : 0);
+            e.encode(0x9B25, int(same) ^ ltp);
+            ltp = int(same);
+            if (same) continue;
+            for (int x = 0; x < gw; x++) {
+                u32 cx = 0;
+                for (int k = -2; k <= 2; k++) cx = cx << 1 | u32(get(x + k, y - 2));
+                for (int k = -3; k <= 3; k++) cx = cx << 1 | u32(get(x + k, y - 1));
+                for (int k = -4; k <= -1; k++) cx = cx << 1 | u32(get(x + k, y));
+                e.encode(cx, get(x, y));
+            }
+        }
+        std::vector<u8> gd = region_info(gw, gh, 3, 2, 2);
+        gd.push_back(0x08);  // arithmetic, template 0, TPGDON
+        for (int v : {3, -1, -3, -1, 2, -2, -2, -2}) gd.push_back(u8(v));
+        const std::vector<u8> code = e.finish();
+        gd.insert(gd.end(), code.begin(), code.end());
+        std::vector<u8> s;
+        segment(s, 0, 48, 1, page_info(50, 30, 0x04));
+        segment(s, 1, 38, 1, gd);
+        int w = 0, h = 0;
+        auto r = jbig2_decode(Bytes{s.data(), s.size()}, {}, 1 << 16, &w, &h);
+        bool ok = r && w == 50 && h == 30;
+        for (int y = 0; ok && y < 30; y++)
+            for (int x = 0; x < 50; x++) {
+                const bool in = x >= 3 && y >= 2 && x < 3 + gw && y < 2 + gh;
+                ok = ok && jbig2_px(*r, 50, x, y) == (in ? 1 - pic(x - 3, y - 2) : 1);
+            }
+        CHECK(ok);
+        // A truncated or bit-flipped stream decodes to something, or to an error, never past its bounds.
+        for (size_t n = 0; n < s.size(); n++) (void)jbig2_decode(Bytes{s.data(), n}, {}, 1 << 16);
+        std::mt19937 rng(7);
+        for (int i = 0; i < 400; i++) {
+            std::vector<u8> m = s;
+            for (int k = 0; k < 3; k++) m[rng() % m.size()] ^= u8(1 << (rng() % 8));
+            (void)jbig2_decode(Bytes{m.data(), m.size()}, {}, 1 << 16);
+        }
+        // An immediate generic region of unknown length (7.2.7) whose data is cut short of its row count field.
+        for (size_t extra = 0; extra < 8; extra++) {
+            std::vector<u8> u;
+            segment(u, 0, 48, 1, page_info(50, 30));
+            const size_t head = u.size();
+            segment(u, 1, 38, 1, std::vector<u8>(gd.begin(), gd.begin() + 26 + extra));
+            for (size_t k = head + 7; k < head + 11; k++) u[k] = 0xFF;  // data length 0xffffffff
+            (void)jbig2_decode(Bytes{u.data(), u.size()}, {}, 1 << 16);
+        }
+        // The page needs 50 x 30 bits: over the budget, an error.
+        CHECK(!jbig2_decode(Bytes{s.data(), s.size()}, {}, 100));
+    }
+    // A generic region with MMR coding, 8 x 2: pixels 2-5 of both rows black.
+    // Row 1: horizontal mode (001, white 2 = 0111, black 4 = 011), V0 (1); row 2: V0 V0 V0. Then an EOFB.
+    {
+        std::vector<u8> gd = region_info(8, 2, 0, 0, 4);
+        gd.push_back(0x01);
+        for (u8 b : hex("2efc00100100")) gd.push_back(b);
+        std::vector<u8> s;
+        segment(s, 0, 48, 1, page_info(8, 2));
+        segment(s, 1, 38, 1, gd);
+        auto r = jbig2_decode(Bytes{s.data(), s.size()}, {}, 1 << 10);
+        CHECK(r && r->size() == 2 && (*r)[0] == 0xC3 && (*r)[1] == 0xC3);
+    }
+    // Truncations and bit flips of the H.1 stream (all three pages).
+    {
+        for (size_t n = 0; n < h1.size(); n += 3)
+            for (u32 pg = 1; pg <= 3; pg++) (void)jbig2_decode(Bytes{h1.data(), n}, {}, 1 << 20, nullptr, nullptr, pg, true);
+        std::mt19937 rng(11);
+        for (int i = 0; i < 1500; i++) {
+            std::vector<u8> m = h1;
+            const int flips = 1 + int(rng() % 4);
+            for (int k = 0; k < flips; k++) m[rng() % m.size()] ^= u8(1 << (rng() % 8));
+            (void)jbig2_decode(Bytes{m.data(), m.size()}, {}, 1 << 20, nullptr, nullptr, 1 + u32(i % 3), true);
+        }
+        CHECK(true);
+    }
+}
+
 int main() {
     type4_mod_chain();
     type4_mod_chain_mixed();
@@ -836,6 +1106,7 @@ int main() {
     png_stream();
     tree_scanners();
     jpx_tests();
+    jbig2_tests();
     printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
     return failures;
 }

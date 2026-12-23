@@ -301,7 +301,7 @@ struct Decoder {
 
 }  // namespace
 
-Result<std::vector<u8>> ccitt_decode(Bytes in, const CcittParams &p, u64 max_out) {
+Result<std::vector<u8>> ccitt_decode(Bytes in, const CcittParams &p, u64 max_out, size_t *bits_used) {
     if (!tables().ok) return fail(Err::Corrupt, "CCITT code tables are not prefix-free");
     if (p.columns < 1 || p.columns > (1 << 24)) return fail(Err::Range, "CCITT Columns out of range");
     if (p.rows < 0) return fail(Err::Range, "CCITT Rows out of range");
@@ -355,6 +355,7 @@ Result<std::vector<u8>> ccitt_decode(Bytes in, const CcittParams &p, u64 max_out
         d.emit(out, stride);
         d.finish_ref();
     }
+    if (bits_used) *bits_used = size_t(std::min<u64>(d.br.pos, d.br.nbits));
     if (out.empty()) return fail(Err::Corrupt, "CCITT data decodes to no rows");
     return out;
 }
