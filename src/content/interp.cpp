@@ -9224,16 +9224,20 @@ private:
         // decoded byte goes into the device pixel(s) its sample overlaps, weighted by the overlapped fraction of the
         // sample (16-bit fixed point, so sums are integers: exact and independent of delivery order). Each sample
         // overlaps at most 2 pixels a way. Accumulated per output row under striped locks, from per-delivery
-        // partial sums; no buffer of the source. Opt-in (PARROCHA_IMGBOX=1): on pdf-arena's gigapixel it costs
-        // ~0.2 s of 1.5 s (resolving every window marker of the parallel inflate, ~15% of its output), for a
-        // difference to the reference of 0.000 instead of 1.47 (the 4×4 point sampler below: moiré).
-        static const bool img_box = getenv("PARROCHA_IMGBOX") != nullptr;
+        // partial sums; no buffer of the source. Default (PARROCHA_NOIMGBOX=1: the 4×4 point sampler below, which
+        // reads only the sampled bytes): on pdf-arena's gigapixel it costs ~0.2 s of 1.5 s (resolving every window
+        // marker of the parallel inflate, ~15% of its output), for a difference to the reference of 0.000 instead
+        // of 1.47 (point sampling: moiré); with the PNG-predictor image, 2.2 → 2.95 s and 2.35 → 0.000.
+        static const bool img_box = getenv("PARROCHA_NOIMGBOX") == nullptr;
         if (img_box && direct && (nc == 1 || nc == 3) && u64(IW) * u64(nc) * u64(IH) > (u64(256) << 20) &&
             g().ctm.b == 0 && g().ctm.c == 0 && std::fabs(g().ctm.a) * 2 <= double(IW) && std::fabs(g().ctm.d) * 2 <= double(IH)) {
             auto sp = doc_.filter_specs(xo);
             const StreamInfo &si = st_.stream(xo);
             Bytes f = doc_.file();
-            if (sp && sp->size() == 1 && (*sp)[0].name == st_.intern("FlateDecode") && (*sp)[0].predictor <= 1 && si.offset < f.n) {
+            // PNG predictors (8-bit samples) too: rows undone as they stream (inflate_parallel_png), all of them.
+            const bool bpng = sp && sp->size() == 1 && (*sp)[0].predictor >= 10 && (*sp)[0].predictor <= 15 && (*sp)[0].bpc == 8 &&
+                              (*sp)[0].colors >= 1 && (*sp)[0].colors <= 32 && (*sp)[0].columns >= 1 && (*sp)[0].columns <= (1 << 24);
+            if (sp && sp->size() == 1 && (*sp)[0].name == st_.intern("FlateDecode") && ((*sp)[0].predictor <= 1 || bpng) && si.offset < f.n) {
                 const Mat &M = g().ctm;
                 // Per source column (row): first device pixel (relative to the window, -1 / w when outside) and
                 // the share (of 65536) of the sample in it; the rest goes to the next pixel.
@@ -9412,13 +9416,20 @@ private:
                 };
                 Bytes raw = f.sub(size_t(si.offset), size_t(std::min<u64>(si.length, f.n - si.offset)));
                 unsigned nt = std::max(1u, std::min(64u, cpu_count()));
-                bool ok = !getenv("PARROCHA_NOPINFLATE") && inflate_parallel(raw, nt, deliver_b, nullptr, true, nullptr, 0, &deliver_b16);
+                const size_t prow = bpng ? size_t((*sp)[0].colors) * size_t((*sp)[0].columns) : 0, pbpp = bpng ? size_t((*sp)[0].colors) : 0;
+                bool ok = !getenv("PARROCHA_NOPINFLATE") &&
+                          (bpng ? inflate_parallel_png(raw, nt, prow, pbpp, deliver_b, true, u64(256) << 20)
+                                : inflate_parallel(raw, nt, deliver_b, nullptr, true, nullptr, 0, &deliver_b16));
                 if (!ok) {
                     for (auto &a : bands) { a->band = -1; a->lo = SIZE_MAX; a->hi = 0; std::fill(a->buf.begin(), a->buf.end(), 0); }
                     std::fill(accb.begin(), accb.end(), 0);
-                    u64 pos = 0;
-                    std::function<void(const u8 *, size_t)> sink = [&](const u8 *p, size_t n) { deliver_b(pos, p, n); pos += n; };
-                    inflate(raw, 0, 0, &sink);
+                    if (bpng) {
+                        inflate_png_seq(raw, prow, pbpp, deliver_b);
+                    } else {
+                        u64 pos = 0;
+                        std::function<void(const u8 *, size_t)> sink = [&](const u8 *p, size_t n) { deliver_b(pos, p, n); pos += n; };
+                        inflate(raw, 0, 0, &sink);
+                    }
                 }
                 for (auto &a : bands) flush(*a);
                 if (trc) fprintf(stderr, "image %lldx%lld: box-filtered (parallel %d) at %.3fs\n", (long long)IW, (long long)IH, int(ok), clk() - ti0);
