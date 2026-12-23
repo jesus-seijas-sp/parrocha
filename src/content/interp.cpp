@@ -284,7 +284,11 @@ struct Stroker {
     }
     void circle(Pt c) {
         bool first = true;
-        double sign = m.det() >= 0 ? 1 : -1;  // keep device orientation consistent
+        // Counter-clockwise in user space, like every poly() piece: the same winding sign in device space
+        // whatever the matrix, so the union fills. (PARROCHA_OLDCIRCLE=1: against device space, as before,
+        // which cancels the stroke under it wherever the matrix flips y.)
+        static const bool old = getenv("PARROCHA_OLDCIRCLE") != nullptr;
+        const double sign = old && m.det() < 0 ? -1 : 1;
         for (int i = 0; i < round_n; i++) {
             double a = sign * 2 * PI * i / round_n;
             Pt d = m.apply({c.x + hw * std::cos(a), c.y + hw * std::sin(a)});
@@ -391,6 +395,10 @@ struct GState {
     StrokeStyle ss;
     std::shared_ptr<SpanMask> clip;
     std::shared_ptr<const struct PendingSMask> psm;  // a soft mask set by gs and not built yet (part of the clip)
+    // The soft mask set by gs is part of the clip: the clip before it, and the clip right after it was built,
+    // so that /SMask /None (or another /SMask) can take it out again while no other clip came after it.
+    bool smask_on = false;
+    std::shared_ptr<SpanMask> clip_unmasked, clip_masked;
     // Nested-clip run: clips applied in this state and its ancestors (q copies it). A Q that would restore a
     // state with fewer clips widens the clip, which the run cannot model; an equal count restores the same clip.
     u32 nested_clips = 0;
@@ -2195,6 +2203,9 @@ public:
         g.ctm = ctm;
         g.clip = std::move(clip0);
         g.psm.reset();
+        g.smask_on = false;
+        g.clip_unmasked.reset();
+        g.clip_masked.reset();
         gs_.push_back(g);
         path_.clear();
         path_.move({bbox[0], bbox[1]});
@@ -8302,6 +8313,15 @@ private:
                 auto w = doc_.resolve(ws[i]);
                 if (w && w->is_num()) fe->widths[c] = fe->t3 ? w->num() * fe->t3m[0] : w->num() / 1000.0;
             }
+            // Codes outside FirstChar..LastChar: the descriptor's /MissingWidth when it gives one (§9.6.2.1).
+            // PARROCHA_NOMISSINGWIDTH=1: their width from the font program, as before.
+            static const bool no_mw = getenv("PARROCHA_NOMISSINGWIDTH") != nullptr;
+            if (!fe->t3 && !no_mw && desc_any.is(Kind::Dict)) {
+                TRY(mw, doc_.get(desc_any, st_.intern("MissingWidth")));
+                if (mw.is_num())
+                    for (int c = 0; c < 256; c++)
+                        if (c < first || c >= first + int(ws.size())) fe->widths[c] = mw.num() / 1000.0;
+            }
         }
         for (int c = 0; c < 256; c++) {
             if (fe->widths[c] >= 0) continue;
@@ -8954,7 +8974,28 @@ private:
     Result<bool> materialize_smask(const Rect *region) {
         std::shared_ptr<const PendingSMask> p = std::move(g().psm);
         g().psm.reset();
-        return apply_smask(p->sm, p->res, p->ctm, region);
+        TRYV(apply_smask(p->sm, p->res, p->ctm, region));
+        g().clip_masked = g().clip;
+        return true;
+    }
+    // gs /SMask: a mask dictionary replaces the current soft mask, /None removes it (§11.6.5.2). The mask
+    // is in the clip, so it comes out by going back to the clip before it; when a clip was added since (W at
+    // the same level), it stays (PARROCHA_NOSMASKNONE=1: a soft mask is never removed).
+    bool drop_smask() {
+        static const bool off = getenv("PARROCHA_NOSMASKNONE") != nullptr;
+        GState &G = g();
+        if (off || !G.smask_on) return false;
+        if (G.psm) {
+            G.psm.reset();
+        } else if (G.clip == G.clip_masked) {
+            G.clip = G.clip_unmasked;
+        } else {
+            return false;
+        }
+        G.smask_on = false;
+        G.clip_unmasked.reset();
+        G.clip_masked.reset();
+        return true;
     }
     Result<bool> apply_smask(const Obj &sm, const Obj &res, const Mat &ctm0, const Rect *region = nullptr) {
         TRY(so, doc_.get(sm, st_.intern("S")));
@@ -9115,9 +9156,20 @@ private:
             else if (k == "ML" && v.is_num()) g().ss.miter = v.num();
             else if (k == "SMask" && v.is(Kind::Dict)) {
                 static const bool eager = getenv("PARROCHA_NOLAZYSMASK") != nullptr;
+                // The mask it replaces could not be taken out: it stays, and the new one starts from here.
+                if (!drop_smask()) g().smask_on = false;
                 if (g().psm) TRYV(materialize_smask(nullptr));
-                if (eager) TRYV(apply_smask(v, res, g().ctm));
-                else g().psm = std::make_shared<const PendingSMask>(PendingSMask{v, res, g().ctm});
+                g().smask_on = true;
+                g().clip_unmasked = g().clip;
+                if (eager) {
+                    TRYV(apply_smask(v, res, g().ctm));
+                    g().clip_masked = g().clip;
+                } else {
+                    g().psm = std::make_shared<const PendingSMask>(PendingSMask{v, res, g().ctm});
+                }
+            }
+            else if (k == "SMask" && v.is(Kind::Name) && st_.name_str(v.a) == "None") {
+                drop_smask();
             }
             else if (k == "BM") {
                 Obj b = v;
@@ -10441,7 +10493,9 @@ private:
             bool in_place = false;
             if (tgroup && !isolated && !knock && g().bm == 0 && g().fa >= 1.f && g().sa >= 1.f) {
                 auto fr = doc_.get(xo, st_.intern("Resources"));
-                auto eg = fr && fr->is(Kind::Dict) ? doc_.get(*fr, st_.intern("ExtGState")) : Result<Obj>(Obj::null());
+                // A form without /Resources uses the ones it is drawn with (as `run` does below).
+                const Obj rs = fr && fr->is(Kind::Dict) ? *fr : res;
+                auto eg = rs.is(Kind::Dict) ? doc_.get(rs, st_.intern("ExtGState")) : Result<Obj>(Obj::null());
                 if (eg && eg->is(Kind::Dict))
                     for (const DictEntry &e : st_.dict(*eg)) {
                         auto gsd = doc_.resolve(e.val);

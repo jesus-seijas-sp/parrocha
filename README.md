@@ -149,7 +149,11 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
 - **Rasteriser**: anti-aliased scan conversion into span masks, non-zero and even-odd, with clip intersection
   on spans; 8-bit RGBA compositing with all PDF blend modes (including over transparent backdrops, per
   ISO 32000 §11.3.6), soft masks (with `/BC` and `/TR`) and transparency groups rendered as textures (knockout
-  groups replace instead of composite; a non-isolated group with a non-Normal blend inside is painted in place).
+  groups replace instead of composite; a non-isolated group with a non-Normal blend inside, in its own resources
+  or the ones it inherits, is painted in place). A soft mask set by `gs` is replaced by the next one and removed
+  by `/SMask /None`: it is part of the clip, so it is taken out by going back to the clip before it, while no
+  other clip came after it (`PARROCHA_NOSMASKNONE=1`: never removed). Round joins and caps wind like the rest of
+  the stroke in any matrix (`PARROCHA_OLDCIRCLE=1`: against it where the matrix flips y, which left holes).
   Image soft masks, stencil and colour-key masks; optional content with OCMD policies and visibility expressions;
   text render modes 4-7 (text as clip); annotation appearances (`/AP /N`, placed by Algorithm 8.1).
   Consecutive fills of one colour paint together: where their coverages at a pixel add up to at most 1 they
@@ -184,7 +188,9 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   the descriptor's flags (fixed pitch, serif, else sans) and the name's style, each glyph stretched to the
   PDF's width, as MuPDF does (`PARROCHA_NOFONTSUBST=1`: not
   drawn). Glyph names resolve to Unicode through the names of the URW fonts (`src/content/glyph_names.inc`,
-  read from the cmap and post tables of their TrueType versions).
+  read from the cmap and post tables of their TrueType versions). Codes outside a simple font's
+  FirstChar..LastChar take the descriptor's `/MissingWidth` when it gives one (`PARROCHA_NOMISSINGWIDTH=1`:
+  the program's width).
 - **Functions and shadings**: programs the compiler does not take (branches that leave different stack depths,
   the outputs being the values left on top) are interpreted point by point instead. Function-based shadings with
   any function type or colour space (Separation, DeviceN, Indexed) evaluate through the general function and colour
