@@ -24,6 +24,7 @@
 #include <optional>
 #include "../filter/inflate.hpp"
 #include "cmyk_grid.hpp"
+#include "../func/pscalc.hpp"
 #include "tokpipe.hpp"
 #include "dotpipe.hpp"
 #include <functional>
@@ -579,6 +580,7 @@ struct PdfFn {
     std::vector<std::unique_ptr<PdfFn>> subs;  // type 3 (stitched) / -1 (array of 1-output functions)
     std::vector<double> bounds, enc;            // type 3
     std::shared_ptr<Type4> t4;                  // type 4
+    std::shared_ptr<PsCalc> ps;                 // type 4 the compiler rejects: interpreted
     std::unique_ptr<Type4::Scratch> t4s;
     std::vector<double> t4in, t4out;
     std::vector<int> size;                      // type 0
@@ -609,6 +611,11 @@ struct PdfFn {
             break;
         }
         case 4: {
+            if (ps) {
+                if (!ps->eval(x, nin, out, nout))
+                    for (int k = 0; k < nout; k++) out[k] = 0;
+                break;
+            }
             constexpr size_t L = Type4::LANES;
             for (int i = 0; i < nin; i++) t4in[size_t(i) * L] = x[i];
             t4->eval(t4in.data(), t4out.data(), 1, *t4s);
@@ -4696,20 +4703,56 @@ private:
     }
     static inline const bool no_cull_ = getenv("PARROCHA_NOCELLCULL") != nullptr;
     // Paints mask `m` with the tiling pattern `pat`.
+    // A shading's /BBox (in shading space, mapped to the device by `to_dev`) as a mask; false when it has none.
+    bool shading_bbox(const Obj &sh, const Mat &to_dev, SpanMask *out) {
+        auto bo = doc_.get(sh, st_.intern("BBox"));
+        if (!bo || !bo->is(Kind::Array) || bo->a != 4) return false;
+        double b[4];
+        for (int i = 0; i < 4; i++) {
+            auto v = doc_.resolve(st_.array(*bo)[size_t(i)]);
+            if (!v || !v->is_num() || !std::isfinite(v->num())) return false;
+            b[i] = v->num();
+        }
+        Path p;
+        p.move({b[0], b[1]});
+        p.line({b[2], b[1]});
+        p.line({b[2], b[3]});
+        p.line({b[0], b[3]});
+        p.close();
+        Polys poly;
+        flatten(p, to_dev, tol(), poly);
+        *out = rasterize(poly, Rule::NonZero, cv_.w, cv_.h);
+        return true;
+    }
+
     Result<bool> paint_pattern(const SpanMask &m, const Obj &pat, float ga, const float *ucol) {
         if (m.empty()) return true;
         if (pat.is(Kind::Dict)) {  // shading pattern (PatternType 2)
             TRY(pt, doc_.get(pat, st_.intern("PatternType")));
             TRY(sh, doc_.get(pat, st_.intern("Shading")));
             TRY(ty, doc_.get(sh, st_.intern("ShadingType")));
-            if (!pt.is(Kind::Int) || pt.i != 2 || !ty.is(Kind::Int) || (ty.i != 2 && ty.i != 3)) { stats.skipped++; return true; }
+            if (!pt.is(Kind::Int) || pt.i != 2 || !ty.is(Kind::Int) || ty.i < 1 || ty.i > 7) { stats.skipped++; return true; }
             Mat pm;
             TRY(mo, doc_.get(pat, st_.intern("Matrix")));
             if (mo.is(Kind::Array) && mo.a == 6) {
                 auto a = st_.array(mo);
                 pm = {a[0].num(), a[1].num(), a[2].num(), a[3].num(), a[4].num(), a[5].num()};
             }
-            return shade_axial_radial(sh, int(ty.i), pm.then(pat_base_), m, ga, true);
+            SpanMask bbm;
+            const bool has_bb = shading_bbox(sh, pm.then(pat_base_), &bbm);
+            if (ty.i == 2 || ty.i == 3) {
+                if (has_bb) return shade_axial_radial(sh, int(ty.i), pm.then(pat_base_), intersect(m, bbm), ga, true);
+                return shade_axial_radial(sh, int(ty.i), pm.then(pat_base_), m, ga, true);
+            }
+            // Function-based and mesh shadings: drawn as by sh, in pattern space, clipped to the filled area.
+            GState saved = g();
+            g().clip = std::make_shared<SpanMask>(g().clip ? intersect(m, *g().clip) : m);
+            if (has_bb) g().clip = std::make_shared<SpanMask>(intersect(*g().clip, bbm));
+            g().ctm = pm.then(pat_base_);
+            g().fa = ga;
+            auto r = shade_obj(sh, Obj::null());
+            g() = std::move(saved);
+            return r;
         }
         PatInfo pi;
         TRY(ok, pattern_info(pat, pi, ucol));
@@ -5102,7 +5145,20 @@ private:
             return F;
         }
         case 4: {
-            TRY(t4, load_function(f, nin));
+            auto t4r = load_function(f, nin);
+            if (!t4r) {
+                // Programs outside the compiler's model (a stack depth that depends on the branch taken) are
+                // interpreted point by point.
+                if (!f.is(Kind::Stream) || !F->has_rng) return std::unexpected(t4r.error());
+                auto code = doc_.stream_data(f);
+                if (!code) return std::unexpected(t4r.error());
+                auto ps = std::make_shared<PsCalc>();
+                if (!ps->parse(Bytes{code->data(), code->size()})) return std::unexpected(t4r.error());
+                if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "type4: interpreted (%s)\n", t4r.error().what);
+                F->ps = std::move(ps);
+                return F;
+            }
+            auto t4 = *t4r;
             F->t4 = t4;
             F->nout = t4->nout;
             F->t4s = t4->make_scratch();
@@ -5268,13 +5324,51 @@ private:
         int bpf = int(geti("BitsPerFlag", 8));
         i64 vpr = geti("VerticesPerRow", 0);
         TRY(fo, doc_.get(sh, st_.intern("Function")));
-        if (!fo.is(Kind::Null)) { stats.skipped++; return true; }  // parametric meshes: later
         TRY(cso, doc_.get(sh, st_.intern("ColorSpace")));
         int nc = 3;
         if (cso.is(Kind::Name)) {
             auto f = st_.name_str(cso.a);
             nc = f == "DeviceGray" ? 1 : f == "DeviceCMYK" ? 4 : 3;
         }
+        // Parametric meshes (one t per vertex, through /Function) and special colour spaces: colours through
+        // PdfFn and the space's converter. Device spaces without a function keep the plain path.
+        std::unique_ptr<PdfFn> mfn;
+        std::shared_ptr<ColorConv> mconv;
+        int mspace = nc;
+        {
+            CSInfo mci;
+            if (cso.is(Kind::Array)) { TRY(c, parse_cs(cso, Obj::null())); mci = c; }
+            else if (cso.is(Kind::Name)) mci.n = nc;
+            if (mci.pattern || mci.n < 1) { stats.skipped++; return true; }
+            mconv = mci.conv;
+            mspace = mci.n;
+            if (!mconv) nc = mspace == 1 || mspace == 3 || mspace == 4 ? mspace : 3;
+            if (!fo.is(Kind::Null)) {
+                auto f = load_pdffn(fo, 1);
+                if (!f || (*f)->nout < mspace) { stats.skipped++; return true; }
+                mfn = std::move(*f);
+                nc = 1;
+            } else if (mconv) {
+                nc = mspace;
+            }
+            if (nc > 6) { stats.skipped++; return true; }
+        }
+        std::mutex mfn_mu;
+        auto mesh_rgb = [&](const double *c, float *out) {
+            if (mfn) {
+                double o[32] = {};
+                {
+                    std::lock_guard<std::mutex> lk(mfn_mu);
+                    mfn->eval(c, o);
+                }
+                if (mconv) mconv->rgb(o, out);
+                else to_rgb(o, mspace, out);
+            } else if (mconv) {
+                mconv->rgb(c, out);
+            } else {
+                to_rgb(c, nc, out);
+            }
+        };
         TRY(dec, doc_.get(sh, st_.intern("Decode")));
         if (!dec.is(Kind::Array) || dec.a < u32(4 + 2 * nc)) return true;
         double D[16];
@@ -5605,7 +5699,7 @@ private:
         struct V { float x, y; mutable float c[3]; mutable size_t col = SIZE_MAX; };
         // Gray and RGB components of at most 8 bits by table: the same decode and clamp as to_rgb, per value.
         static const bool no_ctab = getenv("PARROCHA_NOMESHCTAB") != nullptr;
-        const bool ctab = !no_ctab && (nc == 1 || nc == 3) && bpcomp <= 8;
+        const bool ctab = !no_ctab && !mfn && !mconv && (nc == 1 || nc == 3) && bpcomp <= 8;
         float ctv[3][256];
         if (ctab)
             for (int c = 0; c < nc; c++)
@@ -5627,7 +5721,7 @@ private:
                 v.col = SIZE_MAX;
                 return;
             }
-            double comp[4];
+            double comp[8];
             for (int c = 0; c < nc; c++) {
                 u64 r = 0;
                 if (!(pos & 7) && !(bpcomp & 7)) {
@@ -5639,20 +5733,20 @@ private:
                 }
                 comp[c] = D[4 + 2 * c] + double(r) * (D[5 + 2 * c] - D[4 + 2 * c]) / kmax;
             }
-            to_rgb(comp, nc, v.c);
+            mesh_rgb(comp, v.c);
             v.col = SIZE_MAX;
         };
         auto read_vertex = [&](V *v) -> bool {
             bool ok = true;
             double x = D[0] + double(rd(bpc, &ok)) * (D[1] - D[0]) / cmax;
             double y = D[2] + double(rd(bpc, &ok)) * (D[3] - D[2]) / cmax;
-            double comp[4];
+            double comp[8];
             for (int k = 0; k < nc; k++) comp[k] = D[4 + 2 * k] + double(rd(bpcomp, &ok)) * (D[5 + 2 * k] - D[4 + 2 * k]) / kmax;
             if (!ok) return false;
             Pt d = M.apply({x, y});
             v->x = float(d.x);
             v->y = float(d.y);
-            to_rgb(comp, nc, v->c);
+            mesh_rgb(comp, v->c);
             return true;
         };
         u64 tris = 0;
@@ -5976,7 +6070,7 @@ private:
             // px per cell, with bilinear corner colours, and drawn as Gouraud triangles.
             struct P2 { double x, y; };
             P2 bnd[12], prevb[12];
-            double col[4][4], prevc[4][4];
+            double col[4][8], prevc[4][8];
             bool have_prev = false;
             auto read_pt = [&](P2 *p) -> bool {
                 bool ok = true;
@@ -6052,14 +6146,14 @@ private:
                         double x = 0, y = 0;
                         for (int i = 0; i < 4; i++)
                             for (int j = 0; j < 4; j++) { x += bu[i] * bv[j] * P[i][j].x; y += bu[i] * bv[j] * P[i][j].y; }
-                        double c[4];
+                        double c[8];
                         for (int k = 0; k < nc; k++)
                             c[k] = (1 - u) * (1 - v) * col[0][k] + (1 - u) * v * col[1][k] + u * v * col[2][k] + u * (1 - v) * col[3][k];
                         V &o = grid[size_t(a) * size_t(n + 1) + size_t(b)];
                         Pt d = M.apply({x, y});
                         o.x = float(d.x);
                         o.y = float(d.y);
-                        to_rgb(c, nc, o.c);
+                        mesh_rgb(c, o.c);
                     }
                 for (int a = 0; a < n; a++)
                     for (int b = 0; b < n; b++) {
@@ -6238,6 +6332,19 @@ private:
         if (oc_hidden_) return true;
         TRY(sh, resource(res, "Shading", name));
         if (!sh.is(Kind::Dict) && !sh.is(Kind::Stream)) return true;
+        return shade_obj(sh, res);
+    }
+    Result<bool> shade_obj(const Obj &sh, const Obj &res) {
+        if (SpanMask bbm; shading_bbox(sh, g().ctm, &bbm)) {  // sh clips to the shading's /BBox
+            GState saved = g();
+            g().clip = std::make_shared<SpanMask>(g().clip ? intersect(bbm, *g().clip) : bbm);
+            auto r = shade_obj_in(sh, res);
+            g() = std::move(saved);
+            return r;
+        }
+        return shade_obj_in(sh, res);
+    }
+    Result<bool> shade_obj_in(const Obj &sh, const Obj &res) {
         TRY(ty, doc_.get(sh, st_.intern("ShadingType")));
         if (ty.is(Kind::Int) && ty.i >= 4 && ty.i <= 7) return shade_mesh(sh, int(ty.i));
         if (ty.is(Kind::Int) && (ty.i == 2 || ty.i == 3)) {
@@ -6263,13 +6370,20 @@ private:
         }
         TRY(fo, doc_.get(sh, st_.intern("Function")));
         auto fnr = load_function(fo, 2);
-        if (!fnr) {
-            if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "shading function: %s\n", fnr.error().what);
-            stats.skipped++;
-            return true;
+        if (!fnr || (*fnr)->nout != ncomp || !(cso.is(Kind::Name) || cso.is(Kind::Array))) {
+            // Other functions (sampled, exponential, stitched, arrays of them, type 4 programs the compiler
+            // rejects) and colour spaces (Separation, DeviceN, Indexed, Lab): evaluated point by point.
+            if (getenv("PARROCHA_TRAZA") && !fnr) fprintf(stderr, "shading function: %s\n", fnr.error().what);
+            return shade_fn_generic(sh, cso, fo, dom, sm, res);
+        }
+        if (cso.is(Kind::Array)) {  // a special space whose function happens to give its count: still generic
+            auto f0 = doc_.resolve(st_.array(cso)[0]);
+            if (f0 && f0->is(Kind::Name)) {
+                auto fam = st_.name_str(f0->a);
+                if (fam != "ICCBased" && fam != "CalRGB" && fam != "CalGray") return shade_fn_generic(sh, cso, fo, dom, sm, res);
+            }
         }
         std::shared_ptr<Type4> fn = *fnr;
-        if (fn->nout != ncomp) { stats.skipped++; return true; }
         Mat full = sm.then(g().ctm), inv;  // domain space → device
         if (!full.invert(&inv)) return true;
         // Window: clip bounds, else the canvas.
@@ -6370,6 +6484,70 @@ private:
             cv_.img_alpha = g().fa;
             cv_.paint_image(x0, y0, w, h, img.data(), valid.data(), clip);
         }
+        cv_.blend = 0;
+        cv_.img_alpha = 1;
+        return true;
+    }
+
+    // Function-based shading through PdfFn and the colour space's converter, one point per pixel centre.
+    Result<bool> shade_fn_generic(const Obj &sh, const Obj &cso, const Obj &fo, const double dom[4], const Mat &sm,
+                                  const Obj &res) {
+        (void)sh;
+        TRY(ci, parse_cs(cso, res));
+        if (ci.pattern || ci.n < 1) { stats.skipped++; return true; }
+        auto pfr = load_pdffn(fo, 2);
+        if (!pfr || (*pfr)->nout < ci.n) { stats.skipped++; return true; }
+        PdfFn &pf = **pfr;
+        Mat full = sm.then(g().ctm), inv;
+        if (!full.invert(&inv)) return true;
+        int x0 = 0, y0 = 0, x1 = cv_.w, y1 = cv_.h;
+        const SpanMask *clip = g().clip.get();
+        if (clip) {
+            y0 = std::max(0, clip->y0);
+            y1 = std::min(cv_.h, clip->y0 + clip->h);
+            int mnx = cv_.w, mxx = 0;
+            for (const Span &sp : clip->spans) { mnx = std::min(mnx, int(sp.x0)); mxx = std::max(mxx, int(sp.x1)); }
+            x0 = std::max(0, mnx);
+            x1 = std::min(cv_.w, mxx);
+        }
+        // The domain's device box bounds the work too.
+        {
+            double bx0 = 1e300, by0 = 1e300, bx1 = -1e300, by1 = -1e300;
+            for (Pt c : {Pt{dom[0], dom[2]}, Pt{dom[1], dom[2]}, Pt{dom[0], dom[3]}, Pt{dom[1], dom[3]}}) {
+                Pt q = full.apply(c);
+                bx0 = std::min(bx0, q.x); bx1 = std::max(bx1, q.x);
+                by0 = std::min(by0, q.y); by1 = std::max(by1, q.y);
+            }
+            if (!(bx1 >= bx0) || !(by1 >= by0)) return true;
+            x0 = std::max(x0, int(std::clamp(std::floor(bx0), -1.0, double(cv_.w))));
+            x1 = std::min(x1, int(std::clamp(std::ceil(bx1), -1.0, double(cv_.w))));
+            y0 = std::max(y0, int(std::clamp(std::floor(by0), -1.0, double(cv_.h))));
+            y1 = std::min(y1, int(std::clamp(std::ceil(by1), -1.0, double(cv_.h))));
+        }
+        if (x1 <= x0 || y1 <= y0) return true;
+        const int w = x1 - x0, h = y1 - y0;
+        std::vector<float> img(size_t(w) * size_t(h) * 3);
+        std::vector<u8> valid(size_t(w) * size_t(h), 0);
+        double in[2], out[32];
+        for (int r = 0; r < h; r++)
+            for (int c = 0; c < w; c++) {
+                Pt q = inv.apply({x0 + c + 0.5, y0 + r + 0.5});
+                if (!(q.x >= std::min(dom[0], dom[1]) && q.x <= std::max(dom[0], dom[1]) &&
+                      q.y >= std::min(dom[2], dom[3]) && q.y <= std::max(dom[2], dom[3])))
+                    continue;
+                in[0] = q.x;
+                in[1] = q.y;
+                for (double &o : out) o = 0;
+                pf.eval(in, out);
+                float *o = &img[(size_t(r) * size_t(w) + size_t(c)) * 3];
+                if (ci.conv) ci.conv->rgb(out, o);
+                else to_rgb(out, ci.n, o);
+                valid[size_t(r) * size_t(w) + size_t(c)] = 1;
+            }
+        cv_.drain();
+        cv_.blend = g().bm;
+        cv_.img_alpha = g().fa;
+        cv_.paint_image(x0, y0, w, h, img.data(), valid.data(), clip);
         cv_.blend = 0;
         cv_.img_alpha = 1;
         return true;
@@ -10062,7 +10240,11 @@ private:
         TRY(fres, doc_.get(xo, st_.intern("Resources")));
         auto data = doc_.stream_data_shared(xo);
         Result<bool> r = true;
+        // Patterns used in a form map to the form's space as painted by Do (ISO 32000-1 §8.7.3.1).
+        const Mat pb = pat_base_;
+        pat_base_ = g().ctm;
         if (data) r = run(Bytes{data->data(), data->size()}, fres.is(Kind::Dict) ? fres : res, depth + 1);
+        pat_base_ = pb;
         gs_.pop_back();
         form_stack_.erase(id);
         return r;

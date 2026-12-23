@@ -162,7 +162,12 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   four points at a time (`PARROCHA_NC_NOSIMD=1`: one at a time). The result is identical either way.
 - **Fonts**: Type 1 (with its charstring interpreter), CFF/Type 1C, TrueType (with composite glyphs), Type 3,
   and CID-keyed composite fonts (embedded CMaps with mixed-width codespaces, vertical writing).
-- **Functions and shadings**: PostScript (type 4) functions are compiled to a register program (built from a
+- **Functions and shadings**: programs the compiler does not take (branches that leave different stack depths,
+  the outputs being the values left on top) are interpreted point by point instead. Function-based shadings with
+  any function type or colour space (Separation, DeviceN, Indexed) evaluate through the general function and colour
+  path; meshes take a parametric /Function and special colour spaces; shading patterns take all seven types;
+  a shading's /BBox clips it; patterns used inside a form map to the form's space.
+  PostScript (type 4) functions are compiled to a register program (built from a
   hash-consed graph in which bitwise-exact identities are canonical: + and · commute, x − c = x + (−c), x + x = 2·x;
   so differently spelled copies of one step share one program; `PARROCHA_NOCANON=1`); comparisons that differ
   only on NaN (`a b gt` and `a b le not`) share a program in the units where a forward interval analysis of the

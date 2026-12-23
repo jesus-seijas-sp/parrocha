@@ -8,6 +8,7 @@
 #include "../src/syntax/lexer.hpp"
 #include "../src/content/tokpipe.hpp"
 #include "../src/func/type4.hpp"
+#include "../src/func/pscalc.hpp"
 #include "../src/doc/document.hpp"
 #include "../src/filter/jpx.hpp"
 #include <random>
@@ -258,6 +259,25 @@ static void token_pipe() {
         CHECK(got == seq);
         if (got != seq) { printf("  round %d chunk %zu threads %u: %zu vs %zu tokens\n", round, chunk, th, got.size(), seq.size()); break; }
     }
+}
+
+// The type 4 interpreter: branches that leave different stack depths, outputs taken from the top.
+static void pscalc_depth() {
+    auto run = [](const char *code, std::initializer_list<double> in, int nout, double *out) {
+        PsCalc c;
+        if (!c.parse(Bytes{reinterpret_cast<const u8 *>(code), std::strlen(code)})) return false;
+        std::vector<double> v(in);
+        return c.eval(v.data(), int(v.size()), out, nout);
+    };
+    const char *p = "{ dup 0.5 gt { pop 1 0 0 -1 } { } ifelse dup 0 lt { pop } { 0 1 } ifelse }";
+    double o[3];
+    CHECK(run(p, {0.9}, 3, o) && o[0] == 1 && o[1] == 0 && o[2] == 0);
+    CHECK(run(p, {0.2}, 3, o) && o[0] == 0.2 && o[1] == 0 && o[2] == 1);
+    CHECK(run("{ 3 1 roll exch 2 copy add 3 index }", {1, 2, 3}, 2, o) && o[0] == 3 && o[1] == 3);  // 3 2 1 3 3
+    CHECK(run("{ 7 2 idiv 7 2 mod 1 3 bitshift -8 -1 bitshift }", {}, 4, o) && o[0] == 3 && o[1] == 1 && o[2] == 8 && o[3] == 2147483644);  // logical shift
+    CHECK(!run("{ pop pop }", {1}, 0, o));          // underflow
+    CHECK(!run("{ 1 { 2 } }", {}, 1, o));           // a procedure without if
+    CHECK(!run("{ 1 2 frobnicate }", {}, 1, o));    // unknown operator
 }
 
 // Type 4 runs of (b·b + K + a) mod p (the int16 Montgomery chains) against a direct evaluation.
@@ -821,6 +841,7 @@ static void jpx_tests() {
 }
 
 int main() {
+    pscalc_depth();
     type4_mod_chain();
     type4_mod_chain_mixed();
     type4_nan_merge();

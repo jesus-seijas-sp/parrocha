@@ -64,6 +64,7 @@ add_library(parrocha_core STATIC
   src/render/raster.cpp
   src/render/needles.cpp
   src/func/type4.cpp
+  src/func/pscalc.cpp
   src/func/a64.cpp
     src/font/type1.cpp
   src/font/sfnt.cpp
