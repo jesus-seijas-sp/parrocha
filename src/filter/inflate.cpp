@@ -12,6 +12,9 @@
 #include <thread>
 #include <mutex>
 #include <atomic>
+#include <map>
+#include <memory>
+#include <unordered_map>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -1409,6 +1412,230 @@ bool inflate_parallel(Bytes in, unsigned nthreads, const std::function<void(u64,
         std::thread([t] { delete t; }).detach();
     }
     return !fail;
+}
+
+namespace {
+
+// One PNG row in place: cur is the row after its tag, prev the row above undone (zeros above the first row).
+// The arithmetic of unpredict().
+void png_row(u8 ft, u8 *cur, const u8 *prev, size_t row, size_t bpp) {
+    const size_t h = std::min(bpp, row);
+    switch (ft) {
+    case 1:
+        for (size_t i = bpp; i < row; i++) cur[i] = u8(cur[i] + cur[i - bpp]);
+        break;
+    case 2:
+        for (size_t i = 0; i < row; i++) cur[i] = u8(cur[i] + prev[i]);
+        break;
+    case 3:
+        for (size_t i = 0; i < h; i++) cur[i] = u8(cur[i] + (prev[i] >> 1));
+        for (size_t i = bpp; i < row; i++) cur[i] = u8(cur[i] + ((cur[i - bpp] + prev[i]) >> 1));
+        break;
+    case 4:
+        // Left and upper-left are 0 in the first pixel: Paeth picks the one above.
+        for (size_t i = 0; i < h; i++) cur[i] = u8(cur[i] + prev[i]);
+        for (size_t i = bpp; i < row; i++) {
+            const int a = cur[i - bpp], b = prev[i], c = prev[i - bpp];
+            const int pa = std::abs(b - c), pb = std::abs(a - c), pc = std::abs(a + b - 2 * c);
+            cur[i] = u8(cur[i] + ((pa <= pb && pa <= pc) ? a : pb <= pc ? b : c));
+        }
+        break;
+    default: break;
+    }
+}
+
+bool png_needs_above(u8 ft) { return ft == 2 || ft == 3 || ft == 4; }
+
+// Rows of a PNG-predicted stream fed in order: each complete row is undone and emitted.
+struct PngSeq {
+    size_t row, bpp;
+    std::vector<u8> cur, prev;  // tag + row; prev starts as zeros (the row above the first)
+    size_t fill = 0;
+    u64 r = 0;  // index of the row being filled
+    const std::function<void(u64, const u8 *, size_t)> &emit;
+    PngSeq(size_t row_, size_t bpp_, const std::function<void(u64, const u8 *, size_t)> &e)
+        : row(row_), bpp(bpp_), cur(row_ + 1), prev(row_ + 1, 0), emit(e) {}
+    void feed(const u8 *p, size_t n) {
+        while (n) {
+            const size_t k = std::min(n, row + 1 - fill);
+            std::memcpy(cur.data() + fill, p, k);
+            fill += k;
+            p += k;
+            n -= k;
+            if (fill < row + 1) break;
+            png_row(cur[0], cur.data() + 1, prev.data() + 1, row, bpp);
+            emit(r * row, cur.data() + 1, row);
+            std::swap(cur, prev);
+            r++;
+            fill = 0;
+        }
+    }
+};
+
+}  // namespace
+
+void inflate_png_seq(Bytes in, size_t row, size_t bpp, const std::function<void(u64, const u8 *, size_t)> &emit) {
+    if (row == 0 || bpp == 0) return;
+    PngSeq R(row, bpp, emit);
+    std::function<void(const u8 *, size_t)> sink = [&](const u8 *p, size_t n) { R.feed(p, n); };
+    inflate(in, 0, 0, &sink);
+}
+
+bool inflate_parallel_png(Bytes in, unsigned nthreads, size_t row, size_t bpp,
+                          const std::function<void(u64, const u8 *, size_t)> &emit, bool release_input, u64 defer_cap,
+                          const std::function<bool(u64, u64)> *need) {
+    if (row == 0 || bpp == 0) return false;
+    const u64 S = u64(row) + 1;
+    // A run of the stream delivered in order by one thread (a zone, or consecutive zones).
+    struct Seg {
+        u64 s0 = 0, next = 0;
+        bool head = true;       // still in the row that began before s0
+        bool live = false;      // a row not using the one above was met: rows from there on are undone here
+        std::vector<u8> pend;   // raw bytes from s0 to the first live row (all of them if never live)
+        std::vector<u8> cur, prev;  // tag + row: the row being filled, the last one undone
+        size_t fill = 0;
+        // Live rows not undone yet (tag + row each), consecutive up to the last complete one, none wanted: run[0]
+        // uses no row above or uses prev; each later one uses the one before it. A wanted row undoes the run; a
+        // row using no row above drops it.
+        std::vector<std::vector<u8>> run, pool;
+        u64 r0 = 0;  // row index of run[0]
+    };
+    // Rows a run may hold before its first one is undone anyway (memory bound when nothing is wanted for long).
+    const size_t RUN_MAX = 16;
+    auto undo_run = [&](Seg &g, size_t k) {
+        for (size_t i = 0; i < k; i++) {
+            std::vector<u8> &b = g.run[i];
+            png_row(b[0], b.data() + 1, g.prev.data() + 1, row, bpp);
+            emit((g.r0 + i) * row, b.data() + 1, row);
+            std::swap(g.prev, b);
+            g.pool.push_back(std::move(b));
+        }
+        g.run.erase(g.run.begin(), g.run.begin() + ptrdiff_t(k));
+        g.r0 += k;
+    };
+    std::mutex mu;
+    std::unordered_map<std::thread::id, std::unique_ptr<Seg>> open;
+    std::map<u64, std::unique_ptr<Seg>> closed;  // by s0, waiting for the ones ahead
+    std::atomic<bool> bad{false};
+    std::atomic<u64> waiting{0};
+    PngSeq R(row, bpp, emit);  // the frontier, in order: rows waiting in segments are undone here
+    u64 F = 0;                 // stream position the frontier has reached
+    size_t peak_closed = 0;
+    u64 peak_wait = 0;
+    // Under mu.
+    auto resolve = [&] {
+        for (auto it = closed.find(F); it != closed.end(); it = closed.find(F)) {
+            Seg &g = *it->second;
+            R.feed(g.pend.data(), g.pend.size());
+            if (g.live) {
+                if (R.fill != 0) {  // pend ends at a row start
+                    bad = true;
+                    return;
+                }
+                R.r = (g.next - g.fill) / S;
+                std::swap(R.prev, g.prev);
+                std::memcpy(R.cur.data(), g.cur.data(), g.fill);
+                R.fill = g.fill;
+            } else {
+                R.feed(g.cur.data(), g.fill);
+            }
+            waiting -= g.pend.size();
+            F = g.next;
+            closed.erase(it);
+        }
+    };
+    auto close = [&](std::unique_ptr<Seg> g) {
+        if (g->live) undo_run(*g, g->run.size());  // the frontier goes on from the last row, undone
+        g->run = {};
+        g->pool = {};
+        if (!g->live) g->prev = {};
+        const u64 s0 = g->s0;
+        closed[s0] = std::move(g);
+        peak_closed = std::max(peak_closed, closed.size());
+        resolve();
+    };
+    auto feed = [&](Seg &g, const u8 *p, size_t n) {
+        u64 pos = g.next;
+        g.next += n;
+        while (n) {
+            if (g.head) {
+                const u64 o = pos % S;
+                if (o == 0) {
+                    g.head = false;
+                    continue;
+                }
+                const size_t k = size_t(std::min<u64>(n, S - o));
+                g.pend.insert(g.pend.end(), p, p + k);
+                waiting += k;
+                p += k;
+                n -= k;
+                pos += k;
+                continue;
+            }
+            const size_t k = std::min(n, size_t(S) - g.fill);
+            std::memcpy(g.cur.data() + g.fill, p, k);
+            g.fill += k;
+            p += k;
+            n -= k;
+            pos += k;
+            if (g.fill < S) break;
+            const bool above = png_needs_above(g.cur[0]);
+            if (!g.live && above) {
+                g.pend.insert(g.pend.end(), g.cur.begin(), g.cur.end());
+                waiting += S;
+            } else {
+                g.live = true;
+                const u64 r = (pos - S) / S;
+                if (!above)
+                    while (!g.run.empty()) {
+                        g.pool.push_back(std::move(g.run.back()));
+                        g.run.pop_back();
+                    }
+                if (g.run.empty()) g.r0 = r;
+                std::vector<u8> nb;
+                if (!g.pool.empty()) {
+                    nb = std::move(g.pool.back());
+                    g.pool.pop_back();
+                } else {
+                    nb.resize(S);
+                }
+                std::swap(g.cur, nb);
+                g.run.push_back(std::move(nb));
+                if (!need || (*need)(r * row, row))
+                    undo_run(g, g.run.size());
+                else if (g.run.size() > RUN_MAX)
+                    undo_run(g, 1);
+            }
+            g.fill = 0;
+        }
+        const u64 w = waiting.load();
+        if (w > peak_wait) peak_wait = w;
+        if (w > defer_cap) bad = true;
+    };
+    std::function<void(u64, const u8 *, size_t)> deliver = [&](u64 pos, const u8 *p, size_t n) {
+        if (bad) return;
+        Seg *g;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            std::unique_ptr<Seg> &slot = open[std::this_thread::get_id()];
+            if (slot && slot->next != pos) close(std::move(slot));
+            if (!slot) {
+                slot = std::make_unique<Seg>();
+                slot->s0 = slot->next = pos;
+                slot->cur.resize(S);
+                slot->prev.resize(S);
+            }
+            g = slot.get();
+        }
+        feed(*g, p, n);
+    };
+    const bool ok = inflate_parallel(in, nthreads, deliver, nullptr, release_input);
+    if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "png: peak waiting %.1f MB in %zu segments\n", double(peak_wait) / 1e6, peak_closed);
+    if (!ok) return false;
+    std::lock_guard<std::mutex> lk(mu);
+    for (auto &[id, g] : open)
+        if (g) close(std::move(g));
+    return !bad && closed.empty();
 }
 
 Result<bool> unpredict(std::vector<u8> &data, int predictor, int colors, int bpc, int columns) {

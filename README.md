@@ -91,6 +91,11 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   output resolved straight into place, 32 bytes at a time with AVX2 (`PARROCHA_NOFEED16=1`: converted to a
   scratch piece and copied); so does a big mesh stream (`PARROCHA_NOBIGSTREAM16=1`). The zone buffers of a
   parallel inflate are freed by a detached thread instead of before it returns (~2 ms; `PARROCHA_NOASYNCFREE=1`).
+  A huge image with a PNG predictor (8-bit samples) is undone as it streams: each zone of the parallel inflate
+  undoes its rows from its first row that does not use the row above (None or Sub), and only the rows that
+  have samples or that a sampled row below depends on; the rows before that wait for the zones ahead and are
+  undone in order. Exact (same bytes as the sequential decoder); if rows that all use the row above pile up
+  past 256 MB, the stream is decoded again on one thread (`PARROCHA_NOPINFLATE=1` always does).
   The result is identical either way. Not yet: JBIG2, JPEG 2000. Standard security handler with the
   empty user password (RC4 and AES-128, `/V` 1, 2 and 4).
 - **Content**: a pipelined lexer (chunks lexed in parallel, stitched in order; each run of numbers arrives with its

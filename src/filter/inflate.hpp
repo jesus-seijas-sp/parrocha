@@ -39,6 +39,22 @@ bool inflate_parallel(Bytes in, unsigned nthreads, const std::function<void(u64,
 // read only a few of the bytes (image sampling), so the rest are never converted. want() is not consulted
 // for them. PARROCHA_NORAWDELIVER=1 converts everything (deliver only).
 
+// PNG predictors (10..15) on a streamed inflate. The stream is rows of 1 + `row` bytes (tag, then the row); each
+// row goes to emit(pos, data, row) undone, with pos its place in the undone stream (r * row). A trailing partial
+// row is dropped, as unpredict() does.
+// Parallel: each zone of inflate_parallel undoes its rows on its own from its first row that does not use the row
+// above (tag None, Sub or unknown); the rows before it wait, raw, until the zones ahead are done, and are undone
+// in order then. emit is called concurrently with disjoint rows, each row once. Returns false when the stream could
+// not be split, a zone failed, or more than defer_cap bytes were waiting at once (rows that all use the row above):
+// some rows may already have been emitted, so callers emit everything again (inflate_png_seq).
+// need(pos, n), optional: whether the caller wants the row at pos. Rows it does not want, and that no wanted row
+// below uses (through a run of rows each using the one above), may be left undone and not emitted.
+bool inflate_parallel_png(Bytes in, unsigned nthreads, size_t row, size_t bpp,
+                          const std::function<void(u64, const u8 *, size_t)> &emit, bool release_input, u64 defer_cap,
+                          const std::function<bool(u64, u64)> *need = nullptr);
+// The same on this thread, in order.
+void inflate_png_seq(Bytes in, size_t row, size_t bpp, const std::function<void(u64, const u8 *, size_t)> &emit);
+
 // PNG (10..15) and TIFF (2) predictors, in place on `data` (rows of `columns` samples).
 Result<bool> unpredict(std::vector<u8> &data, int predictor, int colors, int bpc, int columns);
 

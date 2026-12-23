@@ -9568,7 +9568,36 @@ private:
         } else if (total > (u64(256) << 20)) {
             auto sp = doc_.filter_specs(xo);
             bool streamed = false;
-            if (sp && sp->size() == 1 && (*sp)[0].name == st_.intern("FlateDecode") && (*sp)[0].predictor <= 1) {
+            // PNG predictors (8-bit samples): rows are undone as they come out, zone by zone (inflate_parallel_png).
+            const FilterSpec *png = sp && sp->size() == 1 && (*sp)[0].name == st_.intern("FlateDecode") && (*sp)[0].predictor >= 10 &&
+                                            (*sp)[0].predictor <= 15 && (*sp)[0].bpc == 8 && (*sp)[0].colors >= 1 && (*sp)[0].colors <= 32 &&
+                                            (*sp)[0].columns >= 1 && (*sp)[0].columns <= (1 << 24)
+                                        ? &(*sp)[0]
+                                        : nullptr;
+            if (png) {
+                const StreamInfo &si = st_.stream(xo);
+                Bytes f = doc_.file();
+                if (si.offset < f.n) {
+                    Bytes raw = f.sub(size_t(si.offset), size_t(std::min<u64>(si.length, f.n - si.offset)));
+                    unsigned nt = std::max(1u, std::min(64u, cpu_count()));
+                    const size_t prow = size_t(png->colors) * size_t(png->columns), pbpp = size_t(png->colors);
+                    // Rows that all use the row above wait in memory until the zones ahead are done; past this
+                    // much, the stream is decoded again on one thread.
+                    // Rows with no sample are left undone unless a sampled row below needs them.
+                    std::function<bool(u64, u64)> need = [&](u64 pos, u64 n) {
+                        i64 r0 = i64(pos / rowbytes), r1 = std::min<i64>(IH - 1, i64((pos + n - 1) / rowbytes));
+                        return r0 < IH && cnt[size_t(r1) + 1] > cnt[size_t(r0)];
+                    };
+                    streamed = !getenv("PARROCHA_NOPINFLATE") &&
+                               inflate_parallel_png(raw, nt, prow, pbpp, deliver, true, u64(256) << 20, &need);
+                    if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "image: parallel inflate+png %s at %.3fs\n", streamed ? "yes" : "no", clk() - ti0);
+                    if (!streamed) {
+                        inflate_png_seq(raw, prow, pbpp, deliver);
+                        streamed = true;
+                    }
+                }
+            }
+            if (!png && sp && sp->size() == 1 && (*sp)[0].name == st_.intern("FlateDecode") && (*sp)[0].predictor <= 1) {
                 const StreamInfo &si = st_.stream(xo);
                 Bytes f = doc_.file();
                 if (si.offset < f.n) {

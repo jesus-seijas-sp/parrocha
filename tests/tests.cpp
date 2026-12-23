@@ -112,6 +112,58 @@ static void inflate_tests() {
     CHECK(!j.complete || j.out.size() < (1 << 20));
 }
 
+// Streamed PNG predictor (inflate_png_seq) against unpredict(): random rows, each with a random filter (all five
+// plus an unknown tag), forward-filtered here and wrapped in stored deflate blocks of awkward sizes.
+static void png_stream() {
+    u64 x = 0x9e3779b97f4a7c15ull;
+    auto rnd = [&] { x ^= x << 13; x ^= x >> 7; x ^= x << 17; return x; };
+    for (int t = 0; t < 12; t++) {
+        const size_t bpp = size_t(1 + t % 4), cols = size_t(1 + rnd() % 300), row = bpp * cols, rows = size_t(1 + rnd() % 60);
+        std::vector<u8> img(row * rows), filt;
+        for (auto &v : img) v = u8(rnd() % 7 == 0 ? rnd() : (&v - img.data()) * 3 / bpp);
+        std::vector<u8> zero(row, 0);
+        for (size_t r = 0; r < rows; r++) {
+            const u8 ft = u8(rnd() % 6 == 5 ? 7 : rnd() % 5);
+            const u8 *cur = img.data() + r * row, *up = r ? cur - row : zero.data();
+            filt.push_back(ft);
+            for (size_t i = 0; i < row; i++) {
+                const int a = i >= bpp ? cur[i - bpp] : 0, b = up[i], c = i >= bpp ? up[i - bpp] : 0;
+                int pr = 0;
+                if (ft == 1) pr = a;
+                else if (ft == 2) pr = b;
+                else if (ft == 3) pr = (a + b) >> 1;
+                else if (ft == 4) {
+                    const int pa = std::abs(b - c), pb = std::abs(a - c), pc = std::abs(a + b - 2 * c);
+                    pr = (pa <= pb && pa <= pc) ? a : pb <= pc ? b : c;
+                }
+                filt.push_back(u8(cur[i] - pr));
+            }
+        }
+        if (t % 3 == 0) filt.resize(filt.size() - 1 - rnd() % 3);  // a trailing partial row is dropped
+        std::vector<u8> z = {0x78, 0x01};
+        for (size_t o = 0; o < filt.size() || o == 0;) {
+            const size_t n = std::min<size_t>(filt.size() - o, 1 + rnd() % 997);
+            const bool last = o + n >= filt.size();
+            z.push_back(last ? 1 : 0);
+            z.push_back(u8(n)); z.push_back(u8(n >> 8)); z.push_back(u8(~n)); z.push_back(u8(~n >> 8));
+            z.insert(z.end(), filt.begin() + ptrdiff_t(o), filt.begin() + ptrdiff_t(o + n));
+            o += n;
+            if (last) break;
+        }
+        std::vector<u8> want = filt;
+        CHECK(unpredict(want, 15, int(bpp), 8, int(cols)).has_value());
+        std::vector<u8> got(want.size(), 0xaa);
+        size_t emitted = 0;
+        std::function<void(u64, const u8 *, size_t)> emit = [&](u64 pos, const u8 *p, size_t n) {
+            CHECK(n == row && pos % row == 0 && pos + n <= got.size());
+            if (pos + n <= got.size()) std::memcpy(got.data() + pos, p, n);
+            emitted += n;
+        };
+        inflate_png_seq(Bytes{z.data(), z.size()}, row, bpp, emit);
+        CHECK(got == want && emitted == want.size());
+    }
+}
+
 // TokenPipe must give exactly the sequential token stream, whatever crosses its chunk cuts. Numbers compare by
 // value (the interpreter's view): the pipe may hand a run of them with the keyword after them as one OpNums token.
 static std::pair<int, std::string> tok_key(const Token &t) {
@@ -687,6 +739,7 @@ int main() {
     lexer_numbers();
     lexer();
     inflate_tests();
+    png_stream();
     tree_scanners();
     printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
     return failures;
