@@ -10173,7 +10173,8 @@ private:
             auto arg = [&](int i, int count) { return nn >= count ? num[nn - count + i] : 0.0; };
             bool ok_args = true;
             auto need = [&](int c) { ok_args = nn >= c; return ok_args; };
-            if (op.size() == 1) {
+            // ' and " are text operators, handled with the others below.
+            if (op.size() == 1 && op[0] != '\'' && op[0] != '"') {
                 switch (op[0]) {
                 case 'q':
                     if (gs_.size() < 4096) gs_.push_back(g());
