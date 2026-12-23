@@ -58,7 +58,7 @@ private:
     bool cid_ = false;
     std::unordered_map<u32, std::unique_ptr<GlyphPath>> cache_;
     std::string sid_name(u32 sid) const;
-    bool run(u32 gid, GlyphPath &out);
+    bool run(u32 gid, GlyphPath &out, int seac_depth = 0);
 };
 
 }  // namespace parrocha

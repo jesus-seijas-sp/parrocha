@@ -374,7 +374,27 @@ bool Type1Font::run(const std::vector<u8> &cs, GlyphPath &out, int depth, T1Stat
             int e = cs[i++];
             switch (e) {
             case 0: case 1: case 2: s.sp = 0; break;  // dotsection, vstem3, hstem3
-            case 6: s.sp = 0; break;                   // seac: accented composites not drawn yet
+            case 6: {  // seac: asb adx ady bchar achar; the base, then the accent moved by (adx - asb, ady)
+                if (s.sp >= 5 && depth == 0) {
+                    const double asb = a[0], adx = a[1], ady = a[2];
+                    const char *bn = standard_name(int(a[3])), *an = standard_name(int(a[4]));
+                    auto bi = bn ? charstrings_.find(bn) : charstrings_.end();
+                    auto ai = an ? charstrings_.find(an) : charstrings_.end();
+                    if (s.open) { out.verbs.push_back(3); s.open = false; }
+                    if (bi != charstrings_.end() && ai != charstrings_.end()) {
+                        const double w = out.width;
+                        GlyphPath base, acc;
+                        T1State sb, sa;
+                        if (run(bi->second, base, 1, sb)) out.append(base, 0, 0);
+                        if (run(ai->second, acc, 1, sa)) out.append(acc, adx - asb, ady);
+                        out.width = w;
+                    }
+                    s.done = true;
+                    return true;
+                }
+                s.sp = 0;
+                break;
+            }
             case 7:  // sbw
                 if (s.sp >= 4) { s.x = a[0]; s.y = a[1]; out.width = a[2]; }
                 s.sp = 0;

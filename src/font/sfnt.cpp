@@ -504,7 +504,7 @@ const GlyphPath *CffFont::glyph(u32 gid) {
 }
 
 // Type 2 charstring interpreter (outline and width only; hints are skipped).
-bool CffFont::run(u32 gid, GlyphPath &out) {
+bool CffFont::run(u32 gid, GlyphPath &out, int seac_depth) {
     const Priv &pv = privs_[fd_select_.empty() || gid >= fd_select_.size() || fd_select_[gid] >= privs_.size() ? 0 : fd_select_[gid]];
     PB pb{out, {1, 0, 0, 1, 0, 0}};
     double st[48];
@@ -671,10 +671,23 @@ bool CffFont::run(u32 gid, GlyphPath &out) {
             if (depth == 0) return false;
             { Frame fr = stack[--depth]; a = fr.a; b = fr.b; }
             break;
-        case 14:  // endchar (seac form ignored)
+        case 14: {  // endchar; with four more operands, seac: a base glyph and an accent (StandardEncoding codes)
             if (!width_done && (sp == 1 || sp == 5)) out.width = pv.nominal_w + st[0];
             pb.close();
+            if ((sp == 4 || sp == 5) && seac_depth == 0 && !cid_) {
+                const int k = sp - 4;
+                const double adx = st[k], ady = st[k + 1];
+                const int bc = int(st[k + 2]), ac = int(st[k + 3]);
+                const char *bn = standard_name(bc), *an = standard_name(ac);
+                auto bi = bn ? by_name_.find(bn) : by_name_.end(), ai = an ? by_name_.find(an) : by_name_.end();
+                if (bi != by_name_.end() && ai != by_name_.end()) {
+                    GlyphPath base, acc;
+                    if (run(bi->second, base, 1)) out.append(base, 0, 0);
+                    if (run(ai->second, acc, 1)) out.append(acc, adx, ady);
+                }
+            }
             return true;
+        }
         case 12: {
             if (a >= b) return false;
             u32 e = d[a++];

@@ -160,7 +160,7 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   columns from the annulus; only rows it leaves undecided read the polygon, one chain when one side is settled
   (`PARROCHA_NC_NODISK=1` reads the polygon for every row). Clips are flattened and classified (convex, disk)
   four points at a time (`PARROCHA_NC_NOSIMD=1`: one at a time). The result is identical either way.
-- **Fonts**: Type 1 (with its charstring interpreter), CFF/Type 1C, TrueType (with composite glyphs), Type 3,
+- **Fonts**: Type 1 (with its charstring interpreter), CFF/Type 1C (both with seac accented composites), TrueType (with composite glyphs), Type 3,
   and CID-keyed composite fonts (embedded CMaps with mixed-width codespaces, vertical writing).
 - **Functions and shadings**: programs the compiler does not take (branches that leave different stack depths,
   the outputs being the values left on top) are interpreted point by point instead. Function-based shadings with
@@ -231,7 +231,9 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   `PARROCHA_NOMESHPRE=1` keeps every triangle of a chunk). The result is identical either way.
 - **Colour**: DeviceCMYK without a profile goes through a 9×9×9×9 grid sampled from PDFium's rendering
   (BSD-3-Clause), interpolated quadrilinearly, so it looks like it does in the mature readers instead of
-  `1 − min(1, c + k)` (`PARROCHA_NAIVECMYK=1`). Separation and DeviceN take up to 32 colorants.
+  `1 − min(1, c + k)` (`PARROCHA_NAIVECMYK=1`). Separation and DeviceN take up to 32 colorants. CalRGB and
+  CalGray go through their Gamma, Matrix and WhitePoint to sRGB (`PARROCHA_NOCAL=1`: as DeviceRGB / DeviceGray).
+  Image masks take pattern fills; references inside /BBox and /Rect arrays are resolved.
 - **Patterns**: coloured tiling patterns are sampled point by point through any depth of nesting, down to the
   level where a cell is smaller than a pixel, below which a cell contributes its exact average colour.
   When a pattern's step is a whole number of device pixels on both axes (no rotation or shear), one period of

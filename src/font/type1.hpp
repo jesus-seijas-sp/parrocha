@@ -15,6 +15,14 @@ struct GlyphPath {
     std::vector<u8> verbs;
     std::vector<float> pts;  // x, y pairs in glyph space
     double width = 0;        // advance from hsbw/sbw
+    // Appends another outline moved by (dx, dy): the components of a seac composite.
+    void append(const GlyphPath &o, double dx, double dy) {
+        verbs.insert(verbs.end(), o.verbs.begin(), o.verbs.end());
+        for (size_t i = 0; i + 1 < o.pts.size(); i += 2) {
+            pts.push_back(float(o.pts[i] + dx));
+            pts.push_back(float(o.pts[i + 1] + dy));
+        }
+    }
 };
 
 class Type1Font {

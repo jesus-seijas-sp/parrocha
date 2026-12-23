@@ -664,7 +664,7 @@ struct PdfFn {
 
 // A colour space beyond the device families: converts its components to RGB.
 struct ColorConv {
-    enum K { Device, Tint, Indexed, Lab } k = Device;
+    enum K { Device, Tint, Indexed, Lab, Cal } k = Device;
     int nin = 1;
     int dev_n = 3;                    // Device: 1, 3 or 4 components
     std::unique_ptr<PdfFn> fn;        // Tint: tint transform
@@ -673,6 +673,7 @@ struct ColorConv {
     int hival = 0;
     double wp[3] = {0.9505, 1, 1.089}, range[4] = {-100, 100, -100, 100};
     double init[32] = {};  // initial colour components
+    double gamma[3] = {1, 1, 1}, mtx[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};  // CalRGB / CalGray (nin 1: gamma[0] only)
 
     void rgb(const double *v, float out[3]) const {
         switch (k) {
@@ -714,6 +715,29 @@ struct ColorConv {
                 return float(c <= 0.0031308 ? 12.92 * c : 1.055 * std::pow(c, 1 / 2.4) - 0.055);
             };
             out[0] = enc(r); out[1] = enc(gg); out[2] = enc(bb);
+            return;
+        }
+        case Cal: {
+            // ISO 32000-1 §8.6.5.2-3: components to the power Gamma, through Matrix to XYZ relative to the white
+            // point, scaled onto D65 (as Lab above), then sRGB.
+            auto enc = [](double c) {
+                c = std::clamp(std::isfinite(c) ? c : 0.0, 0.0, 1.0);
+                return float(c <= 0.0031308 ? 12.92 * c : 1.055 * std::pow(c, 1 / 2.4) - 0.055);
+            };
+            if (nin == 1) {
+                const double Y = std::pow(std::clamp(std::isfinite(v[0]) ? v[0] : 0.0, 0.0, 1.0), gamma[0]);
+                out[0] = out[1] = out[2] = enc(Y);
+                return;
+            }
+            double c[3];
+            for (int i = 0; i < 3; i++) c[i] = std::pow(std::clamp(std::isfinite(v[i]) ? v[i] : 0.0, 0.0, 1.0), gamma[i]);
+            double X = mtx[0] * c[0] + mtx[3] * c[1] + mtx[6] * c[2];
+            double Y = mtx[1] * c[0] + mtx[4] * c[1] + mtx[7] * c[2];
+            double Z = mtx[2] * c[0] + mtx[5] * c[1] + mtx[8] * c[2];
+            if (wp[0] > 0 && wp[1] > 0 && wp[2] > 0) { X *= 0.9505 / wp[0]; Y *= 1 / wp[1]; Z *= 1.089 / wp[2]; }
+            out[0] = enc(3.2406 * X - 1.5372 * Y - 0.4986 * Z);
+            out[1] = enc(-0.9689 * X + 1.8758 * Y + 0.0415 * Z);
+            out[2] = enc(0.0557 * X - 0.2040 * Y + 1.0570 * Z);
             return;
         }
         }
@@ -4609,7 +4633,7 @@ private:
         TRY(xs, doc_.get(pat, st_.intern("XStep")));
         TRY(ys, doc_.get(pat, st_.intern("YStep")));
         if (!bb.is(Kind::Array) || bb.a != 4 || !xs.is_num() || !ys.is_num()) return false;
-        for (int i = 0; i < 4; i++) pi.bbox[i] = st_.array(bb)[size_t(i)].num();
+        for (int i = 0; i < 4; i++) pi.bbox[i] = rnum(st_.array(bb)[size_t(i)]);
         if (pi.bbox[0] > pi.bbox[2]) std::swap(pi.bbox[0], pi.bbox[2]);
         if (pi.bbox[1] > pi.bbox[3]) std::swap(pi.bbox[1], pi.bbox[3]);
         pi.xstep = std::fabs(xs.num());
@@ -5223,8 +5247,37 @@ private:
             return doc_.resolve(st_.array(cs)[i]);
         };
         auto device = [&](int n) { ci.n = n; return ci; };
-        if (f == "DeviceGray" || f == "G" || f == "CalGray") return device(1);
-        if (f == "DeviceRGB" || f == "RGB" || f == "CalRGB") return device(3);
+        if (f == "DeviceGray" || f == "G") return device(1);
+        if (f == "DeviceRGB" || f == "RGB") return device(3);
+        if (f == "CalRGB" || f == "CalGray") {
+            // PARROCHA_NOCAL=1: as DeviceRGB / DeviceGray.
+            static const bool nocal = getenv("PARROCHA_NOCAL") != nullptr;
+            const bool rgbk = f == "CalRGB";
+            TRY(d, arg(1));
+            if (nocal || !d.is(Kind::Dict)) return device(rgbk ? 3 : 1);
+            auto conv = std::make_shared<ColorConv>();
+            conv->k = ColorConv::Cal;
+            conv->nin = rgbk ? 3 : 1;
+            auto nums = [&](const char *key, double *dst, u32 n) -> Result<bool> {
+                TRY(a, doc_.get(d, st_.intern(key)));
+                if (n == 1 && a.is_num()) { dst[0] = a.num(); return true; }
+                if (!a.is(Kind::Array) || a.a != n) return false;
+                for (u32 i = 0; i < n; i++) {
+                    TRY(e, doc_.resolve(st_.array(a)[i]));
+                    if (!e.is_num() || !std::isfinite(e.num())) return false;
+                    dst[i] = e.num();
+                }
+                return true;
+            };
+            TRY(okw, nums("WhitePoint", conv->wp, 3));
+            if (!okw || conv->wp[1] <= 0) return device(rgbk ? 3 : 1);
+            TRYV(nums("Gamma", conv->gamma, rgbk ? 3 : 1));
+            if (rgbk) TRYV(nums("Matrix", conv->mtx, 9));
+            for (double &gm : conv->gamma) if (!(gm > 0 && gm < 100)) gm = 1;
+            ci.n = conv->nin;
+            ci.conv = conv;
+            return ci;
+        }
         if (f == "DeviceCMYK" || f == "CMYK") return device(4);
         if (f == "Pattern") {
             if (cs.is(Kind::Array) && cs.a >= 2) {
@@ -6380,7 +6433,7 @@ private:
             auto f0 = doc_.resolve(st_.array(cso)[0]);
             if (f0 && f0->is(Kind::Name)) {
                 auto fam = st_.name_str(f0->a);
-                if (fam != "ICCBased" && fam != "CalRGB" && fam != "CalGray") return shade_fn_generic(sh, cso, fo, dom, sm, res);
+                if (fam != "ICCBased") return shade_fn_generic(sh, cso, fo, dom, sm, res);
             }
         }
         std::shared_ptr<Type4> fn = *fnr;
@@ -6554,6 +6607,13 @@ private:
     }
 
     GState &g() { return gs_.back(); }
+
+    // A number from an array item that may be an indirect reference (some writers put one in a /BBox).
+    double rnum(const Obj &o) {
+        if (!o.is(Kind::Ref)) return o.num();
+        auto r = doc_.resolve(o);
+        return r && r->is_num() ? r->num() : 0;
+    }
 
     double tol() const { return 0.2; }
 
@@ -8787,7 +8847,7 @@ private:
         }
         double bb[4] = {-1e9, -1e9, 1e9, 1e9};
         TRY(bbo, doc_.get(gf, st_.intern("BBox")));
-        if (bbo.is(Kind::Array) && bbo.a == 4) for (int i = 0; i < 4; i++) bb[i] = st_.array(bbo)[size_t(i)].num();
+        if (bbo.is(Kind::Array) && bbo.a == 4) for (int i = 0; i < 4; i++) bb[i] = rnum(st_.array(bbo)[size_t(i)]);
         const Mat mm = fm.then(ctm0);
         // Cache: the same mask group under the same matrix and backdrop gives the same coverage.
         u64 ck = key * 0x9E3779B97F4A7C15ull ^ u64(lumin);
@@ -9960,6 +10020,27 @@ private:
             // Stencil: coverage = painting samples / 16, in the current fill colour.
             std::vector<float> cov(npx, 0.f);
             for (size_t i = 0; i < scol.size(); i++) cov[spix[i]] += sbytes[i] * (1.f / (255.f * 16.f));
+            if (g().fill_pattern) {  // a stencil filled with a pattern: its coverage as a mask
+                if (g().fill_pat.is(Kind::Null)) { stats.skipped++; return true; }
+                SpanMask pm;
+                pm.y0 = y0;
+                pm.h = h;
+                pm.row.resize(size_t(h) + 1);
+                for (int r = 0; r < h; r++) {
+                    pm.row[size_t(r)] = u32(pm.spans.size());
+                    const float *cr = cov.data() + size_t(r) * size_t(w);
+                    for (int c = 0; c < w;) {
+                        const float a = std::min(1.f, cr[c]);
+                        int e = c + 1;
+                        while (e < w && std::min(1.f, cr[e]) == a) e++;
+                        if (a > 0) pm.spans.push_back({x0 + c, x0 + e, a});
+                        c = e;
+                    }
+                }
+                pm.row[size_t(h)] = u32(pm.spans.size());
+                if (!paint_pattern(pm, g().fill_pat, g().fa, g().fill_pcol)) stats.skipped++;
+                return true;
+            }
             const float fc[3] = {g().fill[0], g().fill[1], g().fill[2]};
             SpanMask m;
             m.y0 = y0;
@@ -10096,7 +10177,7 @@ private:
             auto bbo = doc_.get(form, st_.intern("BBox"));
             if (!rect || !rect->is(Kind::Array) || rect->a != 4 || !bbo || !bbo->is(Kind::Array) || bbo->a != 4) continue;
             double r[4], b[4];
-            for (int k = 0; k < 4; k++) { r[k] = st_.array(*rect)[size_t(k)].num(); b[k] = st_.array(*bbo)[size_t(k)].num(); }
+            for (int k = 0; k < 4; k++) { r[k] = rnum(st_.array(*rect)[size_t(k)]); b[k] = rnum(st_.array(*bbo)[size_t(k)]); }
             Mat fm;
             if (auto mo = doc_.get(form, st_.intern("Matrix")); mo && mo->is(Kind::Array) && mo->a == 6) {
                 auto v = st_.array(*mo);
@@ -10155,7 +10236,7 @@ private:
         if (bb.is(Kind::Array) && bb.a == 4) {
             auto a = st_.array(bb);
             double v[4];
-            for (int i = 0; i < 4; i++) v[i] = a[size_t(i)].num();
+            for (int i = 0; i < 4; i++) v[i] = rnum(a[size_t(i)]);
             // Device bounds of the BBox: forms entirely off the canvas or the clip draw nothing (exact cull).
             Rect dr = Rect::none();
             for (Pt c : {Pt{v[0], v[1]}, Pt{v[2], v[1]}, Pt{v[2], v[3]}, Pt{v[0], v[3]}}) dr.add(g().ctm.apply(c));

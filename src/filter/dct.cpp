@@ -601,7 +601,7 @@ Result<std::vector<u8>> dct_decode(Bytes in, u64 max_out, int *width, int *heigh
         switch (m) {
         case 0xC0: case 0xC1: TRYV(j.sof(s, sl, max_out)); break;
         case 0xC2:
-            if (sl >= 6 && u64(s[1] << 8 | s[2]) * u64(s[3] << 8 | s[4]) * 2 * s[5] > max_out)  // coefficients
+            if (sl >= 6 && u64(s[1] << 8 | s[2]) * u64(s[3] << 8 | s[4]) * 2 * s[5] > 2 * max_out)  // coefficients
                 return fail(Err::Budget, "progressive JPEG exceeds the budget");
             j.progressive = true;
             TRYV(j.sof(s, sl, max_out));
