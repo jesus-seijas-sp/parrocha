@@ -412,8 +412,14 @@ Result<Obj> Document::parse_indirect_at(u64 off, i64 expect_num) {
     bool len_ok = false;
     Obj lo = st_.get(o, n_Length);
     if (lo.is(Kind::Ref)) {
-        if (lo.i != num) {
+        // A /Length is an integer object: resolving it never needs to read another stream. Nested here (a
+        // /Length pointing at a stream whose /Length points at the next...), the depth is bounded instead of
+        // taking one stack level per link; past it the length is found from "endstream".
+        static thread_local int len_depth = 0;
+        if (lo.i != num && len_depth < 4) {
+            len_depth++;
             auto r = resolve(lo);
+            len_depth--;
             if (r) lo = *r;
         }
     }
