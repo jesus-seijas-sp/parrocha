@@ -405,6 +405,7 @@ struct FontEntry {
     std::shared_ptr<TrueTypeFont> tt;  // embedded TrueType (simple or CIDFontType2)
     std::shared_ptr<CffFont> cff;      // embedded CFF (Type1C, CIDFontType0C, OpenType)
     u32 gid[256] = {};                 // simple TrueType: code → glyph id (0 none)
+    bool gid0[256] = {};               // ... unless the cmap maps the code to glyph 0 on purpose
     bool cid = false;                  // Type0: 2-byte codes (Identity CMaps), CID → GID
     std::vector<u16> cid2gid;          // empty: identity
     std::unordered_map<u32, double> cidw;  // CID → width / 1000
@@ -445,7 +446,13 @@ struct FontEntry {
     }
     bool outline() const { return t1 || tt || cff; }
     const double *fm() const { return t1 ? t1->matrix : tt ? tt->matrix : cff ? cff->matrix : nullptr; }
+    std::unordered_map<u32, std::string> cid_names;  // a substituted Type0 font: CID → glyph of `t1`
+    bool stretch = false;  // a substitute: each glyph scaled horizontally to the width the PDF gives it
     const GlyphPath *glyph_cid(u32 c) {
+        if (t1 && !tt && !cff) {
+            auto it = cid_names.find(c);
+            return it != cid_names.end() ? t1->glyph(it->second) : nullptr;
+        }
         u32 g = cid2gid.empty() ? c : c < cid2gid.size() ? cid2gid[c] : 0;
         if (tt) return g ? tt->glyph(g) : nullptr;
         if (cff) { g = cff->cid_keyed() ? cff->gid_of_cid(c) : g; return g ? cff->glyph(g) : nullptr; }
@@ -466,7 +473,7 @@ struct FontEntry {
         uintptr_t v = glyph_cache[ch];
         if (v == 0) {
             const GlyphPath *gp = (t1 && !names[ch].empty()) ? t1->glyph(names[ch])
-                                  : tt                            ? (gid[ch] ? tt->glyph(gid[ch]) : nullptr)
+                                  : tt                            ? (gid[ch] || gid0[ch] ? tt->glyph(gid[ch]) : nullptr)
                                   : (cff && !names[ch].empty())   ? cff->glyph_named(names[ch])
                                                                   : nullptr;
             v = gp ? uintptr_t(gp) : 1;
@@ -7852,6 +7859,11 @@ private:
                 if (c >= 127 && c < 160) continue;
                 if (const char *nm = win_ansi_name(c)) t.emplace(nm, u32(c));
             }
+            // Every other glyph name of the URW fonts, with the code point their own TrueType versions give it.
+            static const std::pair<const char *, u32> ext[] = {
+#include "glyph_names.inc"
+            };
+            for (const auto &[nm, u] : ext) t.emplace(nm, u);
             return t;
         }();
         auto it = table.find(n);
@@ -7934,6 +7946,70 @@ private:
             }
             ops.clear();
         }
+    }
+
+    // A /ToUnicode CMap's bfchar and bfrange mappings: code → the first Unicode character of its string.
+    static std::vector<std::pair<u32, u32>> parse_tounicode(Bytes b) {
+        std::vector<std::pair<u32, u32>> out;
+        struct Tk { int kind; u32 v; size_t n; std::string s; };  // 0 hex string (v: value, n: bytes), 1 '[', 2 ']', 3 word
+        std::vector<Tk> toks;
+        for (size_t i = 0; i < b.n && toks.size() < (size_t(1) << 20);) {
+            const u8 c = b.p[i];
+            if (c == '<' && i + 1 < b.n && b.p[i + 1] != '<') {
+                std::string hex;
+                for (i++; i < b.n && b.p[i] != '>'; i++)
+                    if (std::isxdigit(b.p[i])) hex.push_back(char(b.p[i]));
+                i++;
+                Tk t{0, 0, (hex.size() + 1) / 2, hex};
+                toks.push_back(t);
+            } else if (c == '[' || c == ']') {
+                toks.push_back({c == '[' ? 1 : 2, 0, 0, {}});
+                i++;
+            } else if (std::isalnum(c) || c == '.') {
+                size_t j = i;
+                while (j < b.n && (std::isalnum(b.p[j]) || b.p[j] == '.')) j++;
+                toks.push_back({3, 0, 0, std::string(reinterpret_cast<const char *>(b.p + i), j - i)});
+                i = j;
+            } else if (c == '%') {
+                while (i < b.n && b.p[i] != '\n' && b.p[i] != '\r') i++;
+            } else {
+                i++;
+            }
+        }
+        auto num = [](const std::string &h) { u32 v = 0; for (size_t k = 0; k < h.size() && k < 8; k++) v = v << 4 | u32(std::isdigit(h[k]) ? h[k] - '0' : (std::tolower(h[k]) - 'a' + 10)); return v; };
+        auto first_char = [](const std::string &h) -> u32 {  // UTF-16BE: the first character (a surrogate pair too)
+            auto unit = [&](size_t at) -> u32 {
+                u32 v = 0;
+                for (size_t k = at; k < at + 4 && k < h.size(); k++) v = v << 4 | u32(std::isdigit(h[k]) ? h[k] - '0' : (std::tolower(h[k]) - 'a' + 10));
+                return v;
+            };
+            if (h.size() < 4) return h.empty() ? 0 : unit(0);
+            const u32 a = unit(0);
+            if (a >= 0xD800 && a < 0xDC00 && h.size() >= 8) return 0x10000 + ((a - 0xD800) << 10) + (unit(4) - 0xDC00);
+            return a;
+        };
+        for (size_t i = 0; i < toks.size(); i++) {
+            if (toks[i].kind != 3) continue;
+            if (toks[i].s == "beginbfchar") {
+                for (i++; i + 1 < toks.size() && toks[i].kind == 0 && toks[i + 1].kind == 0; i += 2)
+                    out.push_back({num(toks[i].s), first_char(toks[i + 1].s)});
+            } else if (toks[i].s == "beginbfrange") {
+                for (i++; i + 2 < toks.size() && toks[i].kind == 0 && toks[i + 1].kind == 0;) {
+                    const u32 lo = num(toks[i].s), hi = num(toks[i + 1].s);
+                    if (hi < lo || hi - lo > 65535) break;
+                    if (toks[i + 2].kind == 0) {
+                        const u32 d = first_char(toks[i + 2].s);
+                        for (u32 c = lo; c <= hi; c++) out.push_back({c, d + (c - lo)});
+                        i += 3;
+                    } else if (toks[i + 2].kind == 1) {
+                        size_t j = i + 3;
+                        for (u32 c = lo; j < toks.size() && toks[j].kind == 0; j++, c++) out.push_back({c, first_char(toks[j].s)});
+                        i = j + 1;
+                    } else break;
+                }
+            }
+        }
+        return out;
     }
 
     Result<bool> load_type0(const Obj &fd, FontEntry &fe) {
@@ -8029,6 +8105,20 @@ private:
         return true;
     }
 
+    // A standard font in place of one that is not there: the family from the descriptor's /Flags (FixedPitch 1,
+    // Serif 2, else sans), the style from the name, the way MuPDF substitutes. `desc` may be null.
+    Result<std::string> flags_stem(const Obj &desc, const std::string &basefont) {
+        i64 flags = 0;
+        if (desc.is(Kind::Dict)) {
+            TRY(fl, doc_.get(desc, st_.intern("Flags")));
+            if (fl.is_num()) flags = i64(fl.num());
+        }
+        const bool bold = basefont.find("Bold") != std::string::npos || basefont.find("Black") != std::string::npos;
+        const bool ital = basefont.find("Italic") != std::string::npos || basefont.find("Oblique") != std::string::npos;
+        const std::string fam = flags & 1 ? "Courier" : flags & 2 ? "Times" : "Helvetica";
+        return standard14_file(fam + (bold ? "Bold" : "") + (ital ? "Italic" : ""));
+    }
+
     Result<FontEntry *> load_font(const Obj &fd) {
         u64 key = fd.u;
         if (auto it = fonts_.find(key); it != fonts_.end()) return it->second.get();
@@ -8040,6 +8130,9 @@ private:
         std::string subtype = name_of(sub), basefont = name_of(base);
         std::unordered_map<std::string, double> afm;
         bool embedded = false, tt_symbolic = false;
+        // A font that is not there and not standard 14: a standard one by its flags (PARROCHA_NOFONTSUBST=1: none).
+        static const bool no_subst_any = getenv("PARROCHA_NOFONTSUBST") != nullptr;
+        TRY(desc_any, doc_.get(fd, st_.intern("FontDescriptor")));
         if (subtype == "Type1" || subtype == "MMType1") {
             TRY(desc, doc_.get(fd, st_.intern("FontDescriptor")));
             if (desc.is(Kind::Dict)) {
@@ -8062,6 +8155,7 @@ private:
             }
             if (!embedded) {
                 std::string stem = standard14_file(basefont);
+                if (stem.empty() && !no_subst_any) { TRY(fs, flags_stem(desc_any, basefont)); stem = fs; fe->stretch = true; }
                 if (!stem.empty()) fe->t1 = standard_font(stem, &afm);
             }
         } else if (subtype == "Type3") {
@@ -8075,6 +8169,35 @@ private:
             fe->t3res = r3;
         } else if (subtype == "Type0") {
             TRYV(load_type0(fd, *fe));
+            // No program (not embedded, or one that does not load) under a standard name: the URW clone, each
+            // code through /ToUnicode to the clone's glyph of that character (MuPDF substitutes the same way).
+            // PARROCHA_NOFONTSUBST=1: draw nothing, as before.
+            static const bool no_subst0 = getenv("PARROCHA_NOFONTSUBST") != nullptr;
+            if (!fe->tt && !fe->cff && !no_subst0 && fe->cmap_identity && fe->cidmap.empty()) {
+                // The family from the descendant's /Flags, as for a simple font below.
+                std::string stem;
+                {
+                    Obj desc;
+                    TRY(dfa, doc_.get(fd, st_.intern("DescendantFonts")));
+                    if (dfa.is(Kind::Array) && dfa.a >= 1) {
+                        TRY(cf, doc_.resolve(st_.array(dfa)[0]));
+                        if (cf.is(Kind::Dict)) { TRY(d, doc_.get(cf, st_.intern("FontDescriptor"))); desc = d; }
+                    }
+                    TRY(fs, flags_stem(desc, basefont));
+                    stem = fs;
+                }
+                TRY(tu, doc_.get(fd, st_.intern("ToUnicode")));
+                if (!stem.empty() && tu.is(Kind::Stream))
+                    if (auto t1 = standard_font(stem, nullptr))
+                        if (auto data = doc_.stream_data(tu)) {
+                            std::unordered_map<u32, std::string> by_uni;
+                            for (const std::string &n : t1->glyph_names())
+                                if (u32 u = glyph_unicode(n)) by_uni.emplace(u, n);
+                            for (const auto &[code, uni] : parse_tounicode(Bytes{data->data(), data->size()}))
+                                if (auto it = by_uni.find(uni); it != by_uni.end()) fe->cid_names[code] = it->second;
+                            if (!fe->cid_names.empty()) fe->t1 = t1, fe->stretch = true;
+                        }
+            }
             FontEntry *r0 = fe.get();
             fonts_[key] = std::move(fe);
             return r0;
@@ -8099,8 +8222,14 @@ private:
                 TRY(fl, doc_.get(desc, st_.intern("Flags")));
                 if (fl.is_num()) tt_symbolic = (i64(fl.num()) & 4) != 0;
             }
+            // An embedded program that does not load, or whose cmap is unusable: the standard font of its name,
+            // as MuPDF does (PARROCHA_NOFONTSUBST=1: draw nothing, as before).
+            static const bool no_subst = getenv("PARROCHA_NOFONTSUBST") != nullptr;
+            if (has_file && !no_subst && fe->tt && fe->tt->cmap_broken()) fe->tt.reset(), embedded = false;
+            if (has_file && !no_subst && !fe->tt && !fe->cff) has_file = false;
             if (!has_file) {
                 std::string stem = standard14_file(basefont);
+                if (stem.empty() && !no_subst_any) { TRY(fs, flags_stem(desc_any, basefont)); stem = fs; fe->stretch = true; }
                 if (!stem.empty()) fe->t1 = standard_font(stem, &afm);
             }
         }
@@ -8132,21 +8261,34 @@ private:
         }
         if (fe->tt) {
             TrueTypeFont &T = *fe->tt;
-            bool u31 = T.has_cmap(3, 1), u30 = T.has_cmap(3, 0), m10 = T.has_cmap(1, 0);
+            // The Unicode subtable is (3,1), else (3,10) or one of platform 0 (PARROCHA_NOUNICMAP0=1: (3,1) only).
+            static const bool only31 = getenv("PARROCHA_NOUNICMAP0") != nullptr;
+            bool u31 = only31 ? T.has_cmap(3, 1) : T.has_unicode_cmap(), u30 = T.has_cmap(3, 0), m10 = T.has_cmap(1, 0);
+            auto uni = [&](u32 code) { return only31 ? T.cmap(3, 1, code) : T.unicode_cmap(code); };
             for (int c = 0; c < 256; c++) {
                 u32 g = 0;
                 if (!tt_symbolic && u31) {
                     u32 uc = fe->names[c].empty() ? (ben.empty() ? u32(c) : 0) : glyph_unicode(fe->names[c]);
-                    if (uc) g = T.cmap(3, 1, uc);
+                    if (uc) g = uni(uc);
                 }
                 if (!g && u30)
                     for (u32 base : {0u, 0xF000u, 0xF100u, 0xF200u})
                         if ((g = T.cmap(3, 0, base + u32(c)))) break;
                 if (!g && m10) g = T.cmap(1, 0, u32(c));
-                if (!g && u31 && tt_symbolic) g = T.cmap(3, 1, u32(c));
+                if (!g && u31 && tt_symbolic) g = uni(u32(c));
+                // By glyph name through the 'post' table (ISO 32000-1 9.6.6.4, for fonts without a usable cmap).
+                // PARROCHA_NOPOSTNAMES=1: off.
+                static const bool no_post = getenv("PARROCHA_NOPOSTNAMES") != nullptr;
+                if (!g && !no_post && !fe->names[c].empty() && fe->names[c] != "#") g = T.gid_by_name(fe->names[c]);
                 if (!g && !u31 && !u30 && !m10 && u32(c) < T.num_glyphs()) g = u32(c);
+                // A (3,0) subtable that maps the code to glyph 0 on purpose: a subset font whose glyph 0 is a
+                // real character (MuPDF and PDFium draw it). PARROCHA_NOGID0=1: glyph 0 never drawn.
+                static const bool no_gid0 = getenv("PARROCHA_NOGID0") != nullptr;
+                if (!g && u30 && !no_gid0)
+                    for (u32 base : {0u, 0xF000u, 0xF100u, 0xF200u})
+                        if (T.cmap_maps_to_zero(3, 0, base + u32(c))) { fe->gid0[c] = true; break; }
                 fe->gid[c] = g;
-                if (g && fe->names[c].empty()) fe->names[c] = "#";  // drawable code without a glyph name
+                if ((g || fe->gid0[c]) && fe->names[c].empty()) fe->names[c] = "#";  // drawable code without a glyph name
             }
         }
         TRY(fc, doc_.get(fd, st_.intern("FirstChar")));
@@ -8338,6 +8480,8 @@ private:
                     }
                     if (const GlyphPath *gp = fe->glyph_for(ch)) {
                         Mat gm = Mat{fm[0], fm[1], fm[2], fm[3], fm[4], fm[5]}.then(trm);
+                        if (fe->stretch && gp->width > 0 && fe->widths[ch] > 0)
+                            gm = Mat{fe->widths[ch] / (gp->width * fm[0]), 0, 0, 1, 0, 0}.then(gm);
                         // LOD "glyph dust": a glyph under half a pixel is its ink area, spread as a box of side
                         // em/2 around its ink centroid (the expectation of point-sampled coverage).
                         if (em < 0.5 && dust_ok) {
@@ -8421,6 +8565,9 @@ private:
                 if (std::isfinite(em) && em > 0.05 && o.x > -r && o.y > -r && o.x < W + r && o.y < H + r)
                     if (const GlyphPath *gp = fe->glyph_cid(c)) {
                         Mat gm = Mat{fm[0], fm[1], fm[2], fm[3], fm[4], fm[5]}.then(trm);
+                        // A substituted font: each glyph stretched to the advance /W gives it, as MuPDF does.
+                        if (fe->stretch && gp->width > 0 && !fe->vertical)
+                            gm = Mat{fe->cid_width(c) * 1000.0 / gp->width, 0, 0, 1, 0, 0}.then(gm);
                         if (em < kGlyphAreaEm && !no_glyph_area_) {
                             add_glyph_area(gp, gm, gm.then(G.ctm));
                         } else {

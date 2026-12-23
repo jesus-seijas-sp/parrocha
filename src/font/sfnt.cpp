@@ -72,6 +72,7 @@ Result<std::unique_ptr<TrueTypeFont>> TrueTypeFont::load(Bytes file) {
         case 0x676C7966: f->glyf_ = off; f->glyf_n_ = len; break; // glyf
         case 0x6C6F6361: f->loca_ = off; f->loca_n_ = len; break; // loca
         case 0x686D7478: f->hmtx_ = off; f->hmtx_n_ = len; break; // hmtx
+        case 0x706F7374: f->post_ = off; f->post_n_ = len; break; // post
         }
     }
     if (!r.ok || !head || !f->loca_ || !f->glyf_) return fail(Err::Syntax, "truetype: missing tables");
@@ -87,7 +88,8 @@ Result<std::unique_ptr<TrueTypeFont>> TrueTypeFont::load(Bytes file) {
     if (size_t(f->num_hmetrics_) * 4 > f->hmtx_n_) f->num_hmetrics_ = f->hmtx_n_ / 4;
     if (cmap && cmap_n >= 4) {
         u32 nsub = r.u16at(cmap + 2);
-        for (u32 i = 0; i < nsub && r.ok; i++) {
+        f->cmap_broken_ = 4 + u64(nsub) * 8 > cmap_n;
+        for (u32 i = 0; i < nsub && r.ok && 4 + u64(i + 1) * 8 <= cmap_n; i++) {
             size_t rec = cmap + 4 + size_t(i) * 8;
             u32 off = r.u32at(rec + 4);
             if (off < cmap_n) f->subs_.push_back({u16(r.u16at(rec)), u16(r.u16at(rec + 2)), cmap + off});
@@ -100,6 +102,106 @@ bool TrueTypeFont::has_cmap(u16 platform, u16 encoding) const {
     for (const Sub &s : subs_)
         if (s.platform == platform && s.encoding == encoding) return true;
     return false;
+}
+
+bool TrueTypeFont::cmap_maps_to_zero(u16 platform, u16 encoding, u32 code) const {
+    Rd r{data_.data(), data_.size()};
+    for (const Sub &s : subs_) {
+        if (s.platform != platform || s.encoding != encoding) continue;
+        const size_t o = s.off;
+        const u32 fmt = r.u16at(o);
+        if (fmt == 4) {
+            const u32 segx2 = r.u16at(o + 6), nseg = segx2 / 2;
+            const size_t ends = o + 14, starts = ends + segx2 + 2, deltas = starts + segx2, ranges = deltas + segx2;
+            for (u32 i = 0; i < nseg && r.ok; i++) {
+                if (code > r.u16at(ends + size_t(i) * 2)) continue;
+                if (code < r.u16at(starts + size_t(i) * 2) || r.u16at(ranges + size_t(i) * 2)) return false;
+                return r.ok && ((code + r.u16at(deltas + size_t(i) * 2)) & 0xFFFF) == 0;
+            }
+        } else if (fmt == 12) {
+            const u32 ng = r.u32at(o + 12);
+            for (u32 i = 0; i < ng && r.ok; i++) {
+                const size_t g = o + 16 + size_t(i) * 12;
+                const u32 a = r.u32at(g), b = r.u32at(g + 4);
+                if (code >= a && code <= b) return r.ok && r.u32at(g + 8) + (code - a) == 0;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+// The 258 standard Macintosh glyph names, in order ('post' formats 1 and 2, TrueType reference manual).
+static const char *const kMacGlyphNames[258] = {
+    ".notdef", ".null", "nonmarkingreturn", "space", "exclam", "quotedbl", "numbersign", "dollar", "percent",
+    "ampersand", "quotesingle", "parenleft", "parenright", "asterisk", "plus", "comma", "hyphen", "period", "slash",
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "colon", "semicolon", "less",
+    "equal", "greater", "question", "at", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O",
+    "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "bracketleft", "backslash", "bracketright",
+    "asciicircum", "underscore", "grave", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o",
+    "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "braceleft", "bar", "braceright", "asciitilde",
+    "Adieresis", "Aring", "Ccedilla", "Eacute", "Ntilde", "Odieresis", "Udieresis", "aacute", "agrave",
+    "acircumflex", "adieresis", "atilde", "aring", "ccedilla", "eacute", "egrave", "ecircumflex", "edieresis",
+    "iacute", "igrave", "icircumflex", "idieresis", "ntilde", "oacute", "ograve", "ocircumflex", "odieresis",
+    "otilde", "uacute", "ugrave", "ucircumflex", "udieresis", "dagger", "degree", "cent", "sterling", "section",
+    "bullet", "paragraph", "germandbls", "registered", "copyright", "trademark", "acute", "dieresis", "notequal",
+    "AE", "Oslash", "infinity", "plusminus", "lessequal", "greaterequal", "yen", "mu", "partialdiff", "summation",
+    "product", "pi", "integral", "ordfeminine", "ordmasculine", "Omega", "ae", "oslash", "questiondown",
+    "exclamdown", "logicalnot", "radical", "florin", "approxequal", "Delta", "guillemotleft", "guillemotright",
+    "ellipsis", "nonbreakingspace", "Agrave", "Atilde", "Otilde", "OE", "oe", "endash", "emdash", "quotedblleft",
+    "quotedblright", "quoteleft", "quoteright", "divide", "lozenge", "ydieresis", "Ydieresis", "fraction",
+    "currency", "guilsinglleft", "guilsinglright", "fi", "fl", "daggerdbl", "periodcentered", "quotesinglbase",
+    "quotedblbase", "perthousand", "Acircumflex", "Ecircumflex", "Aacute", "Edieresis", "Egrave", "Iacute",
+    "Icircumflex", "Idieresis", "Igrave", "Oacute", "Ocircumflex", "apple", "Ograve", "Uacute", "Ucircumflex",
+    "Ugrave", "dotlessi", "circumflex", "tilde", "macron", "breve", "dotaccent", "ring", "cedilla", "hungarumlaut",
+    "ogonek", "caron", "Lslash", "lslash", "Scaron", "scaron", "Zcaron", "zcaron", "brokenbar", "Eth", "eth",
+    "Yacute", "yacute", "Thorn", "thorn", "minus", "multiply", "onesuperior", "twosuperior", "threesuperior",
+    "onehalf", "onequarter", "threequarters", "franc", "Gbreve", "gbreve", "Idotaccent", "Scedilla", "scedilla",
+    "Cacute", "cacute", "Ccaron", "ccaron", "dcroat",
+};
+
+u32 TrueTypeFont::gid_by_name(const std::string &name) {
+    if (!post_read_) {
+        post_read_ = true;
+        Rd r{data_.data(), data_.size()};
+        const u32 ver = post_n_ >= 32 ? r.u32at(post_) : 0;
+        if (ver == 0x10000) {
+            for (u32 g = 0; g < 258 && g < num_glyphs_; g++) post_names_.emplace(kMacGlyphNames[g], g);
+        } else if (ver == 0x20000 && post_n_ >= 34) {
+            const u32 ng = r.u16at(post_ + 32);
+            const size_t idx = post_ + 34, end = size_t(post_) + post_n_;
+            if (idx + size_t(ng) * 2 <= end) {
+                std::vector<std::string> extra;  // the names past the standard 258, Pascal strings in order
+                for (size_t p = idx + size_t(ng) * 2; p < end;) {
+                    const size_t k = r.u8at(p);
+                    if (p + 1 + k > end) break;
+                    extra.emplace_back(reinterpret_cast<const char *>(data_.data() + p + 1), k);
+                    p += 1 + k;
+                }
+                for (u32 g = 0; g < ng; g++) {
+                    const u32 i = r.u16at(idx + size_t(g) * 2);
+                    const char *n = i < 258 ? kMacGlyphNames[i] : i - 258 < extra.size() ? extra[i - 258].c_str() : nullptr;
+                    if (n && *n) post_names_.emplace(n, g);  // the first glyph of a name wins
+                }
+            }
+        }
+    }
+    auto it = post_names_.find(name);
+    return it == post_names_.end() ? 0 : it->second;
+}
+
+bool TrueTypeFont::has_unicode_cmap() const {
+    for (const Sub &s : subs_)
+        if ((s.platform == 3 && (s.encoding == 1 || s.encoding == 10)) || s.platform == 0) return true;
+    return false;
+}
+
+u32 TrueTypeFont::unicode_cmap(u32 code) const {
+    if (has_cmap(3, 1)) return cmap(3, 1, code);
+    if (has_cmap(3, 10)) return cmap(3, 10, code);
+    for (const Sub &s : subs_)
+        if (s.platform == 0) return cmap(0, s.encoding, code);
+    return 0;
 }
 
 u32 TrueTypeFont::cmap(u16 platform, u16 encoding, u32 code) const {

@@ -84,6 +84,13 @@ const char *standard_name(int code) {
     return nullptr;
 }
 
+std::vector<std::string> Type1Font::glyph_names() const {
+    std::vector<std::string> v;
+    v.reserve(charstrings_.size());
+    for (const auto &kv : charstrings_) v.push_back(kv.first);
+    return v;
+}
+
 std::string standard14_file(std::string_view b) {
     auto plus = b.find('+');  // subset prefix
     if (plus != std::string_view::npos && plus == 6) b = b.substr(7);

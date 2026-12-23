@@ -77,6 +77,12 @@ Result<std::unique_ptr<Document>> Document::open(const char *path, const Budget 
     if (need_repair) TRYV(d->repair());
     auto ok = d->setup_crypt();
     const bool crypt_ok = bool(ok);
+    // An /Encrypt dictionary that does not parse in an already repaired file: read the document as unencrypted
+    // (MuPDF, PDFium and PDFKit open it too, and draw what is not encrypted).
+    if (!crypt_ok && d->repaired_) {
+        d->crypt_ = {};
+        ok = true;
+    }
     if (ok) ok = d->init_pages();
     if (!ok && !d->repaired_) {
         // An xref that reads but points at the wrong places (offsets off, objects missing from their object
@@ -84,7 +90,7 @@ Result<std::unique_ptr<Document>> Document::open(const char *path, const Budget 
         // stays (encrypted object streams are read while repairing).
         if (!crypt_ok) d->crypt_ = {};
         TRYV(d->repair());
-        if (!crypt_ok) TRYV(d->setup_crypt());
+        if (!crypt_ok && !d->setup_crypt()) d->crypt_ = {};  // still unreadable after the repair: as above
         TRYV(d->init_pages());
     } else if (!ok) {
         return std::unexpected(ok.error());
@@ -482,8 +488,8 @@ Obj Document::decrypt_strings(const Obj &o, i64 num, u32 gen, int depth) {
     }
 }
 
-// The Standard security handler with the empty user password (RC4, V 1/2/4, and AESV2). Anything else is left
-// alone: the document then reads as if unencrypted.
+// The Standard security handler with the empty user password (RC4, V 1/2/4, AESV2, and AES-256 with V 5, R 5 or
+// 6). Anything else is left alone: the document then reads as if unencrypted.
 Result<bool> Document::setup_crypt() {
     Obj er = st_.get(trailer_, n_Encrypt);
     if (er.is(Kind::Null)) return true;
@@ -502,7 +508,7 @@ Result<bool> Document::setup_crypt() {
     const i64 V = integer(e, "V", 0), R = integer(e, "R", 2);
     i64 len_bits = integer(e, "Length", 40);
     Crypt::Method stm = Crypt::RC4, str = Crypt::RC4;
-    if (V == 4) {
+    if (V == 4 || V == 5) {
         auto cf = get(e, st_.intern("CF"));
         auto method = [&](const std::string &f) -> Crypt::Method {
             if (f.empty() || f == "Identity") return Crypt::None;
@@ -511,13 +517,30 @@ Result<bool> Document::setup_crypt() {
             if (!d || !d->is(Kind::Dict)) return Crypt::None;
             const std::string m = name(*d, "CFM");
             if (auto l = get(*d, st_.intern("Length")); l && l->is(Kind::Int)) len_bits = l->i <= 32 ? l->i * 8 : l->i;
-            return m == "AESV2" ? Crypt::AESV2 : m == "V2" ? Crypt::RC4 : Crypt::None;
+            return m == "AESV3" ? Crypt::AESV3 : m == "AESV2" ? Crypt::AESV2 : m == "V2" ? Crypt::RC4 : Crypt::None;
         };
         stm = method(name(e, "StmF"));
         str = method(name(e, "StrF"));
         if (stm == Crypt::AESV2 || str == Crypt::AESV2) len_bits = 128;
     } else if (V != 1 && V != 2) {
-        return true;  // AES-256 (V 5) and others: not handled
+        return true;  // others: not handled
+    }
+    if (V == 5) {
+        auto str_of = [&](const char *k) -> std::string {
+            auto v = get(e, st_.intern(k));
+            return v && v->is(Kind::String) ? std::string(st_.str(*v)) : std::string();
+        };
+        auto key = standard_key_aes256(int(R), str_of("O"), str_of("U"), str_of("OE"), str_of("UE"));
+        if (key.size() != 32) return true;
+        auto em5 = get(e, st_.intern("EncryptMetadata"));
+        crypt_.encrypt_metadata = !(em5 && em5->is(Kind::Bool) && !em5->i);
+        crypt_.key = std::move(key);
+        crypt_.stm = stm == Crypt::AESV3 || stm == Crypt::None ? stm : Crypt::AESV3;
+        crypt_.str = str == Crypt::AESV3 || str == Crypt::None ? str : Crypt::AESV3;
+        for (size_t i = 0; i < state_.size(); i++)
+            if (state_[i] == 2 && i64(i) != crypt_num_) state_[i] = 0;
+        objstms_.clear();
+        return true;
     }
     auto o = get(e, st_.intern("O"));
     auto p = get(e, st_.intern("P"));

@@ -17,12 +17,26 @@ public:
     // cmap lookup in subtable (platform, encoding); 0 when absent.
     u32 cmap(u16 platform, u16 encoding, u32 code) const;
     bool has_cmap(u16 platform, u16 encoding) const;
+    // A Unicode subtable: (3,1), else (3,10), else any of platform 0 (Unicode). Lookup gives 0 when absent.
+    bool has_unicode_cmap() const;
+    // Glyph id by name from the 'post' table (format 1, or 2 with its own names); 0 when absent.
+    u32 gid_by_name(const std::string &name);
+    // True when subtable (platform, encoding) maps `code` to glyph 0 on purpose (a format 4 delta or a format 12
+    // group that lands on 0), as opposed to leaving it unmapped. Some subset fonts keep a real glyph there.
+    bool cmap_maps_to_zero(u16 platform, u16 encoding, u32 code) const;
+    u32 unicode_cmap(u32 code) const;
     double advance(u32 gid) const;  // in glyph units
     u32 num_glyphs() const { return num_glyphs_; }
+    // The cmap header claims more subtable records than its table holds: the table is unusable (FreeType rejects
+    // such a font, and MuPDF then substitutes a standard font).
+    bool cmap_broken() const { return cmap_broken_; }
     double matrix[6] = {0.001, 0, 0, 0.001, 0, 0};  // 1 / unitsPerEm
 
 private:
     std::vector<u8> data_;
+    u32 post_ = 0, post_n_ = 0;
+    bool post_read_ = false, cmap_broken_ = false;
+    std::unordered_map<std::string, u32> post_names_;
     u32 glyf_ = 0, glyf_n_ = 0, loca_ = 0, loca_n_ = 0, hmtx_ = 0, hmtx_n_ = 0;
     u32 num_glyphs_ = 0, num_hmetrics_ = 0;
     int loca_long_ = 0;

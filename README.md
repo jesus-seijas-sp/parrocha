@@ -122,7 +122,10 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   damaged data draws what decoded. A stream that starts with a JBIG2 file header is rejected (a PDF may not
   carry one, and PDFium and PDFKit draw nothing for it). Not yet: the 2003 amendment's extended generic templates and
   colour extension. Standard security handler with the
-  empty user password (RC4 and AES-128, `/V` 1, 2 and 4).
+  empty user password (RC4 and AES-128, `/V` 1, 2 and 4; AES-256, `/V` 5 with `/R` 5 or 6, with the
+  ISO 32000-2 hash and SHA-256/384/512 written from FIPS 180-4; the owner password is tried when the user
+  password is not empty). A file whose encryption dictionary is unusable even after the repair is read as
+  unencrypted, as MuPDF, PDFium and PDFKit do.
 - **Content**: a pipelined lexer (chunks lexed in parallel, stitched in order; each run of numbers arrives with its
   operator as one token, already converted, and a run of path construction operators `m l c v y h re` with exactly
   their operands as one token the interpreter applies in a tight loop: `PARROCHA_NOPATHRUN=1` turns that off)
@@ -171,7 +174,17 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   (`PARROCHA_NC_NODISK=1` reads the polygon for every row). Clips are flattened and classified (convex, disk)
   four points at a time (`PARROCHA_NC_NOSIMD=1`: one at a time). The result is identical either way.
 - **Fonts**: Type 1 (with its charstring interpreter), CFF/Type 1C (both with seac accented composites), TrueType (with composite glyphs), Type 3,
-  and CID-keyed composite fonts (embedded CMaps with mixed-width codespaces, vertical writing).
+  and CID-keyed composite fonts (embedded CMaps with mixed-width codespaces, vertical writing). A simple
+  TrueType font's codes go through its Unicode cmap, (3,1), (3,10) or a platform-0 subtable
+  (`PARROCHA_NOUNICMAP0=1`: (3,1) only); a (3,0) entry that maps to glyph 0 on purpose draws glyph 0
+  (`PARROCHA_NOGID0=1`: never); a font without a usable cmap finds glyphs by name in its `post` table
+  (`PARROCHA_NOPOSTNAMES=1`: code as glyph id). A font that is not embedded and not one of the 14, an embedded
+  one that does not load or whose cmap table is broken, and a composite font that is not embedded (through its
+  `/ToUnicode`) are drawn with a URW clone: a simple font of a standard name with that font, any other with one chosen by
+  the descriptor's flags (fixed pitch, serif, else sans) and the name's style, each glyph stretched to the
+  PDF's width, as MuPDF does (`PARROCHA_NOFONTSUBST=1`: not
+  drawn). Glyph names resolve to Unicode through the names of the URW fonts (`src/content/glyph_names.inc`,
+  read from the cmap and post tables of their TrueType versions).
 - **Functions and shadings**: programs the compiler does not take (branches that leave different stack depths,
   the outputs being the values left on top) are interpreted point by point instead. Function-based shadings with
   any function type or colour space (Separation, DeviceN, Indexed) evaluate through the general function and colour

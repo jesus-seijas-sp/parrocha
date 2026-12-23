@@ -12,6 +12,7 @@
 #include "../src/doc/document.hpp"
 #include "../src/filter/jpx.hpp"
 #include "../src/filter/jbig2.hpp"
+#include "../src/doc/crypt.hpp"
 #include <random>
 #include <string>
 
@@ -1110,6 +1111,35 @@ static void jbig2_tests() {
     }
 }
 
+// SHA-2 (FIPS 180-4 examples) and AES (FIPS-197 appendix C), as the AES-256 security handler uses them.
+static void crypt_tests() {
+    auto eq = [](const std::vector<u8> &a, const char *h) { return a == hex(h); };
+    const std::string m1 = "abc", m2 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", m3(200, 'a');
+    auto P = [](const std::string &m) { return reinterpret_cast<const u8 *>(m.data()); };
+    CHECK(eq(sha256(P(m1), m1.size()), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    CHECK(eq(sha256(P(m2), m2.size()), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"));
+    CHECK(eq(sha256(P(m3), m3.size()), "c2a908d98f5df987ade41b5fce213067efbcc21ef2240212a41e54b5e7c28ae5"));
+    CHECK(eq(sha512(P(m1), m1.size(), 384), "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"));
+    CHECK(eq(sha512(P(m2), m2.size(), 384), "3391fdddfc8dc7393707a65b1b4709397cf8b1d162af05abfe8f450de5f36bc6b0455a8520bc4e6f5fe95b1fe3c8452b"));
+    CHECK(eq(sha512(P(m1), m1.size(), 512), "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"));
+    CHECK(eq(sha512(P(m3), m3.size(), 512), "4b11459c33f52a22ee8236782714c150a3b2c60994e9acee17fe68947a3e6789f31e7668394592da7bef827cddca88c4e6f86e4df7ed1ae6cba71f3e98faee9f"));
+    const std::vector<u8> pt = hex("00112233445566778899aabbccddeeff"), k32 = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+    const u8 iv0[16] = {};
+    CHECK(eq(aes_cbc_encrypt_nopad(k32.data(), 4, iv0, pt.data(), 16), "69c4e0d86a7b0430d8cdb78070b4c55a"));
+    CHECK(eq(aes_cbc_encrypt_nopad(k32.data(), 8, iv0, pt.data(), 16), "8ea2b7ca516745bfeafc49904b496089"));
+    // Decryption: an IV of zeros, the ciphertext, and a full block of padding (16 x 0x10) encrypted after it.
+    std::vector<u8> plain = pt;
+    plain.insert(plain.end(), 16, 0x10);
+    const std::vector<u8> ct = aes_cbc_encrypt_nopad(k32.data(), 8, iv0, plain.data(), plain.size());
+    std::vector<u8> in(16, 0);
+    in.insert(in.end(), ct.begin(), ct.end());
+    CHECK(aes256_cbc_decrypt(k32.data(), in.data(), in.size()) == pt);
+    const std::vector<u8> ct128 = aes_cbc_encrypt_nopad(k32.data(), 4, iv0, plain.data(), plain.size());
+    std::vector<u8> in128(16, 0);
+    in128.insert(in128.end(), ct128.begin(), ct128.end());
+    CHECK(aes128_cbc_decrypt(k32.data(), in128.data(), in128.size()) == pt);
+}
+
 int main() {
     pscalc_depth();
     type4_mod_chain();
@@ -1128,6 +1158,7 @@ int main() {
     tree_scanners();
     jpx_tests();
     jbig2_tests();
+    crypt_tests();
     printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
     return failures;
 }

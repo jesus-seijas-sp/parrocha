@@ -31,6 +31,7 @@ public:
     // Outline of a glyph by name; nullptr when missing. Cached; thread-safe, pointers stay valid.
     const GlyphPath *glyph(const std::string &name);
     std::string builtin_name(int code) const;  // from the font's /Encoding (StandardEncoding when "standard")
+    std::vector<std::string> glyph_names() const;  // every glyph the font defines
     double matrix[6] = {0.001, 0, 0, 0.001, 0, 0};
 
 private:
