@@ -377,6 +377,12 @@ struct GState {
     bool fill_pattern = false, stroke_pattern = false;
     std::shared_ptr<const struct ColorConv> fill_conv, stroke_conv;  // special colour spaces, else null
     Obj fill_pat, stroke_pat;  // pattern objects when the colour space is /Pattern
+    // Uncoloured tiling patterns (PaintType 2): the underlying space of [/Pattern base] and the colour given with
+    // the pattern name; inside such a cell the colour is fixed (col_locked: colour operators are ignored).
+    int fill_un = 0, stroke_un = 0;
+    std::shared_ptr<const struct ColorConv> fill_uconv, stroke_uconv;
+    float fill_pcol[3] = {0, 0, 0}, stroke_pcol[3] = {0, 0, 0};
+    bool col_locked = false;
     float fa = 1, sa = 1;
     int bm = 0;  // blend mode (Canvas::blend numbering)
     StrokeStyle ss;
@@ -682,6 +688,8 @@ struct CSInfo {
     int n = 1;
     bool pattern = false;
     std::shared_ptr<ColorConv> conv;
+    int under_n = 0;                        // [/Pattern base]: the base space's components
+    std::shared_ptr<ColorConv> under_conv;  // and converter
 };
 
 
@@ -3095,7 +3103,7 @@ private:
         pc_->samp_idx[key] = -1;  // provisional: a cycle stays outside the model
         PatInfo pi;
         auto okr = pattern_info(pat, pi);
-        if (!okr || !*okr) return -1;
+        if (!okr || !*okr || pi.uncol) return -1;
         const double eps = 1e-9 * std::max(pi.xstep, pi.ystep);
         if (std::fabs(pi.bbox[2] - pi.bbox[0] - pi.xstep) > eps || std::fabs(pi.bbox[3] - pi.bbox[1] - pi.ystep) > eps) return -1;
         Mat pm;
@@ -4530,13 +4538,36 @@ private:
         double bbox[4], xstep, ystep;
         Mat m;  // pattern space → device
         Obj res;
+        bool uncol = false;  // PaintType 2: painted in `col`
+        float col[3] = {0, 0, 0};
+        u64 ckey = 0;        // cache key: the pattern, and its colour when uncoloured
+        // The cell's starting graphics state: the colour fixed when uncoloured.
+        const GState *base(GState &tmp) const {
+            if (!uncol) return nullptr;
+            tmp = GState{};
+            for (int k = 0; k < 3; k++) tmp.fill[k] = tmp.stroke[k] = col[k];
+            tmp.col_locked = true;
+            return &tmp;
+        }
     };
 
-    Result<bool> pattern_info(const Obj &pat, PatInfo &pi) {
+    Result<bool> pattern_info(const Obj &pat, PatInfo &pi, const float *ucol = nullptr) {
         if (!pat.is(Kind::Stream)) return false;
         TRY(pt, doc_.get(pat, st_.intern("PatternType")));
         TRY(pty, doc_.get(pat, st_.intern("PaintType")));
-        if (!pt.is(Kind::Int) || pt.i != 1 || !pty.is(Kind::Int) || pty.i != 1) return false;  // uncoloured: later
+        if (!pt.is(Kind::Int) || pt.i != 1 || !pty.is(Kind::Int) || (pty.i != 1 && pty.i != 2)) return false;
+        pi.uncol = pty.i == 2;
+        pi.ckey = pat.u;
+        if (pi.uncol) {
+            if (ucol) for (int k = 0; k < 3; k++) pi.col[k] = ucol[k];
+            u64 h = pi.ckey;
+            for (int k = 0; k < 3; k++) {
+                u32 b;
+                std::memcpy(&b, &pi.col[k], 4);
+                h = (h ^ b) * 0x100000001b3ull;
+            }
+            pi.ckey = h;
+        }
         TRY(bb, doc_.get(pat, st_.intern("BBox")));
         TRY(xs, doc_.get(pat, st_.intern("XStep")));
         TRY(ys, doc_.get(pat, st_.intern("YStep")));
@@ -4584,7 +4615,8 @@ private:
             Interp sub(doc_, tc, pc_, t->to_tile);
             TRY(rr, doc_.resolve(pi.res));
             double bb[4] = {pi.bbox[0], pi.bbox[1], pi.bbox[2], pi.bbox[3]};
-            auto r = sub.run_tile(Bytes{data->data(), data->size()}, rr, t->to_tile, bb);
+            GState gb;
+            auto r = sub.run_tile(Bytes{data->data(), data->size()}, rr, t->to_tile, bb, nullptr, pi.base(gb));
             pc_->depth--;
             pc_->active.erase(key);
             if (!r) return std::unexpected(r.error());
@@ -4602,11 +4634,11 @@ private:
 
     // Average premultiplied colour of one cell (LOD for cells below a few pixels).
     Result<std::array<float, 4>> pattern_average(const PatInfo &pi) {
-        u64 key = pi.obj.u;
+        u64 key = pi.ckey;
         auto it = pc_->avg.find(key);
         if (it != pc_->avg.end()) return it->second;
         std::array<float, 4> a{0, 0, 0, 0};
-        if (pc_->depth < 64 && !pc_->active.count(key)) {
+        if (pc_->depth < 64 && !pc_->active.count(pi.obj.u)) {
             static const double avg_px = getenv("PARROCHA_PATAVG") ? atof(getenv("PARROCHA_PATAVG")) : 16.0;
             double res = avg_px / std::max(pi.xstep, pi.ystep);
             TRY(t, render_tile(pi, res));
@@ -4634,7 +4666,7 @@ private:
     }
     static inline const bool no_cull_ = getenv("PARROCHA_NOCELLCULL") != nullptr;
     // Paints mask `m` with the tiling pattern `pat`.
-    Result<bool> paint_pattern(const SpanMask &m, const Obj &pat, float ga) {
+    Result<bool> paint_pattern(const SpanMask &m, const Obj &pat, float ga, const float *ucol) {
         if (m.empty()) return true;
         if (pat.is(Kind::Dict)) {  // shading pattern (PatternType 2)
             TRY(pt, doc_.get(pat, st_.intern("PatternType")));
@@ -4650,15 +4682,17 @@ private:
             return shade_axial_radial(sh, int(ty.i), pm.then(pat_base_), m, ga, true);
         }
         PatInfo pi;
-        TRY(ok, pattern_info(pat, pi));
+        TRY(ok, pattern_info(pat, pi, ucol));
         if (!ok) { stats.skipped++; return true; }
         u64 key = pi.obj.u;
+        GState gb;
+        const GState *base = pi.base(gb);
         if (pc_->active.count(key) || pc_->depth >= 64) return true;  // a pattern painting itself
         double ex = pi.m.expansion();
         double cell = ex * std::max(pi.xstep, pi.ystep);  // device pixels per cell
         static const bool no_samp = getenv("PARROCHA_NOPATSAMP") != nullptr;
         double ts0 = now();
-        const int sn = no_samp ? -1 : samp_compile(pi.obj);
+        const int sn = no_samp || pi.uncol ? -1 : samp_compile(pi.obj);
         double ts1 = now();
         if (sn >= 0) samp_means(sn);
         const bool tr_compiled = sn >= 0 && getenv("PARROCHA_TRAZA") && now() - ts0 > 0.001;
@@ -4728,7 +4762,7 @@ private:
                                 if (!no_cull_ && cell_misses(cell, pi.bbox, bx0, by0, bx1, by1)) continue;
                                 Interp sub(doc_, cv_, pc_, cell);
                                 double bb[4] = {pi.bbox[0], pi.bbox[1], pi.bbox[2], pi.bbox[3]};
-                                (void)sub.run_tile(Bytes{data->data(), data->size()}, rr, cell, bb, clip0);
+                                (void)sub.run_tile(Bytes{data->data(), data->size()}, rr, cell, bb, clip0, base);
                             }
                         pc_->depth--;
                         pc_->active.erase(key);
@@ -4749,7 +4783,7 @@ private:
                                 Mat cell = Mat{1, 0, 0, 1, kx * pi.xstep, ky * pi.ystep}.then(pi.m).then(shift);
                                 Interp sub(doc_, sc, pc_, cell);
                                 double bb[4] = {pi.bbox[0], pi.bbox[1], pi.bbox[2], pi.bbox[3]};
-                                (void)sub.run_tile(Bytes{data->data(), data->size()}, rr, cell, bb);
+                                (void)sub.run_tile(Bytes{data->data(), data->size()}, rr, cell, bb, nullptr, base);
                             }
                         pc_->depth--;
                         pc_->active.erase(key);
@@ -4913,7 +4947,7 @@ private:
         static const double res_k = getenv("PARROCHA_PATRES") ? atof(getenv("PARROCHA_PATRES")) : 2.0;
         double res = std::min(res_k * ex, 2048.0 / std::max(pi.xstep, pi.ystep));
         // Reuse a tile rendered for the same pattern at (nearly) the same resolution.
-        u64 tkey = key * 1315423911u ^ u64(std::llround(std::log2(res) * 16));
+        u64 tkey = pi.ckey * 1315423911u ^ u64(std::llround(std::log2(res) * 16));
         std::shared_ptr<Tile> tile;
         auto it = pc_->tiles.find(tkey);
         if (it != pc_->tiles.end()) tile = it->second;
@@ -5106,7 +5140,16 @@ private:
         if (f == "DeviceGray" || f == "G" || f == "CalGray") return device(1);
         if (f == "DeviceRGB" || f == "RGB" || f == "CalRGB") return device(3);
         if (f == "DeviceCMYK" || f == "CMYK") return device(4);
-        if (f == "Pattern") { ci.pattern = true; ci.n = 0; return ci; }
+        if (f == "Pattern") {
+            if (cs.is(Kind::Array) && cs.a >= 2) {
+                TRY(b, arg(1));
+                TRY(bci, parse_cs(b, res, depth + 1));
+                if (!bci.pattern && bci.n >= 1) { ci.under_n = bci.n; ci.under_conv = bci.conv; }
+            }
+            ci.pattern = true;
+            ci.n = 0;
+            return ci;
+        }
         if (!cs.is(Kind::Array)) {
             // A named resource (e.g. /CS0 inside an Indexed base).
             TRY(r, resource(res, "ColorSpace", Bytes{reinterpret_cast<const u8 *>(f.data()), f.size()}));
@@ -6564,7 +6607,7 @@ private:
             sync_canvas();
             if (g().fill_pat.is(Kind::Null)) { stats.skipped++; return; }
             SpanMask m = rasterize(scratch_, rule, cv_.w, cv_.h);
-            if (!paint_pattern(m, g().fill_pat, g().fa)) stats.skipped++;
+            if (!paint_pattern(m, g().fill_pat, g().fa, g().fill_pcol)) stats.skipped++;
             return;
         }
         paint_polys(scratch_, rule, g().fill, g().fa);
@@ -6634,7 +6677,7 @@ private:
         if (g().stroke_pattern) {
             sync_canvas();
             SpanMask mk = rasterize(out, Rule::NonZero, cv_.w, cv_.h);
-            if (!paint_pattern(mk, g().stroke_pat, alpha)) stats.skipped++;
+            if (!paint_pattern(mk, g().stroke_pat, alpha, g().stroke_pcol)) stats.skipped++;
             return;
         }
         paint_polys(out, Rule::NonZero, g().stroke, alpha);
@@ -8312,6 +8355,7 @@ private:
     }
 
     void set_color(bool stroke_side, const double *v, int n) {
+        if (g().col_locked) return;
         float *dst = stroke_side ? g().stroke : g().fill;
         int want = stroke_side ? g().stroke_n : g().fill_n;
         const ColorConv *cv = (stroke_side ? g().stroke_conv : g().fill_conv).get();
@@ -8320,7 +8364,15 @@ private:
         else to_rgb(v + (n - want), want, dst);
     }
     // Device colour operators (g, rg, k and stroking forms) select a device space.
+    // The colour given with an uncoloured pattern's name, in the underlying space (black when missing).
+    static void pattern_color(float *dst, int un, const ColorConv *cv, const double *v, int n) {
+        dst[0] = dst[1] = dst[2] = 0;
+        if (un < 1 || n < un) return;
+        if (cv) cv->rgb(v + (n - un), dst);
+        else to_rgb(v + (n - un), un, dst);
+    }
     void device_color(bool stroke_side, int n, const double *v, int nn) {
+        if (g().col_locked) return;
         (stroke_side ? g().stroke_n : g().fill_n) = n;
         (stroke_side ? g().stroke_pattern : g().fill_pattern) = false;
         (stroke_side ? g().stroke_conv : g().fill_conv).reset();
@@ -8454,6 +8506,7 @@ private:
         return k;
     }
     Result<bool> set_colorspace(bool stroke_side, Bytes name, const Obj &res) {
+        if (g().col_locked) return true;
         auto nm = name.sv();
         CSInfo ci;
         if (nm == "DeviceGray" || nm == "G") ci.n = 1;
@@ -8471,6 +8524,8 @@ private:
         (stroke_side ? g().stroke_n : g().fill_n) = n;
         (stroke_side ? g().stroke_pattern : g().fill_pattern) = ci.pattern;
         (stroke_side ? g().stroke_conv : g().fill_conv) = ci.conv;
+        (stroke_side ? g().stroke_un : g().fill_un) = ci.pattern ? ci.under_n : 0;
+        (stroke_side ? g().stroke_uconv : g().fill_uconv) = ci.pattern ? ci.under_conv : nullptr;
         dst[0] = dst[1] = dst[2] = 0;  // initial colour: black (DeviceCMYK 0 0 0 1 too)
         if (ci.conv) ci.conv->rgb(ci.conv->init, dst);
         return true;
@@ -10245,14 +10300,18 @@ private:
             else if (opc == opcode("cs") || opc == opcode("CS")) {
                 if (nnames > 0) TRYV(set_colorspace(opc == opcode("CS"), names[nnames - 1].text, res));
             } else if (opc == opcode("sc") || opc == opcode("scn")) {
-                if (g().fill_pattern && nnames > 0) {
+                if (g().col_locked) {
+                } else if (g().fill_pattern && nnames > 0) {
                     TRY(po, resource(res, "Pattern", names[nnames - 1].text));
                     g().fill_pat = po;
+                    pattern_color(g().fill_pcol, g().fill_un, g().fill_uconv.get(), num, nn);
                 } else if (nn > 0) set_color(false, num, nn);
             } else if (opc == opcode("SC") || opc == opcode("SCN")) {
-                if (g().stroke_pattern && nnames > 0) {
+                if (g().col_locked) {
+                } else if (g().stroke_pattern && nnames > 0) {
                     TRY(po, resource(res, "Pattern", names[nnames - 1].text));
                     g().stroke_pat = po;
+                    pattern_color(g().stroke_pcol, g().stroke_un, g().stroke_uconv.get(), num, nn);
                 } else if (nn > 0) set_color(true, num, nn);
             } else if (opc == opcode("gs")) {
                 if (nnames > 0) TRYV(ext_gstate(res, names[nnames - 1].text));

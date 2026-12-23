@@ -213,6 +213,9 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   level where a cell is smaller than a pixel, below which a cell contributes its exact average colour.
   When a pattern's step is a whole number of device pixels on both axes (no rotation or shear), one period of
   pixels is sampled and repeated (`PARROCHA_NOPATPERIOD=1` turns it off).
+  Uncoloured tiling patterns (`/PaintType 2`) are drawn in the colour given with the pattern name, in the
+  underlying space of `[/Pattern base]`; colour operators inside their cells are ignored. They take the tile path,
+  not the point sampler.
   In deep zooms, where a few huge cells are drawn straight onto the page, cells whose box misses the filled
   area are not run at all (`PARROCHA_NOCELLCULL=1` runs them).
   A pixel whose footprint is not one colour is box-filtered: the exact area-weighted colour over the pixel's
