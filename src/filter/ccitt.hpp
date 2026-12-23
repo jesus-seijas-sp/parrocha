@@ -20,7 +20,8 @@ struct CcittParams {
 // rows decoded so far (a row broken midway is completed with its current color); Err::Corrupt only when
 // not even one row decoded. Never reads past `in`; Err::Budget if the output would exceed max_out bytes
 // (rows > 0) — with rows == 0 the rows that fit are returned once the budget is reached.
-// The result may hold fewer than `rows` rows: callers pad.
-Result<std::vector<u8>> ccitt_decode(Bytes in, const CcittParams &p, u64 max_out);
+// The result may hold fewer than `rows` rows: callers pad. bits_used (optional): the input bits consumed (JBIG2
+// halftone bitplanes are MMR blocks one after another).
+Result<std::vector<u8>> ccitt_decode(Bytes in, const CcittParams &p, u64 max_out, size_t *bits_used = nullptr);
 
 }  // namespace parrocha

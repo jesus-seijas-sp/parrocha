@@ -85,7 +85,7 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   page uses that page's parent.
 - **Filters**: an own inflate (table-driven, two interleaved decode chains, parallel decoding of large streams
   split at block boundaries, release of consumed pages), CCITT G3/G4, baseline and progressive JPEG, JPEG 2000
-  (below), LZW, ASCII85/hex, run-length, PNG/TIFF predictors. In the parallel inflate, block boundaries are found with a
+  and JBIG2 (below), LZW, ASCII85/hex, run-length, PNG/TIFF predictors. In the parallel inflate, block boundaries are found with a
   64-positions-at-a-time filter and a table Kraft sum before the full check (`PARROCHA_NOFASTPROBE=1` tests
   every bit the old way), the last stretch of the stream is cut into quarter-size zones so all threads finish
   together (`PARROCHA_NOTAILZONES=1`), and a huge image samples its few needed bytes straight from the
@@ -111,7 +111,17 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   parsed, not decoded). When the image has no `/ColorSpace`, the JPEG 2000 data gives it (gray, RGB, CMYK,
   sYCC converted to RGB); `/SMaskInData` takes the opacity channel as the soft mask; with an `/Indexed`
   colour space the component values are the indices (the file's palette is not applied). Damaged data
-  draws what decoded. Not yet: JBIG2. Standard security handler with the
+  draws what decoded.
+  JBIG2 (`JBIG2Decode`, written from ITU-T T.88): the embedded organisation with `/JBIG2Globals` decoded first;
+  generic regions (MMR through the CCITT G4 decoder, and MQ arithmetic with templates 0-3, TPGDON and AT
+  pixels), generic refinement (templates 0-1, TPGRON), symbol dictionaries (arithmetic and Huffman,
+  refinement/aggregate coding, exported symbols, retained coding contexts), text regions (all four reference
+  corners, transposed, refined instances, Huffman symbol ID tables), pattern dictionaries and halftone regions,
+  the standard Huffman tables B.1-B.15 and custom tables, intermediate / immediate / lossless regions and the
+  five combination operators, striped pages of unknown height. Memory and work are bounded by the image size;
+  damaged data draws what decoded. A stream that starts with a JBIG2 file header is rejected (a PDF may not
+  carry one, and PDFium and PDFKit draw nothing for it). Not yet: the 2003 amendment's extended generic templates and
+  colour extension. Standard security handler with the
   empty user password (RC4 and AES-128, `/V` 1, 2 and 4).
 - **Content**: a pipelined lexer (chunks lexed in parallel, stitched in order; each run of numbers arrives with its
   operator as one token, already converted, and a run of path construction operators `m l c v y h re` with exactly

@@ -2,6 +2,7 @@
 #include "../filter/ccitt.hpp"
 #include "../filter/dct.hpp"
 #include "../filter/jpx.hpp"
+#include "../filter/jbig2.hpp"
 #include "../base/pool.hpp"
 
 #include <bit>
@@ -980,6 +981,20 @@ Result<std::vector<FilterSpec>> Document::filter_specs(const Obj &so) {
             f.eob = bval(n_EndOfBlock, true);
             f.eol = bval(n_EndOfLine, false);
             f.color_transform = ival(n_ColorTransform, -1);
+            if (f.name == n_JBIG2Decode) {
+                // The globals stream is decoded here (decode_filters has no document). A globals stream that is
+                // itself JBIG2 coded would recurse: only one level is followed.
+                thread_local int depth = 0;
+                Obj gv = st_.get(po, n_JBIG2Globals);
+                if (depth == 0 && !gv.is(Kind::Null)) {
+                    depth++;
+                    auto g = resolve(gv);
+                    if (g && g->is(Kind::Stream))
+                        if (auto gd = stream_data(*g, u64(64) << 20))
+                            f.jbig2_globals = std::make_shared<const std::vector<u8>>(std::move(*gd));
+                    depth--;
+                }
+            }
         }
         specs.push_back(f);
     }
@@ -1124,6 +1139,10 @@ Result<std::vector<u8>> decode_filters(Bytes raw, const std::vector<FilterSpec> 
             buf = std::move(o);
         } else if (f.name == n_JPXDecode) {
             TRY(o, jpx_decode(cur, max_out));
+            buf = std::move(o);
+        } else if (f.name == n_JBIG2Decode) {
+            const Bytes g = f.jbig2_globals ? Bytes{f.jbig2_globals->data(), f.jbig2_globals->size()} : Bytes{};
+            TRY(o, jbig2_decode(cur, g, max_out));
             buf = std::move(o);
         } else {
             return fail(Err::Unsupported, "stream filter not supported yet");

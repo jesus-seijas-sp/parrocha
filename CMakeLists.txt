@@ -57,6 +57,7 @@ add_library(parrocha_core STATIC
   src/filter/ccitt.cpp
   src/filter/dct.cpp
   src/filter/jpx.cpp
+  src/filter/jbig2.cpp
   src/doc/document.cpp
   src/doc/crypt.cpp
   src/api/render.cpp

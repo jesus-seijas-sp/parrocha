@@ -21,6 +21,8 @@ struct FilterSpec {
     // CCITTFaxDecode / DCTDecode parameters.
     int k = 0, ccols = 1728, rows = 0, color_transform = -1;
     bool black_is_1 = false, byte_align = false, eob = true, eol = false;
+    // JBIG2Decode: the decoded /JBIG2Globals stream, if any (shared, read-only).
+    std::shared_ptr<const std::vector<u8>> jbig2_globals;
 };
 
 // Decodes `raw` through the filter chain. Pure: safe to call from any thread.

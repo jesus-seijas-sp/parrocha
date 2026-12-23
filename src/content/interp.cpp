@@ -9539,8 +9539,8 @@ private:
             pre.resize(size_t(IW) * size_t(IH) * size_t(nc));
             const double mx = std::ldexp(1.0, int(bpc)) - 1;
             for (i64 r = 0; r < IH; r++) {
-                const u8 *row = data.data() + size_t(r) * srow;
                 const size_t avail = data.size() > size_t(r) * srow ? data.size() - size_t(r) * srow : 0;
+                const u8 *row = avail ? data.data() + size_t(r) * srow : nullptr;  // read only below avail
                 auto sample = [&](size_t idx) -> u32 {
                     size_t bit = idx * size_t(bpc);
                     if (bit / 8 >= avail) return 0;
