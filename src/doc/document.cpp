@@ -73,8 +73,20 @@ Result<std::unique_ptr<Document>> Document::open(const char *path, const Budget 
         need_repair = !root || !root->is(Kind::Dict);
     }
     if (need_repair) TRYV(d->repair());
-    TRYV(d->setup_crypt());
-    TRYV(d->init_pages());
+    auto ok = d->setup_crypt();
+    const bool crypt_ok = bool(ok);
+    if (ok) ok = d->init_pages();
+    if (!ok && !d->repaired_) {
+        // An xref that reads but points at the wrong places (offsets off, objects missing from their object
+        // streams): rebuild it from the objects in the file, as for an unreadable one. A key already derived
+        // stays (encrypted object streams are read while repairing).
+        if (!crypt_ok) d->crypt_ = {};
+        TRYV(d->repair());
+        if (!crypt_ok) TRYV(d->setup_crypt());
+        TRYV(d->init_pages());
+    } else if (!ok) {
+        return std::unexpected(ok.error());
+    }
     return d;
 }
 
@@ -1167,17 +1179,40 @@ Result<bool> Document::init_pages() {
     TRY(pages, get(root, n_Pages));
     if (!pages.is(Kind::Dict)) return fail(Err::Missing, "no page tree");
     pages_root_ = st_.get(root, n_Pages);
+    // A catalog whose /Pages names a page instead of the tree: the page's /Parent, when that is a tree node.
+    if (Obj ty = st_.get(pages, n_Type); ty.is(Kind::Name) && ty.a == n_Page && !st_.get(pages, n_Kids).is(Kind::Array)) {
+        const Obj pref = st_.get(pages, n_Parent);
+        TRY(par, resolve(pref));
+        if (pref.is(Kind::Ref) && par.is(Kind::Dict) && st_.get(par, n_Kids).is(Kind::Array)) {
+            pages = par;
+            pages_root_ = pref;
+        }
+    }
     TRY(cnt, get(pages, n_Count));
     page_count_ = cnt.is(Kind::Int) && cnt.i >= 0 && u64(cnt.i) <= budget_.max_tree_nodes ? cnt.i : 0;
     return true;
 }
 
-static void read_box(Store &st, const Obj &arr, double box[4]) {
+// A page box: four numbers, each possibly an indirect reference. Left unchanged when malformed or empty (zero
+// width or height), as the mature readers do (an empty MediaBox falls back to the default Letter size).
+void Document::read_box(const Obj &arr, double box[4]) {
     if (!arr.is(Kind::Array) || arr.a != 4) return;
-    auto a = st.array(arr);
-    for (auto &x : a)
+    auto s = st_.array(arr);
+    const Obj a4[4] = {s[0], s[1], s[2], s[3]};  // resolving below may move the store's arrays
+    double v[4];
+    for (int i = 0; i < 4; i++) {
+        Obj x = a4[i];
+        if (x.is(Kind::Ref)) {
+            auto r = resolve(x);
+            if (!r) return;
+            x = *r;
+        }
         if (!x.is_num()) return;
-    double x0 = a[0].num(), y0 = a[1].num(), x1 = a[2].num(), y1 = a[3].num();
+        v[i] = x.num();
+        if (!std::isfinite(v[i])) return;
+    }
+    double x0 = v[0], y0 = v[1], x1 = v[2], y1 = v[3];
+    if (x0 == x1 || y0 == y1) return;
     box[0] = std::min(x0, x1);
     box[1] = std::min(y0, y1);
     box[2] = std::max(x0, x1);
@@ -2241,10 +2276,10 @@ Result<PageInfo> Document::page(i64 index) {
     found = fd;
     PageInfo pi;
     pi.page = found;
-    read_box(st_, inh.media, pi.box);
+    read_box(inh.media, pi.box);
     if (inh.crop.is(Kind::Array)) {
         double c[4] = {pi.box[0], pi.box[1], pi.box[2], pi.box[3]};
-        read_box(st_, inh.crop, c);
+        read_box(inh.crop, c);
         double b[4] = {std::max(c[0], pi.box[0]), std::max(c[1], pi.box[1]), std::min(c[2], pi.box[2]),
                        std::min(c[3], pi.box[3])};
         if (b[2] > b[0] && b[3] > b[1]) std::copy(b, b + 4, pi.box);

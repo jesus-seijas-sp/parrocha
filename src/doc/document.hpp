@@ -89,6 +89,7 @@ public:
 
     // Resolve indirect references (bounded chain).
     Result<Obj> resolve(const Obj &o);
+    void read_box(const Obj &arr, double box[4]);  // a page box, references resolved
     Result<Obj> load(i64 num);
     // Dictionary lookup that resolves the dict and the value.
     Result<Obj> get(const Obj &dict, u32 key);

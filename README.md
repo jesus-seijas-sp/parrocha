@@ -79,6 +79,10 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   the document's parallel phases run on the persistent worker pool (`PARROCHA_NODOCPOOL=1`: threads per
   phase). Once the page is found, the object streams holding it, its inherited attributes and its resource
   graph are decoded in parallel waves instead of one by one as the renderer asks (`PARROCHA_NOPREFETCHOBJ=1`).
+  Damaged files: when the cross-reference data reads but the catalog, the encryption dictionary or the page tree
+  cannot be reached through it, the table is rebuilt from the objects in the file (a key already derived is
+  kept). Page boxes resolve indirect numbers; an empty box falls back to Letter; a catalog whose `/Pages` names a
+  page uses that page's parent.
 - **Filters**: an own inflate (table-driven, two interleaved decode chains, parallel decoding of large streams
   split at block boundaries, release of consumed pages), CCITT G3/G4, baseline and progressive JPEG, LZW,
   ASCII85/hex, run-length, PNG/TIFF predictors. In the parallel inflate, block boundaries are found with a
@@ -209,6 +213,9 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   chunks that reach it, skips a chunk whose 8x8 pixel tiles are all set, and drops triangles whose box holds no
   pixel centre eight cells at a time before the per-triangle test (`PARROCHA_NOMESHCULL=1` walks every chunk,
   `PARROCHA_NOMESHPRE=1` keeps every triangle of a chunk). The result is identical either way.
+- **Colour**: DeviceCMYK without a profile goes through a 9×9×9×9 grid sampled from PDFium's rendering
+  (BSD-3-Clause), interpolated quadrilinearly, so it looks like it does in the mature readers instead of
+  `1 − min(1, c + k)` (`PARROCHA_NAIVECMYK=1`). Separation and DeviceN take up to 32 colorants.
 - **Patterns**: coloured tiling patterns are sampled point by point through any depth of nesting, down to the
   level where a cell is smaller than a pixel, below which a cell contributes its exact average colour.
   When a pattern's step is a whole number of device pixels on both axes (no rotation or shear), one period of
