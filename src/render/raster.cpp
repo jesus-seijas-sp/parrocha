@@ -1606,6 +1606,38 @@ SpanMask intersect(const SpanMask &a, const SpanMask &b) {
     return m;
 }
 
+SpanMask subtract(const SpanMask *a, const SpanMask &b, int W, int H) {
+    SpanMask m;
+    const int y0 = a ? a->y0 : 0, y1 = a ? a->y0 + a->h : H;
+    if (y1 <= y0) return m;
+    build_mask<true>(m, y0, y1 - y0, false, [&](int y, auto &out) {
+        const Span whole{0, W, 1.f};
+        std::span<const Span> ra = a ? a->at_row(y) : std::span<const Span>(&whole, W > 0 ? 1 : 0);
+        auto rb = b.at_row(y);
+        size_t j = 0;
+        for (const Span &sa : ra) {
+            i32 x = sa.x0;
+            while (j < rb.size() && rb[j].x1 <= x) j++;
+            size_t k = j;
+            while (x < sa.x1) {
+                if (k < rb.size() && rb[k].x0 < sa.x1) {
+                    if (rb[k].x0 > x) { out.put(Span{x, rb[k].x0, sa.a}); x = rb[k].x0; }
+                    const i32 e = std::min(rb[k].x1, sa.x1);
+                    const float v = sa.a * (1.f - rb[k].a);
+                    if (v > 1e-6f && e > x) out.put(Span{x, e, v});
+                    x = std::max(x, e);
+                    if (rb[k].x1 <= sa.x1) k++;
+                    else break;
+                } else {
+                    out.put(Span{x, sa.x1, sa.a});
+                    x = sa.x1;
+                }
+            }
+        }
+    });
+    return m;
+}
+
 Canvas::Canvas(int w_, int h_, bool transparent) : w(w_), h(h_), def_(size_t(h_)) {
     if (transparent) {
         const size_t n = size_t(w_) * size_t(h_);

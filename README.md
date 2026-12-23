@@ -158,6 +158,9 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   by `/SMask /None`: it is part of the clip, so it is taken out by going back to the clip before it, while no
   other clip came after it (`PARROCHA_NOSMASKNONE=1`: never removed). Round joins and caps wind like the rest of
   the stroke in any matrix (`PARROCHA_OLDCIRCLE=1`: against it where the matrix flips y, which left holes).
+  `B`, `B*`, `b` and `b*` with transparency in effect paint one object (§11.7.4.4): the fill only outside the
+  stroke's outline (its coverage times one minus the stroke's), then the stroke, so the fill does not show through
+  it (`PARROCHA_NOFILLSTROKEKO=1`: the fill and then the stroke over it).
   A soft mask without `/BC` over a DeviceCMYK group has a white backdrop, zero in every component of the group's
   space (`PARROCHA_NOBCCMYK=1`: black). An image whose soft mask is finer than it is drawn on the mask's grid
   (`PARROCHA_NOSMASKRES=1`: the mask is sampled at the image's resolution). An XObject or annotation whose `/OC`

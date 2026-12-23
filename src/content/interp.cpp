@@ -6961,7 +6961,9 @@ private:
             return;
         }
         Polys out;
-        Stroker sk{out, m, w / 2, std::clamp(int(w * ex * 2) + 8, 8, 128), w * ex < 0.5};
+        // (clamped before the conversion: a width of 10^24 pt would overflow int)
+        const double arc_n = w * ex * 2 + 8;
+        Stroker sk{out, m, w / 2, std::isfinite(arc_n) ? int(std::clamp(arc_n, 8.0, 128.0)) : 128, w * ex < 0.5};
         for (size_t i = 0; i < user.subpaths(); i++) {
             auto sp = user.sub(i);
             if (!dashing) {
@@ -6982,7 +6984,40 @@ private:
             if (!paint_pattern(mk, g().stroke_pat, alpha, g().stroke_pcol)) stats.skipped++;
             return;
         }
+        if (stroke_capture_) { *stroke_capture_ = std::move(out); stroke_captured_ = true; return; }
         paint_polys(out, Rule::NonZero, g().stroke, alpha);
+    }
+    // B, B*, b, b* (the path closed first by the caller). With transparency in effect the fill and the stroke are
+    // one object (§11.7.4.4, a knockout group of the two): where the stroke covers, only the stroke is seen over
+    // the backdrop. The fill is painted outside the stroke's outline (its coverage times one minus the stroke's),
+    // then the stroke (PARROCHA_NOFILLSTROKEKO=1: the fill and then the stroke over it).
+    Polys *stroke_capture_ = nullptr;
+    bool stroke_captured_ = false;
+    const bool no_fsko_ = getenv("PARROCHA_NOFILLSTROKEKO") != nullptr;
+    void fill_stroke(Rule rule) {
+        const GState &G = g();
+        const bool transp = G.fa < 1.f || G.sa < 1.f || G.bm != 0;
+        if (!transp || no_fsko_ || oc_hidden_ || rec_ || G.stroke_pattern || G.ss.width * G.ctm.expansion() < 0.25) {
+            fill(rule);
+            stroke();
+            return;
+        }
+        Polys outline;
+        stroke_capture_ = &outline;
+        stroke_captured_ = false;
+        stroke();
+        stroke_capture_ = nullptr;
+        if (!stroke_captured_) {  // took another route (and painted): the fill goes under it as before
+            fill(rule);
+            return;
+        }
+        sync_canvas();
+        const SpanMask sm = rasterize(outline, Rule::NonZero, cv_.w, cv_.h);
+        std::shared_ptr<SpanMask> saved = g().clip;
+        g().clip = std::make_shared<SpanMask>(subtract(saved.get(), sm, cv_.w, cv_.h));
+        fill(rule);
+        g().clip = std::move(saved);
+        stroke();
     }
 
 
@@ -10913,8 +10948,8 @@ private:
                 case 'S': stroke(); end_path(); break;
                 case 's': path_.close(); stroke(); end_path(); break;
                 case 'f': case 'F': fill(Rule::NonZero); end_path(); break;
-                case 'B': fill(Rule::NonZero); stroke(); end_path(); break;
-                case 'b': path_.close(); fill(Rule::NonZero); stroke(); end_path(); break;
+                case 'B': fill_stroke(Rule::NonZero); end_path(); break;
+                case 'b': path_.close(); fill_stroke(Rule::NonZero); end_path(); break;
                 case 'n': end_path(); break;
                 case 'W': pending_clip_ = 0; break;
                 case 'w': if (need(1)) g().ss.width = std::fabs(arg(0, 1)); break;
@@ -10949,8 +10984,8 @@ private:
                     if (r.finite()) g().ctm = r;
                 }
             } else if (opc == opcode("f*")) { fill(Rule::EvenOdd); end_path(); }
-            else if (opc == opcode("B*")) { fill(Rule::EvenOdd); stroke(); end_path(); }
-            else if (opc == opcode("b*")) { path_.close(); fill(Rule::EvenOdd); stroke(); end_path(); }
+            else if (opc == opcode("B*")) { fill_stroke(Rule::EvenOdd); end_path(); }
+            else if (opc == opcode("b*")) { path_.close(); fill_stroke(Rule::EvenOdd); end_path(); }
             else if (opc == opcode("W*")) pending_clip_ = 1;
             else if (opc == opcode("rg")) { if (need(3)) device_color(false, 3, num, nn); }
             else if (opc == opcode("RG")) { if (need(3)) device_color(true, 3, num, nn); }

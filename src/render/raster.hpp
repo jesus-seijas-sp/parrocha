@@ -54,6 +54,8 @@ SpanMask rasterize(const Polys &p, Rule rule, int W, int H);
 // False, leaving m alone, when the path is not such a path.
 bool needle_model(const Polys &p, int W, int y0, int h, SpanMask &m);
 SpanMask intersect(const SpanMask &a, const SpanMask &b);
+// Coverage a · (1 − b) over a W × H canvas; a null `a` is the whole canvas.
+SpanMask subtract(const SpanMask *a, const SpanMask &b, int W, int H);
 
 // Where a mask row's spans go (see build_mask). Merge: a span that touches the row's last one with the same
 // coverage extends it (as rasterize and intersect build their rows); otherwise every span is kept as given.

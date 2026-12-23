@@ -1673,7 +1673,7 @@ Result<std::vector<u8>> jpx_decode(Bytes in, u64 max_out, JpxInfo *info, const J
                 const u64 g = (C.py0[ref] + y) * C.cs[ref].dy / C.cs[c].dy;
                 sy = std::min<u64>(PH ? PH - 1 : 0, g > C.py0[c] ? g - C.py0[c] : 0);
             }
-            if (sy >= PH) continue;
+            if (sy >= PH || PW == 0) continue;  // an empty plane (0 samples wide or high) leaves its channel at 0
             const u16 *src = pl.data() + size_t(sy * PW);
             u8 *o = out.data() + size_t(y * OW) * no + k;
             if (same)
