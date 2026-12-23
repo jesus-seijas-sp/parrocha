@@ -22,6 +22,7 @@
 #include <span>
 #include <optional>
 #include "../filter/inflate.hpp"
+#include "cmyk_grid.hpp"
 #include "tokpipe.hpp"
 #include "dotpipe.hpp"
 #include <functional>
@@ -520,11 +521,39 @@ static void resolve_markers(u8 *dst, const u16 *src, size_t n, const u8 *win) {
     for (; k < n; k++) dst[k] = src[k] < 256 ? u8(src[k]) : win[src[k] - 256];
 }
 
+// Quadrilinear interpolation in the CMYK grid of cmyk_grid.hpp (PARROCHA_NAIVECMYK=1: 1 - min(1, c + k)).
 void cmyk_rgb(const double *c, float out[3]) {
-    double k = c[3];
-    out[0] = float((1 - fmin_i(1.0, c[0] + k)));
-    out[1] = float((1 - fmin_i(1.0, c[1] + k)));
-    out[2] = float((1 - fmin_i(1.0, c[2] + k)));
+    static const bool naive = getenv("PARROCHA_NAIVECMYK") != nullptr;
+    if (naive) {
+        double k = c[3];
+        out[0] = float((1 - fmin_i(1.0, c[0] + k)));
+        out[1] = float((1 - fmin_i(1.0, c[1] + k)));
+        out[2] = float((1 - fmin_i(1.0, c[2] + k)));
+        return;
+    }
+    int p[4];
+    double f[4];
+    for (int d = 0; d < 4; d++) {
+        const double v = std::clamp(std::isfinite(c[d]) ? c[d] : 0.0, 0.0, 1.0) * 8;
+        p[d] = std::min(7, int(v));
+        f[d] = v - p[d];
+    }
+    double acc[3] = {0, 0, 0};
+    for (int corner = 0; corner < 16; corner++) {
+        double w = 1;
+        int idx = 0;
+        for (int d = 0; d < 4; d++) {
+            const int b = (corner >> d) & 1;
+            w *= b ? f[d] : 1 - f[d];
+            idx = idx * 9 + p[d] + b;
+        }
+        if (w == 0) continue;
+        const u8 *e = kCmykGrid + size_t(idx) * 3;
+        acc[0] += w * e[0];
+        acc[1] += w * e[1];
+        acc[2] += w * e[2];
+    }
+    for (int k = 0; k < 3; k++) out[k] = float(std::clamp(acc[k] / 255, 0.0, 1.0));
 }
 
 void to_rgb(const double *v, int n, float out[3]) {
@@ -542,7 +571,7 @@ void to_rgb(const double *v, int n, float out[3]) {
 // Used for colour conversion and shading lookup tables, built on the interpreter thread (type 4 owns scratch).
 struct PdfFn {
     int type = 2, nin = 1, nout = 1;
-    double dom[16] = {0, 1}, rng[32] = {};
+    double dom[64] = {0, 1}, rng[32] = {};
     bool has_rng = false;
     std::vector<double> c0, c1;  // type 2
     double N = 1;
@@ -555,8 +584,8 @@ struct PdfFn {
     std::vector<double> samples, encode, decode;
 
     void eval(const double *in, double *out) {
-        double x[8];
-        for (int i = 0; i < nin && i < 8; i++) {
+        double x[32];
+        for (int i = 0; i < nin && i < 32; i++) {
             double v = std::isfinite(in[i]) ? in[i] : dom[2 * i];
             x[i] = std::clamp(v, std::fmin(dom[2 * i], dom[2 * i + 1]), std::fmax(dom[2 * i], dom[2 * i + 1]));
         }
@@ -635,7 +664,7 @@ struct ColorConv {
     std::vector<u8> lut;              // Indexed palette
     int hival = 0;
     double wp[3] = {0.9505, 1, 1.089}, range[4] = {-100, 100, -100, 100};
-    double init[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // initial colour components
+    double init[32] = {};  // initial colour components
 
     void rgb(const double *v, float out[3]) const {
         switch (k) {
@@ -4995,10 +5024,10 @@ private:
         auto code = doc_.stream_data(f);
         if (!code) return fail(Err::Syntax, "function: unreadable stream");
         double t0 = now();
-        double dom_v[16] = {};
+        double dom_v[64] = {};
         for (u32 i = 0; i < dom.a && i < 16; i++) dom_v[i] = st_.array(dom)[i].num();
         TRY(fn, compile_type4(Bytes{code->data(), code->size()}, nin, int(rng.a / 2), dom_v));
-        for (u32 i = 0; i < dom.a; i++) fn->domain[i] = st_.array(dom)[i].num();
+        for (u32 i = 0; i < dom.a && i < 16; i++) fn->domain[i] = st_.array(dom)[i].num();
         for (u32 i = 0; i < rng.a; i++) fn->range[i] = st_.array(rng)[i].num();
         if (getenv("PARROCHA_TRAZA"))
             fprintf(stderr, "type4: %zu bytes → %zu units, %zu programs, %.3fs\n", code->size(), fn->units(),
@@ -5021,7 +5050,7 @@ private:
                 F->subs.push_back(std::move(sub));
             }
             F->nout = int(F->subs.size());
-            for (int i = 0; i < 2 * nin && i < 16; i++) F->dom[i] = (i & 1) ? 1e300 : -1e300;
+            for (int i = 0; i < 2 * nin && i < 64; i++) F->dom[i] = (i & 1) ? 1e300 : -1e300;
             return F;
         }
         if (!f.is(Kind::Dict) && !f.is(Kind::Stream)) return fail(Err::Syntax, "function: not a dictionary");
@@ -5036,8 +5065,8 @@ private:
         if (!ft.is(Kind::Int)) return fail(Err::Syntax, "function: no FunctionType");
         F->type = int(ft.i);
         TRY(dom, nums("Domain"));
-        if (dom.size() >= 2) { nin = std::min(int(dom.size() / 2), 8); F->nin = nin; }
-        for (int i = 0; i < 2 * nin && i < 16; i++) F->dom[i] = i < int(dom.size()) ? dom[size_t(i)] : (i & 1);
+        if (dom.size() >= 2) { nin = std::min(int(dom.size() / 2), 32); F->nin = nin; }
+        for (int i = 0; i < 2 * nin && i < 64; i++) F->dom[i] = i < int(dom.size()) ? dom[size_t(i)] : (i & 1);
         TRY(rng, nums("Range"));
         if (rng.size() >= 2) {
             F->has_rng = true;
@@ -5085,7 +5114,7 @@ private:
             TRY(sz, nums("Size"));
             TRY(bps, doc_.get(f, st_.intern("BitsPerSample")));
             int bits = bps.is(Kind::Int) ? int(bps.i) : 8;
-            if (int(sz.size()) != nin || !(bits == 1 || bits == 2 || bits == 4 || bits == 8 || bits == 12 || bits == 16 || bits == 24 || bits == 32))
+            if (nin > 8 || int(sz.size()) != nin || !(bits == 1 || bits == 2 || bits == 4 || bits == 8 || bits == 12 || bits == 16 || bits == 24 || bits == 32))
                 return fail(Err::Syntax, "function 0: bad Size/BitsPerSample");
             size_t total = size_t(F->nout);
             for (double s : sz) {
@@ -5177,7 +5206,7 @@ private:
         } else if (f == "Separation" || f == "DeviceN") {
             conv->k = ColorConv::Tint;
             TRY(names, arg(1));
-            conv->nin = f == "Separation" ? 1 : names.is(Kind::Array) ? std::clamp(int(names.a), 1, 8) : 1;
+            conv->nin = f == "Separation" ? 1 : names.is(Kind::Array) ? std::clamp(int(names.a), 1, 32) : 1;  // DeviceN: up to 32 colorants
             TRY(alt, arg(2));
             TRY(altci, parse_cs(alt, res, depth + 1));
             if (altci.pattern || altci.n < 1) return device(1);
