@@ -98,6 +98,9 @@ public:
     // partial: a stream longer than max_out returns its first max_out bytes instead of failing.
     Result<std::vector<u8>> stream_data(const Obj &stream, u64 max_out = 0, bool partial = false);
     Result<std::vector<FilterSpec>> filter_specs(const Obj &stream);
+    // The bytes a trailing JPXDecode filter would read: the stream through its other filters (Err::Missing when the
+    // chain does not end with JPXDecode). Images decode those themselves, for the colour space and opacity.
+    Result<std::vector<u8>> jpx_source(const Obj &stream, u64 max_out);
     // The decoded-size cap stream_data applies by default.
     u64 max_stream_bytes() const { return budget_.max_bytes; }
     // stream_data for streams that are run repeatedly (form XObjects drawn on every page): decoded once per
@@ -116,6 +119,7 @@ public:
 
 private:
     Document() = default;
+    Result<std::vector<u8>> stream_data_with(const Obj &so, const std::vector<FilterSpec> &specs, u64 max_out, bool partial);
     Result<bool> read_xref_chain();
     Result<u64> read_xref_section(u64 off, Obj *trailer);  // returns 0 or /XRefStm handled inside
     Result<bool> read_xref_stream(u64 off, Obj *trailer);

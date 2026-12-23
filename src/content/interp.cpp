@@ -17,6 +17,7 @@
 
 #include "../func/type4.hpp"
 #include "../base/pool.hpp"
+#include "../filter/jpx.hpp"
 #include "../font/sfnt.hpp"
 #include "../font/type1.hpp"
 #include <span>
@@ -9183,17 +9184,65 @@ private:
         auto im = doc_.get(xo, st_.intern("ImageMask"));
         const bool mask = im && im->is(Kind::Bool) && im->i;
         if (mask) bpc = 1;
+        // JPXDecode (ISO 32000-1 §7.4.9): decoded here, as the size, the colour space (when /ColorSpace is absent)
+        // and the opacity (/SMaskInData) come from the JPEG 2000 data; /BitsPerComponent is ignored.
+        bool is_jpx = false;
+        std::vector<u8> jpx;  // its samples: ci.n 8-bit components per pixel
+        MaskImg jpx_alpha;
+        CSInfo ci;
+        if (!mask) {
+            auto sp = doc_.filter_specs(xo);
+            is_jpx = sp && !sp->empty() && sp->back().name == n_JPXDecode;
+            if (is_jpx) {
+                TRY(cs, doc_.get(xo, st_.intern("ColorSpace")));
+                const bool have_cs = cs.is(Kind::Name) || cs.is(Kind::Array);
+                if (have_cs) { TRY(c, parse_cs(cs, res)); ci = c; }
+                JpxOptions jo;
+                jo.indexed = have_cs && ci.conv && ci.conv->k == ColorConv::Indexed;
+                // Resolution levels finer than the device size need not be decoded.
+                const Mat &M = g().ctm;
+                const double dw = std::hypot(M.a, M.b), dh = std::hypot(M.c, M.d);
+                if (dw >= 1 && dh >= 1 && dw < 1e6 && dh < 1e6) { jo.max_w = int(dw) + 1; jo.max_h = int(dh) + 1; }
+                std::vector<u8> src;
+                if (inl) {
+                    std::vector<FilterSpec> s2(sp->begin(), sp->end() - 1);
+                    auto d = decode_filters(*inl, s2, u64(256) << 20, false);
+                    if (d) src = std::move(*d);
+                } else if (auto d = doc_.jpx_source(xo, u64(256) << 20)) {
+                    src = std::move(*d);
+                }
+                JpxInfo info;
+                auto px = jpx_decode(Bytes{src.data(), src.size()}, u64(1) << 30, &info, jo);
+                if (!px || info.width <= 0 || info.height <= 0 || info.ncolor < 1) { stats.skipped++; return true; }
+                if (!have_cs) ci.n = info.ncolor == 1 || info.ncolor == 3 || info.ncolor == 4 ? info.ncolor : 1;
+                if (ci.pattern || ci.n < 1 || ci.n > 8) { stats.skipped++; return true; }
+                IW = info.width;
+                IH = info.height;
+                bpc = 8;
+                // Exactly ci.n components per pixel: extra colour channels dropped, missing ones repeat the first.
+                const size_t np = size_t(IW) * size_t(IH), sn = size_t(info.ncolor + (info.alpha ? 1 : 0)), dn = size_t(ci.n);
+                jpx.resize(np * dn);
+                for (size_t i = 0; i < np; i++)
+                    for (size_t k = 0; k < dn; k++) jpx[i * dn + k] = (*px)[i * sn + (int(k) < info.ncolor ? k : 0)];
+                TRY(smd, doc_.get(xo, st_.intern("SMaskInData")));
+                if (info.alpha && smd.is(Kind::Int) && smd.i > 0) {
+                    jpx_alpha.w = IW;
+                    jpx_alpha.h = IH;
+                    jpx_alpha.a.resize(np);
+                    for (size_t i = 0; i < np; i++) jpx_alpha.a[i] = (*px)[i * sn + sn - 1];
+                }
+            }
+        }
         if (!(bpc == 1 || bpc == 2 || bpc == 4 || bpc == 8 || bpc == 16) || IW <= 0 || IH <= 0 || IW > (1 << 20) ||
             IH > (1 << 20)) {
             stats.skipped++;
             return true;
         }
-        CSInfo ci;
-        if (!mask) {
+        if (!mask && !is_jpx) {
             TRY(cs, doc_.get(xo, st_.intern("ColorSpace")));
             if (cs.is(Kind::Name) || cs.is(Kind::Array)) { TRY(c, parse_cs(cs, res)); ci = c; }
-            if (ci.pattern || ci.n < 1 || ci.n > 8 || (!ci.conv && ci.n != 1 && ci.n != 3 && ci.n != 4)) { stats.skipped++; return true; }
         }
+        if (!mask && (ci.pattern || ci.n < 1 || ci.n > 8 || (!ci.conv && ci.n != 1 && ci.n != 3 && ci.n != 4))) { stats.skipped++; return true; }
         const int ncs = mask ? 1 : ci.n;  // components per source sample
         double dl[8], dh[8];              // Decode ranges
         for (int k = 0; k < ncs; k++) {
@@ -9221,11 +9270,12 @@ private:
                     ckey.push_back({u32(std::max<i64>(0, a[size_t(2 * k)].is(Kind::Int) ? a[size_t(2 * k)].i : i64(a[size_t(2 * k)].num()))),
                                     u32(std::max<i64>(0, a[size_t(2 * k + 1)].is(Kind::Int) ? a[size_t(2 * k + 1)].i : i64(a[size_t(2 * k + 1)].num())))});
             }
+            if (smi.a.empty() && !jpx_alpha.a.empty()) smi = std::move(jpx_alpha);
         }
         const bool has_alpha = !smi.a.empty() || !ckey.empty();
         // Fast path: 8-bit device samples, streamed. Everything else is decoded whole and expanded here to 8-bit
         // RGB (or, for stencil masks, 8-bit coverage; with a mask, RGB plus opacity), then sampled the same way.
-        const bool direct = !mask && !ci.conv && bpc == 8 && !inl && !has_alpha && !doc_.encrypted();
+        const bool direct = !mask && !ci.conv && bpc == 8 && !inl && !has_alpha && !doc_.encrypted() && !is_jpx;
         int nc = direct ? ci.n : mask ? 1 : has_alpha ? 4 : 3;
         float dlo[4] = {0, 0, 0, 0}, dsc[4] = {1, 1, 1, 1};
         if (direct)
@@ -9236,7 +9286,9 @@ private:
             const u64 rawtot = u64(srow) * u64(IH);
             if (rawtot > (u64(256) << 20)) { stats.skipped++; return true; }
             std::vector<u8> data;
-            if (inl) {
+            if (is_jpx) {
+                data = std::move(jpx);
+            } else if (inl) {
                 TRY(sp, doc_.filter_specs(xo));
                 auto d = decode_filters(*inl, sp, rawtot * 2 + 65536, true);
                 if (!d) { stats.skipped++; return true; }
