@@ -51,7 +51,7 @@ enum N : u32 {
     X(ObjStm) X(XRef) X(Contents) X(Encrypt) X(Catalog) X(DP)                                             \
     X(ASCIIHexDecode) X(AHx) X(ASCII85Decode) X(A85) X(RunLengthDecode) X(RL) X(LZWDecode) X(LZW)            \
     X(EarlyChange) X(CCITTFaxDecode) X(CCF) X(DCTDecode) X(DCT) X(K) X(Rows) X(BlackIs1)                     \
-    X(EncodedByteAlign) X(EndOfBlock) X(EndOfLine) X(ColorTransform)
+    X(EncodedByteAlign) X(EndOfBlock) X(EndOfLine) X(ColorTransform) X(JPXDecode)
 #define PARROCHA_ENUM(n) n_##n,
     PARROCHA_NAMES(PARROCHA_ENUM)
 #undef PARROCHA_ENUM

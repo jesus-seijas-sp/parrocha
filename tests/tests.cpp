@@ -9,6 +9,7 @@
 #include "../src/content/tokpipe.hpp"
 #include "../src/func/type4.hpp"
 #include "../src/doc/document.hpp"
+#include "../src/filter/jpx.hpp"
 #include <random>
 #include <string>
 
@@ -726,6 +727,99 @@ static void tree_scanners() {
     }
 }
 
+// JPXDecode: lossless codestreams made by tests/jpx_vectors.py, a small encoder written from T.800 for these tests
+// (MQ and raw coders, EBCOT passes, forward 5/3 lifting, tag-tree packet headers), of the image
+// v(x, y) = (37x + 11y + 20 * (xy mod 7)) mod 256. Arguments: width height levels [code-block style [1 PPM | 2 PPT]].
+static void jpx_tests() {
+    auto img = [](int x, int y) { return u8((x * 37 + y * 11 + (x * y) % 7 * 20) & 255); };
+    struct Vec { int w, h; const char *hex; };
+    const Vec vecs[] = {
+        {8, 8,  // one decomposition level, 8 x 8
+         "ff4fff510029000000000008000000080000000000000000000000080000000800000000000000000001070101ff5200"
+         "0c00000001000104040001ff5c00074040484850ff90000a0000000000620001ff93df8098120c0c5a726bbca472f3ff"
+         "7769ebdec9539a7fcfc04e7e0233f31221871d7e85b412972d9a04697028c59ee5a6df1eeeebe5292d7c7b013d66b1f5"
+         "cf7ee9931bce71324d72590d7f8ddddf64fcbdbe67b8ffd9"},
+        {13, 7,  // two levels, odd sizes (both filter parities)
+         "ff4fff51002900000000000d0000000700000000000000000000000d0000000700000000000000000001070101ff5200"
+         "0c00000001000204040001ff5c000a4040484850484850ff90000a00000000008d0001ff93cfb4240771f8d84749b51b"
+         "81c7da113f00b8fc02000af2cd3803f4b5bf10611313977517c1ebd57f0b565249d346866fc7da371f68b4fcc54004a7"
+         "c84c63f718c34ac40d77857e081da7dec8b0fa2856c9f1d97f18c5fd524a7a6a39a97cb20a7bbb0313a226cb74caaf18"
+         "36801e6a824f4338631f56ef6439a8f812261c84ffd9"},
+        {16, 12,  // code-block style: selective arithmetic coding bypass (raw passes, split codeword segments)
+         "ff4fff5100290000000000100000000c0000000000000000000000100000000c00000000000000000001070101ff5200"
+         "0c00000001000104040101ff5c00074040484850ff90000a0000000001200001ff93df81a74e9d32122836ae0c12d4ca"
+         "62dc00c257a9a9b2a603981f8dd8b857efe9de8f5dccd502a4ff7f49d5eb7bfd5540ff7fa5eb27aeed5940ff7f34c84c"
+         "250440ff7fcfc0d3a74c994fc0dba74e9d4fccbba74c993238bb918c1bfcaad6a31f3ab5efa2186a49d33133a5e96474"
+         "0a086d6ea8e12ca540ff7f73027265e56b40ff7f15466fa06d29ff7f6e0d522e1a54ff7f1ee7c148adb90b958e12de5f"
+         "4eac415704329323c1d824e0c2d537363816c1729bb0ff7f2f00f9b6784100ff7f103af32bf6d180ff7f0f9eaae1c1d6"
+         "80ff7f1bbe08b29ac949036323be70d3f9358bab1435f23754cf14780212268840ff7f3020014418d300ff7f00019b66"
+         "d157ff7f000e914a34a2ff7f000e9a6ae2a8ff7fffd9"},
+        {16, 12,  // code-block style: bypass, context reset, termination on each pass, vertically causal
+                  // contexts, predictable termination and segmentation symbols, all at once
+         "ff4fff5100290000000000100000000c0000000000000000000000100000000c00000000000000000001070101ff5200"
+         "0c00000001000104043f01ff5c00074040484850ff90000a0000000001440001ff93df817373329549c4e2311230b1f7"
+         "d5dd41ff7f7f5b0da83fefdca09858178a086f5f47effba7f2473e5fc17fbfde8f5dccd502a4bf48757adeff2aa8bfa0"
+         "5eb27aeed594bf34c84c250440bfcfc221196214512611611611619f82432b36174aa4e2719f99c33155170aa552a954"
+         "8038c7737f18fa21c2ad11e09e653325010947ef46993f628bdf7fcc1446702fbf6d00dd51c2594a80bf70604e4cbcad"
+         "68bf002a8cdf40da52bf00dc1aa45c34a8bf1ee7c1468f64e78f7f2974bd63216e953211db253f951dc0868c7fadb633"
+         "5fbf3638002d82e53760bf2f000f9b678410bf101d7995fb68c0bf0ce7aab87075a0bf1bbe00a2954f1f7f158f9d7f88"
+         "58819642867b61d7d74e792d8f9e5b3f14780212268840bf3020014418d300bf000019b66d1570bf0000e914a34a20bf"
+         "0000e9a6ae2a80bfffd9"},
+        {13, 7,  // the packet headers in the main header (PPM, split over two marker segments)
+         "ff4fff51002900000000000d0000000700000000000000000000000d0000000700000000000000000001070101ff5200"
+         "0c00000001000204040001ff5c000a4040484850484850ff60000f0000000015cfb424c7da113f00ff60001001b8fc02"
+         "00c7da371f68b4fcc540ff90000a0000000000780001ff930771f8d84749b51b810af2cd3803f4b5bf10611313977517"
+         "c1ebd57f0b565249d346866f04a7c84c63f718c34ac40d77857e081da7dec8b0fa2856c9f1d97f18c5fd524a7a6a39a9"
+         "7cb20a7bbb0313a226cb74caaf1836801e6a824f4338631f56ef6439a8f812261c84ffd9"},
+        {13, 7,  // the packet headers in the tile-part header (PPT, two marker segments)
+         "ff4fff51002900000000000d0000000700000000000000000000000d0000000700000000000000000001070101ff5200"
+         "0c00000001000204040001ff5c000a4040484850484850ff90000a0000000000970001ff61000d00cfb424c7da113f00"
+         "b8fcff61000e010200c7da371f68b4fcc540ff930771f8d84749b51b810af2cd3803f4b5bf10611313977517c1ebd57f"
+         "0b565249d346866f04a7c84c63f718c34ac40d77857e081da7dec8b0fa2856c9f1d97f18c5fd524a7a6a39a97cb20a7b"
+         "bb0313a226cb74caaf1836801e6a824f4338631f56ef6439a8f812261c84ffd9"},
+    };
+    for (const Vec &v : vecs) {
+        const std::vector<u8> cs = hex(v.hex);
+        JpxInfo info;
+        auto r = jpx_decode(Bytes{cs.data(), cs.size()}, 1 << 20, &info);
+        CHECK(r && info.width == v.w && info.height == v.h && info.ncolor == 1 && !info.alpha && info.color == JpxColor::Gray);
+        bool exact = r && r->size() == size_t(v.w * v.h);
+        for (int y = 0; exact && y < v.h; y++)
+            for (int x = 0; x < v.w; x++) exact = exact && (*r)[size_t(y * v.w + x)] == img(x, y);
+        CHECK(exact);
+        // The same codestream in a JP2 file (signature, ftyp, jp2h with ihdr and an sRGB colr, jp2c).
+        std::vector<u8> jp2 = hex("0000000c6a5020200d0a870a00000014667479706a703220000000006a703220"
+                                  "0000002d6a703268000000166968647200000000000000000001070000000000000f636f6c720100000000001000000000");
+        jp2[jp2.size() - 4] = u8((cs.size() + 8) >> 24);
+        jp2[jp2.size() - 3] = u8((cs.size() + 8) >> 16);
+        jp2[jp2.size() - 2] = u8((cs.size() + 8) >> 8);
+        jp2[jp2.size() - 1] = u8(cs.size() + 8);
+        jp2.insert(jp2.end(), {'j', 'p', '2', 'c'});
+        jp2.insert(jp2.end(), cs.begin(), cs.end());
+        auto r2 = jpx_decode(Bytes{jp2.data(), jp2.size()}, 1 << 20, &info);
+        // One channel against an sRGB colr: drawn as gray.
+        CHECK(r && r2 && *r2 == *r && info.ncolor == 1);
+        // Budget: the output does not fit.
+        auto rb = jpx_decode(Bytes{cs.data(), cs.size()}, 16);
+        CHECK(!rb && rb.error().kind == Err::Budget);
+        // Truncated and damaged copies: an error or an image, never a crash (run under the sanitizers).
+        for (size_t n = 0; n < cs.size(); n++) {
+            auto t = jpx_decode(Bytes{cs.data(), n}, 1 << 20, &info);
+            if (t) CHECK(t->size() == size_t(v.w * v.h));
+        }
+        std::mt19937 rng(7);
+        for (int k = 0; k < 2000; k++) {
+            std::vector<u8> d = cs;
+            for (int f = 0; f < 1 + k % 4; f++) d[rng() % d.size()] ^= u8(1u << (rng() % 8));
+            auto t = jpx_decode(Bytes{d.data(), d.size()}, 1 << 20, &info);
+            if (t) CHECK(t->size() == size_t(info.width) * size_t(info.height) * size_t(info.ncolor + info.alpha));
+        }
+    }
+    const u8 junk[] = {0xFF, 0x4F, 0xFF, 0x51, 0x00, 0x02, 0x00};
+    CHECK(!jpx_decode(Bytes{junk, sizeof junk}, 1 << 20));
+    CHECK(!jpx_decode(Bytes{}, 1 << 20));
+}
+
 int main() {
     type4_mod_chain();
     type4_mod_chain_mixed();
@@ -741,6 +835,7 @@ int main() {
     inflate_tests();
     png_stream();
     tree_scanners();
+    jpx_tests();
     printf("%s (%d failures)\n", failures ? "FAILED" : "OK", failures);
     return failures;
 }

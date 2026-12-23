@@ -1,6 +1,7 @@
 #include "document.hpp"
 #include "../filter/ccitt.hpp"
 #include "../filter/dct.hpp"
+#include "../filter/jpx.hpp"
 #include "../base/pool.hpp"
 
 #include <bit>
@@ -1109,6 +1110,9 @@ Result<std::vector<u8>> decode_filters(Bytes raw, const std::vector<FilterSpec> 
         } else if (f.name == n_DCTDecode) {
             TRY(o, dct_decode(cur, max_out, nullptr, nullptr, nullptr, f.color_transform));
             buf = std::move(o);
+        } else if (f.name == n_JPXDecode) {
+            TRY(o, jpx_decode(cur, max_out));
+            buf = std::move(o);
         } else {
             return fail(Err::Unsupported, "stream filter not supported yet");
         }
@@ -1120,8 +1124,19 @@ Result<std::vector<u8>> decode_filters(Bytes raw, const std::vector<FilterSpec> 
 }
 
 Result<std::vector<u8>> Document::stream_data(const Obj &so, u64 max_out, bool partial) {
-    if (max_out == 0) max_out = budget_.max_bytes;
     TRY(specs, filter_specs(so));
+    return stream_data_with(so, specs, max_out, partial);
+}
+
+Result<std::vector<u8>> Document::jpx_source(const Obj &so, u64 max_out) {
+    TRY(specs, filter_specs(so));
+    if (specs.empty() || specs.back().name != n_JPXDecode) return fail(Err::Missing, "not a JPXDecode stream");
+    specs.pop_back();
+    return stream_data_with(so, specs, max_out, false);
+}
+
+Result<std::vector<u8>> Document::stream_data_with(const Obj &so, const std::vector<FilterSpec> &specs, u64 max_out, bool partial) {
+    if (max_out == 0) max_out = budget_.max_bytes;
     const StreamInfo &si = st_.stream(so);
     Bytes raw = file().sub(size_t(si.offset), size_t(si.length));
     if (crypt_.stm != Crypt::None) {

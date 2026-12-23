@@ -80,8 +80,8 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   phase). Once the page is found, the object streams holding it, its inherited attributes and its resource
   graph are decoded in parallel waves instead of one by one as the renderer asks (`PARROCHA_NOPREFETCHOBJ=1`).
 - **Filters**: an own inflate (table-driven, two interleaved decode chains, parallel decoding of large streams
-  split at block boundaries, release of consumed pages), CCITT G3/G4, baseline and progressive JPEG, LZW,
-  ASCII85/hex, run-length, PNG/TIFF predictors. In the parallel inflate, block boundaries are found with a
+  split at block boundaries, release of consumed pages), CCITT G3/G4, baseline and progressive JPEG, JPEG 2000
+  (below), LZW, ASCII85/hex, run-length, PNG/TIFF predictors. In the parallel inflate, block boundaries are found with a
   64-positions-at-a-time filter and a table Kraft sum before the full check (`PARROCHA_NOFASTPROBE=1` tests
   every bit the old way), the last stretch of the stream is cut into quarter-size zones so all threads finish
   together (`PARROCHA_NOTAILZONES=1`), and a huge image samples its few needed bytes straight from the
@@ -96,7 +96,18 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   have samples or that a sampled row below depends on; the rows before that wait for the zones ahead and are
   undone in order. Exact (same bytes as the sequential decoder); if rows that all use the row above pile up
   past 256 MB, the stream is decoded again on one thread (`PARROCHA_NOPINFLATE=1` always does).
-  The result is identical either way. Not yet: JBIG2, JPEG 2000. Standard security handler with the
+  The result is identical either way.
+  JPEG 2000 (`JPXDecode`, written from ITU-T T.800): bare codestreams and JP2 files (colr enumerated or ICC,
+  pclr + cmap palettes, cdef channel definitions and opacity). Tiles and tile-parts, the five progression
+  orders and POC, precincts, PPM / PPT, SOP / EPH, multiple layers, every code-block style (bypass, context
+  reset, termination on every pass, vertically causal, segmentation symbols), MQ decoder and EBCOT passes,
+  5/3 integer and 9/7 float inverse wavelets, derived and expounded quantization, max-shift ROI, RCT / ICT,
+  subsampled components (replicated) and any precision (scaled to 8 bits). Code-blocks decode in parallel; an
+  image drawn at less than half its size skips the resolution levels it does not need (their packets are
+  parsed, not decoded). When the image has no `/ColorSpace`, the JPEG 2000 data gives it (gray, RGB, CMYK,
+  sYCC converted to RGB); `/SMaskInData` takes the opacity channel as the soft mask; with an `/Indexed`
+  colour space the component values are the indices (the file's palette is not applied). Damaged data
+  draws what decoded. Not yet: JBIG2. Standard security handler with the
   empty user password (RC4 and AES-128, `/V` 1, 2 and 4).
 - **Content**: a pipelined lexer (chunks lexed in parallel, stitched in order; each run of numbers arrives with its
   operator as one token, already converted, and a run of path construction operators `m l c v y h re` with exactly
