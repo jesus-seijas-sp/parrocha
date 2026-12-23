@@ -9208,8 +9208,10 @@ private:
             Pt d = g().ctm.apply(q);
             bx0 = std::min(bx0, d.x); by0 = std::min(by0, d.y); bx1 = std::max(bx1, d.x); by1 = std::max(by1, d.y);
         }
-        int x0 = std::max(0, int(std::floor(bx0))), y0 = std::max(0, int(std::floor(by0)));
-        int x1 = std::min(cv_.w, int(std::ceil(bx1))), y1 = std::min(cv_.h, int(std::ceil(by1)));
+        // Clamped to the canvas before the conversion (far-off or NaN corners: an empty window).
+        auto toi = [](double v, int lo, int hi) { return !(v > lo) ? lo : v >= hi ? hi : int(v); };
+        int x0 = toi(std::floor(bx0), 0, cv_.w), y0 = toi(std::floor(by0), 0, cv_.h);
+        int x1 = toi(std::ceil(bx1), 0, cv_.w), y1 = toi(std::ceil(by1), 0, cv_.h);
         const SpanMask *clip = g().clip.get();
         if (clip) { y0 = std::max(y0, clip->y0); y1 = std::min(y1, clip->y0 + clip->h); }
         if (x1 <= x0 || y1 <= y0) return true;
