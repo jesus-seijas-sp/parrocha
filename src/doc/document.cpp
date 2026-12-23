@@ -158,13 +158,19 @@ Result<u64> Document::read_xref_section(u64 off, Obj *trailer) {
             if (!add_ok(u64(a.i), u64(b.i), &end) || end > budget_.max_objects)
                 return fail(Err::Range, "xref subsection too large");
             (void)p;
+            // A subsection numbered from 1 whose first entry is object 0's (offset 0, generation 65535, free): the
+            // writer's numbers are one off, and the section starts at 0, as MuPDF reads it
+            // (PARROCHA_NOXREFSHIFT=1: as written).
+            static const bool no_shift = getenv("PARROCHA_NOXREFSHIFT") != nullptr;
+            i64 first = a.i;
             for (i64 k = 0; k < b.i; k++) {
                 Token o = lx.next(), g = lx.next(), ty = lx.next();
                 if (o.t != Tok::Int || g.t != Tok::Int || ty.t != Tok::Keyword) return fail(Err::Syntax, "bad xref entry");
+                if (k == 0 && a.i == 1 && !no_shift && o.i == 0 && g.i == 65535 && ty.text.sv() == "f") first = 0;
                 if (ty.text.sv() == "n" && o.i > 0 && u64(o.i) < f.n)
-                    set_entry(a.i + k, XEntry{1, u16(g.i), 0, u64(o.i)});
-                else if (u64(a.i + k) < xref_.size() || a.i + k < i64(budget_.max_objects))
-                    set_entry(a.i + k, XEntry{0, 0, 0, 0});  // free: occupies the slot so older sections can't revive it
+                    set_entry(first + k, XEntry{1, u16(g.i), 0, u64(o.i)});
+                else if (u64(first + k) < xref_.size() || first + k < i64(budget_.max_objects))
+                    set_entry(first + k, XEntry{0, 0, 0, 0});  // free: occupies the slot so older sections can't revive it
             }
         }
         Parser ps(st_, lx);
@@ -327,14 +333,10 @@ done:
 
 // ------------------------------------------------------------------------------------------ repair
 
-Result<bool> Document::repair() {
-    repaired_ = true;
-    xref_.clear();
-    cache_.clear();
-    state_.clear();
+// Every "N G obj" header in the file, in file order: later ones override earlier ones (incremental updates).
+std::vector<std::pair<i64, u64>> Document::scan_obj_headers() const {
     Bytes f = file();
     auto sv = f.sv();
-    // Collect "N G obj" occurrences; later ones override earlier ones (incremental updates).
     std::vector<std::pair<i64, u64>> found;
     for (size_t at = sv.find("obj"); at != std::string_view::npos; at = sv.find("obj", at + 3)) {
         if (at + 3 < f.n && is_regular(f.p[at + 3])) continue;  // "objX"
@@ -356,7 +358,26 @@ Result<bool> Document::repair() {
         if (i > 0 && is_regular(f.p[i - 1])) continue;
         found.push_back({i64(num), u64(i)});
     }
+    return found;
+}
+
+u64 Document::rescan_offset(i64 num) {
+    std::call_once(rescan_once_, [&] {
+        for (auto [n, off] : scan_obj_headers()) rescan_[n] = off;  // later headers win (incremental updates)
+    });
+    auto it = rescan_.find(num);
+    return it == rescan_.end() ? ~u64(0) : it->second;
+}
+
+Result<bool> Document::repair() {
+    repaired_ = true;
+    xref_.clear();
+    cache_.clear();
+    state_.clear();
+    const std::vector<std::pair<i64, u64>> found = scan_obj_headers();
     for (auto it = found.rbegin(); it != found.rend(); ++it) set_entry(it->first, XEntry{1, 0, 0, it->second});
+    Bytes f = file();
+    auto sv = f.sv();
     // Objects inside object streams.
     for (size_t n = 0; n < xref_.size(); n++) {
         if (xref_[n].type != 1) continue;
@@ -586,8 +607,15 @@ Result<Obj> Document::load(i64 num) {
     state_[n] = 1;
     const XEntry e = xref_[n];
     Result<Obj> r = Obj::null();
-    if (e.type == 1) r = parse_indirect_at(e.off, num);
-    else if (e.type == 2) r = load_from_objstm(e.off, e.idx, num);
+    if (e.type == 1) {
+        r = parse_indirect_at(e.off, num);
+        // The offset holds another object (an update's table with stale offsets): the object's own header.
+        static const bool no_rescan = getenv("PARROCHA_NOOBJRESCAN") != nullptr;
+        if (!r && !no_rescan) {
+            const u64 off = rescan_offset(num);
+            if (off != ~u64(0) && off != e.off) r = parse_indirect_at(off, num);
+        }
+    } else if (e.type == 2) r = load_from_objstm(e.off, e.idx, num);
     if (!r) {
         state_[n] = 0;
         return r;

@@ -455,15 +455,31 @@ struct FontEntry {
     bool outline() const { return t1 || tt || cff; }
     const double *fm() const { return t1 ? t1->matrix : tt ? tt->matrix : cff ? cff->matrix : nullptr; }
     std::unordered_map<u32, std::string> cid_names;  // a substituted Type0 font: CID → glyph of `t1`
+    bool t1_by_index = false;  // CIDFontType0 with a Type 1 program (/FontFile)
     bool stretch = false;  // a substitute: each glyph scaled horizontally to the width the PDF gives it
     const GlyphPath *glyph_cid(u32 c) {
         if (t1 && !tt && !cff) {
+            if (t1_by_index) {  // an embedded Type 1 program: the CID (through CIDToGIDMap) is the glyph index
+                const u32 gi = cid2gid.empty() ? c : c < cid2gid.size() ? cid2gid[c] : 0;
+                const std::string n = gi ? t1->name_at(gi) : std::string();
+                return n.empty() ? nullptr : t1->glyph(n);
+            }
             auto it = cid_names.find(c);
             return it != cid_names.end() ? t1->glyph(it->second) : nullptr;
         }
         u32 g = cid2gid.empty() ? c : c < cid2gid.size() ? cid2gid[c] : 0;
-        if (tt) return g ? tt->glyph(g) : nullptr;
-        if (cff) { g = cff->cid_keyed() ? cff->gid_of_cid(c) : g; return g ? cff->glyph(g) : nullptr; }
+        if (tt) {
+            // A CIDToGIDMap that sends the CID to glyph 0 means glyph 0, which the readers draw
+            // (PARROCHA_NOGIDMAP0=1: nothing).
+            static const bool no_map0 = getenv("PARROCHA_NOGIDMAP0") != nullptr;
+            return g || (c < cid2gid.size() && !no_map0) ? tt->glyph(g) : nullptr;
+        }
+        if (cff) {
+            g = cff->cid_keyed() ? cff->gid_of_cid(c) : g;
+            // CID 0 shown on purpose is the .notdef glyph, which the readers draw (PARROCHA_NOCID0=1: nothing).
+            static const bool no_cid0 = getenv("PARROCHA_NOCID0") != nullptr;
+            return g || (c == 0 && cff->cid_keyed() && !no_cid0) ? cff->glyph(g) : nullptr;
+        }
         return nullptr;
     }
     double cid_width(u32 c) const { auto it = cidw.find(c); return it != cidw.end() ? it->second : dw; }
@@ -8107,11 +8123,37 @@ private:
                 auto r = TrueTypeFont::load(Bytes{data->data(), data->size()});
                 if (r) fe.tt = std::shared_ptr<TrueTypeFont>(std::move(*r));
             }
+        // An OpenType CFF filed as /FontFile2: its CFF outlines, each CID taken as Unicode through the font's
+        // cmap, as the readers draw it (PARROCHA_NOOTTO2=1: substituted).
+        static const bool no_otto2 = getenv("PARROCHA_NOOTTO2") != nullptr;
+        if (!fe.tt && !no_otto2 && ff2.is(Kind::Stream))
+            if (auto data = doc_.stream_data(ff2); data && data->size() > 12 && std::memcmp(data->data(), "OTTO", 4) == 0) {
+                const Bytes b{data->data(), data->size()};
+                auto c = CffFont::load(b);
+                auto t = TrueTypeFont::load(b, true);
+                if (c && !(*c)->cid_keyed()) {
+                    fe.cff = std::shared_ptr<CffFont>(std::move(*c));
+                    if (c2g.is(Kind::Null) && t && (*t)->has_unicode_cmap()) {
+                        fe.cid2gid.assign(65536, 0);
+                        for (u32 u = 0; u < 65536; u++) fe.cid2gid[u] = u16(std::min<u32>((*t)->unicode_cmap(u), 65535));
+                    }
+                }
+            }
         TRY(ff3, doc_.get(desc, st_.intern("FontFile3")));
-        if (!fe.tt && ff3.is(Kind::Stream))
+        if (!fe.tt && !fe.cff && ff3.is(Kind::Stream))
             if (auto data = doc_.stream_data(ff3)) {
                 auto r = CffFont::load(Bytes{data->data(), data->size()});
                 if (r) fe.cff = std::shared_ptr<CffFont>(std::move(*r));
+            }
+        // A Type 1 program under a CIDFontType0 (/FontFile): glyphs by index in CharStrings order, as FreeType
+        // numbers them (PARROCHA_NOCIDTYPE1=1: not drawn).
+        static const bool no_cidt1 = getenv("PARROCHA_NOCIDTYPE1") != nullptr;
+        TRY(ff1, doc_.get(desc, st_.intern("FontFile")));
+        if (!fe.tt && !fe.cff && !no_cidt1 && ff1.is(Kind::Stream))
+            if (auto data = doc_.stream_data(ff1)) {
+                auto r = Type1Font::load(Bytes{data->data(), data->size()});
+                if (r) { fe.t1 = std::shared_ptr<Type1Font>(std::move(*r)); fe.t1_by_index = true; }
+                else if (auto c = CffFont::load(Bytes{data->data(), data->size()})) fe.cff = std::shared_ptr<CffFont>(std::move(*c));
             }
         return true;
     }
@@ -8153,6 +8195,9 @@ private:
                     if (auto data = doc_.stream_data(ff)) {
                         auto r = Type1Font::load(Bytes{data->data(), data->size()});
                         if (r) fe->t1 = std::shared_ptr<Type1Font>(std::move(*r));
+                        // A CFF program filed as /FontFile (PARROCHA_NOCIDTYPE1=1 also turns this off).
+                        else if (static const bool no_t1c = getenv("PARROCHA_NOCIDTYPE1") != nullptr; !no_t1c)
+                            if (auto c = CffFont::load(Bytes{data->data(), data->size()})) fe->cff = std::shared_ptr<CffFont>(std::move(*c));
                     }
                 }
                 TRY(ff3, doc_.get(desc, st_.intern("FontFile3")));
@@ -8184,7 +8229,7 @@ private:
             // code through /ToUnicode to the clone's glyph of that character (MuPDF substitutes the same way).
             // PARROCHA_NOFONTSUBST=1: draw nothing, as before.
             static const bool no_subst0 = getenv("PARROCHA_NOFONTSUBST") != nullptr;
-            if (!fe->tt && !fe->cff && !no_subst0 && fe->cmap_identity && fe->cidmap.empty()) {
+            if (!fe->tt && !fe->cff && !fe->t1 && !no_subst0 && fe->cmap_identity && fe->cidmap.empty()) {
                 // The family from the descendant's /Flags, as for a simple font below.
                 std::string stem;
                 {
@@ -8258,7 +8303,9 @@ private:
         for (int c = 0; c < 256; c++) {
             const char *n = nullptr;
             if (ben == "WinAnsiEncoding") n = win_ansi_name(c);
-            else if (ben == "StandardEncoding" || ben == "MacRomanEncoding") n = standard_name(c);
+            else if (ben == "StandardEncoding") n = standard_name(c);
+            // MacRomanEncoding (PARROCHA_NOMACROMAN=1: StandardEncoding names, as before).
+            else if (ben == "MacRomanEncoding") n = no_macroman_ ? standard_name(c) : mac_roman_name(c);
             if (n) fe->names[c] = n;
             else if (fe->t1 && (embedded || symbolic || ben.empty())) fe->names[c] = fe->t1->builtin_name(c);
             else if (fe->cff && (embedded || symbolic || ben.empty())) fe->names[c] = fe->cff->builtin_name(c);
@@ -8662,7 +8709,13 @@ private:
                         Path saved;
                         std::swap(saved, path_);
                         t3_depth_++;
-                        (void)run(Bytes{data->data(), data->size()}, fe->t3res, 32);
+                        // A Type 3 font without /Resources uses those of the content showing it (§9.6.5;
+                        // PARROCHA_NOT3INHERIT=1: none).
+                        static const bool no_t3inh = getenv("PARROCHA_NOT3INHERIT") != nullptr;
+                        const Obj t3r = fe->t3res.is(Kind::Dict) || no_t3inh ? fe->t3res : run_res_;
+                        t3_glyph_++;
+                        (void)run(Bytes{data->data(), data->size()}, t3r, 32);
+                        t3_glyph_--;
                         t3_depth_--;
                         path_ = std::move(saved);
                         gs_.pop_back();
@@ -8818,6 +8871,10 @@ private:
     // Optional content (§8.11): marked-content stack; painting is suppressed while inside an OFF group.
     std::vector<bool> mc_;
     int oc_hidden_ = 0;
+    Obj run_res_;  // resources of the content being run
+    int t3_glyph_ = 0;  // Type 3 glyph procedures running
+    const bool no_macroman_ = getenv("PARROCHA_NOMACROMAN") != nullptr;
+    const bool no_vert_tj_ = getenv("PARROCHA_NOVERTTJ") != nullptr;
     bool oc_loaded_ = false, oc_base_off_ = false;
     std::unordered_set<i64> oc_off_set_, oc_on_set_;
     bool ocg_off(const Obj &ref) {
@@ -8847,7 +8904,10 @@ private:
         if (!res.is(Kind::Dict)) return false;
         auto pr = doc_.get(res, st_.intern("Properties"));
         if (!pr || !pr->is(Kind::Dict)) return false;
-        Obj ref = st_.get(*pr, st_.intern(decode_name(name)));
+        return oc_ref_off(st_.get(*pr, st_.intern(decode_name(name))));
+    }
+    // An optional content group or membership dictionary (as /OC of an XObject or annotation, or by BDC).
+    bool oc_ref_off(const Obj &ref) {
         auto o = doc_.resolve(ref);
         if (!o || !o->is(Kind::Dict)) return false;
         auto ty = doc_.get(*o, st_.intern("Type"));
@@ -9006,6 +9066,19 @@ private:
         if (pc_->active.count(key) || pc_->depth >= 16) return true;
         float bc[3] = {0, 0, 0};
         TRY(bco, doc_.get(sm, st_.intern("BC")));
+        // No /BC: zero in every component of the group's colour space, as MuPDF and PDFium read it: white for a
+        // DeviceCMYK group (PARROCHA_NOBCCMYK=1: black).
+        static const bool no_bccmyk = getenv("PARROCHA_NOBCCMYK") != nullptr;
+        if (!bco.is(Kind::Array) && !no_bccmyk) {
+            TRY(grp, doc_.get(gf, st_.intern("Group")));
+            if (grp.is(Kind::Dict)) {
+                TRY(gcs, doc_.get(grp, st_.intern("CS")));
+                if (gcs.is(Kind::Name) && (st_.name_str(gcs.a) == "DeviceCMYK" || st_.name_str(gcs.a) == "CMYK")) {
+                    const double z[4] = {0, 0, 0, 0};
+                    to_rgb(z, 4, bc);
+                }
+            }
+        }
         if (bco.is(Kind::Array)) {
             double c[4] = {};
             int n = std::min<int>(int(bco.a), 4);
@@ -9700,7 +9773,14 @@ private:
         std::vector<std::pair<u32, u32>> ckey;  // per component: masked when every sample is in its [min, max]
         if (!mask && !inl) {
             if (auto sm = doc_.get(xo, st_.intern("SMask")); sm && sm->is(Kind::Stream)) smi = decode_mask_image(*sm, false);
-            else if (auto mk = doc_.get(xo, st_.intern("Mask")); mk && mk->is(Kind::Stream)) smi = decode_mask_image(*mk, true);
+            else if (auto mk = doc_.get(xo, st_.intern("Mask")); mk && mk->is(Kind::Stream)) {
+                // A mask image not flagged /ImageMask is read as a soft mask (its samples are opacity), as MuPDF
+                // and PDFium read it (PARROCHA_NOMASKASSOFT=1: a stencil all the same).
+                static const bool no_soft = getenv("PARROCHA_NOMASKASSOFT") != nullptr;
+                auto imk = doc_.get(*mk, st_.intern("ImageMask"));
+                const bool stencil = no_soft || (imk && imk->is(Kind::Bool) && imk->i);
+                smi = decode_mask_image(*mk, stencil);
+            }
             else if (mk && mk->is(Kind::Array) && mk->a >= u32(2 * ncs)) {
                 auto a = st_.array(*mk);
                 for (int k = 0; k < ncs; k++)
@@ -9771,6 +9851,27 @@ private:
                     else to_rgb(v, ci.n, rgb);
                     for (int k = 0; k < 3; k++) o[k] = u8(round_nonneg(std::clamp(rgb[k], 0.f, 1.f) * 255));
                 }
+            }
+            // A soft mask finer than its image (both cover the unit square): the image goes to the mask's grid,
+            // each sample's colour by nearest and its own opacity, so the mask keeps its detail (text drawn as a
+            // tiny image under a full-resolution mask). PARROCHA_NOSMASKRES=1: the mask at the image's grid.
+            static const bool no_smres = getenv("PARROCHA_NOSMASKRES") != nullptr;
+            if (!no_smres && has_alpha && !smi.a.empty() && nc == 4 && (smi.w > IW || smi.h > IH) &&
+                u64(smi.w) * u64(smi.h) <= (u64(64) << 20)) {
+                std::vector<u8> up(size_t(smi.w) * size_t(smi.h) * 4);
+                for (i64 r = 0; r < smi.h; r++) {
+                    const i64 sr = std::min(IH - 1, i64((double(r) + 0.5) * double(IH) / double(smi.h)));
+                    for (i64 c = 0; c < smi.w; c++) {
+                        const i64 sc = std::min(IW - 1, i64((double(c) + 0.5) * double(IW) / double(smi.w)));
+                        const u8 *src = pre.data() + (size_t(sr) * size_t(IW) + size_t(sc)) * 4;
+                        u8 *o = up.data() + (size_t(r) * size_t(smi.w) + size_t(c)) * 4;
+                        o[0] = src[0]; o[1] = src[1]; o[2] = src[2];
+                        o[3] = src[3] == 0 && !ckey.empty() ? 0 : smi.a[size_t(r) * size_t(smi.w) + size_t(c)];
+                    }
+                }
+                pre = std::move(up);
+                IW = smi.w;
+                IH = smi.h;
             }
         }
         Mat inv;
@@ -10357,6 +10458,8 @@ private:
             auto f = doc_.get(*a, st_.intern("F"));
             const i64 flags = f && f->is(Kind::Int) ? f->i : 0;
             if (flags & (2 | 32)) continue;  // Hidden, NoView
+            if (static const bool no_aoc = getenv("PARROCHA_NOXOBJOC") != nullptr; !no_aoc)
+                if (Obj oc = st_.get(*a, st_.intern("OC")); !oc.is(Kind::Null) && oc_ref_off(oc)) continue;  // hidden OC
             auto sub = doc_.get(*a, st_.intern("Subtype"));
             if (sub && sub->is(Kind::Name) && st_.name_str(sub->a) == "Popup") continue;
             auto ap = doc_.get(*a, st_.intern("AP"));
@@ -10401,6 +10504,12 @@ private:
 
     Result<bool> draw_xobject(const Obj &xo0, const Obj &res, u32 depth) {
         Obj xo = xo0;
+        // An XObject in a hidden optional content group draws nothing (§8.11.3.3; PARROCHA_NOXOBJOC=1: drawn).
+        static const bool no_xoc = getenv("PARROCHA_NOXOBJOC") != nullptr;
+        if (!no_xoc) {
+            Obj oc = st_.get(xo, st_.intern("OC"));
+            if (!oc.is(Kind::Null) && oc_ref_off(oc)) return true;
+        }
         Obj sub = st_.get(xo, st_.intern("Subtype"));
         if (sub.is(Kind::Name) && st_.name_str(sub.a) == "Image") {
             if (g().psm) TRYV(materialize_smask(nullptr));
@@ -10636,6 +10745,9 @@ private:
         }
     }
     Result<bool> run(Bytes content, const Obj &res, u32 depth) {
+        // The resources in force, for what is drawn from inside without its own (Type 3 glyphs).
+        struct ResGuard { Obj &slot; Obj saved; ~ResGuard() { slot = saved; } } res_guard{run_res_, run_res_};
+        run_res_ = res;
         Lexer lx(content);
         const bool fed = feed_ && depth == 0 && content.p == feed_->buf;
         size_t q_base = gs_.size();  // (before the dot scan: the q it applies are this content's)
@@ -10867,6 +10979,12 @@ private:
                 flush_text();
                 if (nnames > 0) TRYV(do_xobject(res, names[nnames - 1].text, depth));
             } else if (opc == opcode("BT")) { tm_ = tlm_ = Mat{}; tm_pend_ = false; text_clip_ = Polys{}; text_clip_on_ = false; }
+            else if (opc == opcode("d1")) {
+                // A Type 3 glyph declared uncoloured: it paints in the colour it is shown with, and its own colour
+                // operators are ignored (§9.6.5; PARROCHA_NOD1LOCK=1: they apply).
+                static const bool no_d1 = getenv("PARROCHA_NOD1LOCK") != nullptr;
+                if (t3_glyph_ > 0 && !no_d1) g().col_locked = true;
+            }
             else if (opc == opcode("ET")) { end_text_object(); }
             else if (opc == opcode("Tf")) {
                 if (nnames > 0 && nn >= 1) {
@@ -10921,6 +11039,9 @@ private:
             } else if (opc == opcode("TJ")) {
                 for (const auto &it : tj) {
                     if (it.is_str) show_text(it.s);
+                    // Vertical writing: the number moves the text down the column (PARROCHA_NOVERTTJ=1: across).
+                    else if (g().font && g().font->cid && g().font->vertical && !no_vert_tj_)
+                        tm_settle(), tm_ = Mat{1, 0, 0, 1, 0, -it.n / 1000 * g().tfs}.then(tm_);
                     else tm_settle(), tm_ = Mat{1, 0, 0, 1, -it.n / 1000 * g().tfs * g().th, 0}.then(tm_);
                 }
             } else if (opc == opcode("BDC") || opc == opcode("BMC")) {

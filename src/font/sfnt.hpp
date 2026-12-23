@@ -12,7 +12,8 @@ namespace parrocha {
 
 class TrueTypeFont {
 public:
-    static Result<std::unique_ptr<TrueTypeFont>> load(Bytes file);
+    // cmap_only: also an sfnt without glyf/loca (an OpenType CFF), for its cmap; it has no outlines.
+    static Result<std::unique_ptr<TrueTypeFont>> load(Bytes file, bool cmap_only = false);
     const GlyphPath *glyph(u32 gid);  // nullptr when missing or empty. Cached.
     // cmap lookup in subtable (platform, encoding); 0 when absent.
     u32 cmap(u16 platform, u16 encoding, u32 code) const;
@@ -61,7 +62,13 @@ private:
     std::vector<u8> data_;
     struct Index { std::vector<u32> off; u32 base = 0; size_t count() const { return off.empty() ? 0 : off.size() - 1; } };
     Index charstrings_, gsubrs_;
-    struct Priv { Index subrs; double default_w = 0, nominal_w = 0; };
+    struct Priv {
+        Index subrs;
+        double default_w = 0, nominal_w = 0;
+        bool has_fm = false;
+        double fm[6] = {0.001, 0, 0, 0.001, 0, 0};   // the Font DICT's own /FontMatrix (CID-keyed)
+        double rel[6] = {1, 0, 0, 1, 0, 0};          // this FD's glyph space → `matrix`'s (identity for most)
+    };
     std::vector<Priv> privs_;      // one, or one per FD
     std::vector<u8> fd_select_;    // gid → FD (CID-keyed)
     std::vector<u16> charset_;     // gid → SID (or CID)

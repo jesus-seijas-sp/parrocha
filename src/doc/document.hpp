@@ -127,6 +127,13 @@ private:
     Result<bool> read_xref_stream(u64 off, Obj *trailer);
     Result<bool> repair();
     Result<Obj> parse_indirect_at(u64 off, i64 expect_num);
+    // Every "N G obj" header in the file, in file order (what repair() rebuilds the table from).
+    std::vector<std::pair<i64, u64>> scan_obj_headers() const;
+    // The last header of object `num` in the file, for an entry whose offset holds another object: built on
+    // first need, once (PARROCHA_NOOBJRESCAN=1: such an object fails as before).
+    u64 rescan_offset(i64 num);
+    std::once_flag rescan_once_;
+    std::unordered_map<i64, u64> rescan_;
     Result<Obj> load_from_objstm(u64 stm_num, u32 idx, i64 num);
     void set_entry(i64 num, const XEntry &e);
     Result<bool> init_pages();

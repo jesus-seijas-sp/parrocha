@@ -69,6 +69,36 @@ bool is_hex(u8 c) { return std::isxdigit(c) != 0; }
 
 }  // namespace
 
+// PDF's MacRomanEncoding (ISO 32000-1 Annex D): Mac OS Roman with 0xCA as space, 0xDB as currency, 0xF0 unset.
+static const char *const kMacRoman[256] = {
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "space",
+    "exclam", "quotedbl", "numbersign", "dollar", "percent", "ampersand", "quotesingle", "parenleft",
+    "parenright", "asterisk", "plus", "comma", "hyphen", "period", "slash", "zero", "one", "two", "three",
+    "four", "five", "six", "seven", "eight", "nine", "colon", "semicolon", "less", "equal", "greater",
+    "question", "at", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q",
+    "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "bracketleft", "backslash", "bracketright", "asciicircum",
+    "underscore", "grave", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p",
+    "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "braceleft", "bar", "braceright", "asciitilde", nullptr,
+    "Adieresis", "Aring", "Ccedilla", "Eacute", "Ntilde", "Odieresis", "Udieresis", "aacute", "agrave",
+    "acircumflex", "adieresis", "atilde", "aring", "ccedilla", "eacute", "egrave", "ecircumflex", "edieresis",
+    "iacute", "igrave", "icircumflex", "idieresis", "ntilde", "oacute", "ograve", "ocircumflex", "odieresis",
+    "otilde", "uacute", "ugrave", "ucircumflex", "udieresis", "dagger", "degree", "cent", "sterling",
+    "section", "bullet", "paragraph", "germandbls", "registered", "copyright", "trademark", "acute",
+    "dieresis", "notequal", "AE", "Oslash", "infinity", "plusminus", "lessequal", "greaterequal", "yen", "mu",
+    "partialdiff", "summation", "product", "pi", "integral", "ordfeminine", "ordmasculine", "uni03A9", "ae",
+    "oslash", "questiondown", "exclamdown", "logicalnot", "radical", "florin", "approxequal", "Delta",
+    "guillemotleft", "guillemotright", "ellipsis", "space", "Agrave", "Atilde", "Otilde", "OE", "oe",
+    "endash", "emdash", "quotedblleft", "quotedblright", "quoteleft", "quoteright", "divide", "lozenge",
+    "ydieresis", "Ydieresis", "fraction", "currency", "guilsinglleft", "guilsinglright", "fi", "fl",
+    "daggerdbl", "periodcentered", "quotesinglbase", "quotedblbase", "perthousand", "Acircumflex",
+    "Ecircumflex", "Aacute", "Edieresis", "Egrave", "Iacute", "Icircumflex", "Idieresis", "Igrave", "Oacute",
+    "Ocircumflex", nullptr, "Ograve", "Uacute", "Ucircumflex", "Ugrave", "dotlessi", "circumflex", "tilde",
+    "macron", "breve", "dotaccent", "ring", "cedilla", "hungarumlaut", "ogonek", "caron",
+};
+const char *mac_roman_name(int code) { return code >= 0 && code < 256 ? kMacRoman[code] : nullptr; }
+
 const char *win_ansi_name(int code) {
     if (code == 39) return "quotesingle";
     if (code == 96) return "grave";
@@ -224,7 +254,12 @@ Result<std::unique_ptr<Type1Font>> Type1Font::load(Bytes file) {
         size_t p = sb + 6;
         long count = atol(std::string(pv.substr(p, 12)).c_str());
         if (count > 0 && count < 65536) f->subrs_.resize(size_t(count));
+        // The first array's entries: a font may define /Subrs again (one per printer resolution, chosen by
+        // PostScript code), and readers take the first (PARROCHA_NOFIRSTSUBRS=1: the last one read wins).
+        static const bool last_wins = getenv("PARROCHA_NOFIRSTSUBRS") != nullptr;
+        long nread = 0;
         for (;;) {
+            if (!last_wins && count > 0 && nread >= count) break;
             size_t d = pv.find("dup ", p);
             size_t cs = pv.find("/CharStrings", p);
             if (d == std::string_view::npos || (cs != std::string_view::npos && cs < d)) break;
@@ -239,6 +274,7 @@ Result<std::unique_ptr<Type1Font>> Type1Font::load(Bytes file) {
             std::vector<u8> bin;
             if (!read_bin(p, len, bin)) break;
             if (idx >= 0 && size_t(idx) < f->subrs_.size()) f->subrs_[size_t(idx)] = std::move(bin);
+            nread++;
         }
     }
     size_t cs = pv.find("/CharStrings");
@@ -260,6 +296,7 @@ Result<std::unique_ptr<Type1Font>> Type1Font::load(Bytes file) {
         p += size_t(endp - tmp.c_str());
         std::vector<u8> bin;
         if (!read_bin(p, len, bin)) break;
+        if (!f->charstrings_.count(name)) f->order_.push_back(name);
         f->charstrings_[name] = std::move(bin);
     }
     if (f->charstrings_.empty()) return fail(Err::Syntax, "type1: no glyphs");

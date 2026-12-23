@@ -126,6 +126,10 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   ISO 32000-2 hash and SHA-256/384/512 written from FIPS 180-4; the owner password is tried when the user
   password is not empty). A file whose encryption dictionary is unusable even after the repair is read as
   unencrypted, as MuPDF, PDFium and PDFKit do.
+  An xref entry whose offset does not hold its object is looked up again among the object headers found by a
+  scan of the file (`PARROCHA_NOOBJRESCAN=1`: the object is missing), and a classic xref subsection that
+  claims to start at 1 but whose first entry is the free head `0 65535 f` is read as starting at 0
+  (`PARROCHA_NOXREFSHIFT=1`: as written).
 - **Content**: a pipelined lexer (chunks lexed in parallel, stitched in order; each run of numbers arrives with its
   operator as one token, already converted, and a run of path construction operators `m l c v y h re` with exactly
   their operands as one token the interpreter applies in a tight loop: `PARROCHA_NOPATHRUN=1` turns that off)
@@ -154,6 +158,11 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   by `/SMask /None`: it is part of the clip, so it is taken out by going back to the clip before it, while no
   other clip came after it (`PARROCHA_NOSMASKNONE=1`: never removed). Round joins and caps wind like the rest of
   the stroke in any matrix (`PARROCHA_OLDCIRCLE=1`: against it where the matrix flips y, which left holes).
+  A soft mask without `/BC` over a DeviceCMYK group has a white backdrop, zero in every component of the group's
+  space (`PARROCHA_NOBCCMYK=1`: black). An image whose soft mask is finer than it is drawn on the mask's grid
+  (`PARROCHA_NOSMASKRES=1`: the mask is sampled at the image's resolution). An XObject or annotation whose `/OC`
+  is off is not drawn (`PARROCHA_NOXOBJOC=1`: drawn). A `/Mask` image without `/ImageMask true` is read as a soft
+  mask, its samples the opacity (`PARROCHA_NOMASKASSOFT=1`: a stencil).
   Image soft masks, stencil and colour-key masks; optional content with OCMD policies and visibility expressions;
   text render modes 4-7 (text as clip); annotation appearances (`/AP /N`, placed by Algorithm 8.1).
   Consecutive fills of one colour paint together: where their coverages at a pixel add up to at most 1 they
@@ -191,6 +200,20 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   read from the cmap and post tables of their TrueType versions). Codes outside a simple font's
   FirstChar..LastChar take the descriptor's `/MissingWidth` when it gives one (`PARROCHA_NOMISSINGWIDTH=1`:
   the program's width).
+  A CFF CID font's Font DICTs may each carry their own `/FontMatrix` (`PARROCHA_NOFDMATRIX=1`: the top one for
+  all); Type 2 `rmoveto`/`hmoveto`/`vmoveto` with extra operands take the top ones (`PARROCHA_NOMOVETOP=1`: the
+  bottom ones). A Type 1 font that defines `/Subrs` more than once uses the first array
+  (`PARROCHA_NOFIRSTSUBRS=1`: the last entry read wins). A CIDFontType0 whose program is a Type 1 (`/FontFile`)
+  finds glyphs by index in CharStrings order, and a `/FontFile` that holds CFF is read as CFF
+  (`PARROCHA_NOCIDTYPE1=1`: neither). An OpenType CFF filed as a CID font's `/FontFile2` draws its CFF outlines, each CID
+  read as Unicode through the font's cmap when there is no `/CIDToGIDMap` (`PARROCHA_NOOTTO2=1`: substituted). CID 0 shown in a CID-keyed CFF font draws its `.notdef`
+  (`PARROCHA_NOCID0=1`: nothing). A TrueType CID font's `/CIDToGIDMap` that sends a CID to glyph 0 draws glyph 0
+  (`PARROCHA_NOGIDMAP0=1`: nothing). `/MacRomanEncoding` has its own names (`PARROCHA_NOMACROMAN=1`: the
+  StandardEncoding names). TrueType glyphs stored out of `loca` order run to the end of `glyf`, as FreeType reads
+  them (`PARROCHA_NOLOCAORDER=1`: empty). A Type 3 font without `/Resources` uses those of the content showing it
+  (`PARROCHA_NOT3INHERIT=1`: none), and a glyph that starts with `d1` paints in the text colour, its own colour
+  operators ignored (`PARROCHA_NOD1LOCK=1`: they apply). In vertical writing a TJ number moves the text down the
+  column (`PARROCHA_NOVERTTJ=1`: across).
 - **Functions and shadings**: programs the compiler does not take (branches that leave different stack depths,
   the outputs being the values left on top) are interpreted point by point instead. Function-based shadings with
   any function type or colour space (Separation, DeviceN, Indexed) evaluate through the general function and colour

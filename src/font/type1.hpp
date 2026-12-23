@@ -32,11 +32,14 @@ public:
     const GlyphPath *glyph(const std::string &name);
     std::string builtin_name(int code) const;  // from the font's /Encoding (StandardEncoding when "standard")
     std::vector<std::string> glyph_names() const;  // every glyph the font defines
+    // The name of the n-th glyph in CharStrings order (glyph index, as for a CID font's CID); empty past the end.
+    std::string name_at(u32 n) const { return n < order_.size() ? order_[n] : std::string(); }
     double matrix[6] = {0.001, 0, 0, 0.001, 0, 0};
 
 private:
     std::vector<std::vector<u8>> subrs_;
     std::unordered_map<std::string, std::vector<u8>> charstrings_;
+    std::vector<std::string> order_;  // CharStrings names as they appear
     std::unordered_map<std::string, std::unique_ptr<GlyphPath>> cache_;
     std::mutex mu_;  // glyph() may be called from several threads (a font can be shared by every page)
     std::string encoding_[256];
@@ -49,6 +52,7 @@ private:
 std::string standard14_file(std::string_view base_font);
 // Glyph names of the simple-font base encodings.
 const char *win_ansi_name(int code);
+const char *mac_roman_name(int code);
 const char *standard_name(int code);
 // AFM metrics: glyph name → width (1/1000 em).
 std::unordered_map<std::string, double> load_afm(const std::string &path);

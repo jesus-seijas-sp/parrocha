@@ -52,7 +52,7 @@ struct PB {
 
 // ---------------------------------------------------------------- TrueType
 
-Result<std::unique_ptr<TrueTypeFont>> TrueTypeFont::load(Bytes file) {
+Result<std::unique_ptr<TrueTypeFont>> TrueTypeFont::load(Bytes file, bool cmap_only) {
     auto f = std::make_unique<TrueTypeFont>();
     f->data_.assign(file.p, file.p + file.n);
     Rd r{f->data_.data(), f->data_.size()};
@@ -75,7 +75,7 @@ Result<std::unique_ptr<TrueTypeFont>> TrueTypeFont::load(Bytes file) {
         case 0x706F7374: f->post_ = off; f->post_n_ = len; break; // post
         }
     }
-    if (!r.ok || !head || !f->loca_ || !f->glyf_) return fail(Err::Syntax, "truetype: missing tables");
+    if (!r.ok || !head || ((!f->loca_ || !f->glyf_) && !cmap_only)) return fail(Err::Syntax, "truetype: missing tables");
     u32 upem = r.u16at(head + 18);
     if (upem < 16 || upem > 16384) upem = 1000;
     f->matrix[0] = f->matrix[3] = 1.0 / upem;
@@ -255,6 +255,10 @@ bool TrueTypeFont::glyph_range(u32 gid, u32 *off, u32 *len) const {
     u32 a, b;
     if (loca_long_) { a = r.u32at(loca_ + size_t(gid) * 4); b = r.u32at(loca_ + size_t(gid) * 4 + 4); }
     else { a = r.u16at(loca_ + size_t(gid) * 2) * 2; b = r.u16at(loca_ + size_t(gid) * 2 + 2) * 2; }
+    // Glyphs stored out of order: a lower next offset (or one past the table) ends the glyph at the end of
+    // 'glyf', as FreeType reads it (PARROCHA_NOLOCAORDER=1: such a glyph is empty).
+    static const bool no_order = getenv("PARROCHA_NOLOCAORDER") != nullptr;
+    if (!no_order && r.ok && a < glyf_n_ && (b < a || b > glyf_n_)) b = glyf_n_;
     if (!r.ok || b <= a || b > glyf_n_) return false;
     *off = glyf_ + a;
     *len = b - a;
@@ -481,8 +485,9 @@ Result<std::unique_ptr<CffFont>> CffFont::load(Bytes file) {
     for (size_t i = 0; i + 1 < str_off.size(); i++)
         f->custom_.emplace_back(reinterpret_cast<const char *>(r.p + str_b + str_off[i]), str_off[i + 1] - str_off[i]);
     Dict top = read_dict(r, top_b + top_off[0], top_b + top_off[1]);
-    if (auto it = top.find(1207); it != top.end() && it->second.size() == 6)
-        for (int i = 0; i < 6; i++) f->matrix[i] = it->second[size_t(i)];
+    const bool top_fm = top.count(1207) && top.find(1207)->second.size() == 6;
+    if (top_fm)
+        for (int i = 0; i < 6; i++) f->matrix[i] = top.find(1207)->second[size_t(i)];
     f->cid_ = top.count(1230) != 0;
     size_t cs = size_t(dget(top, 17, 0, 0));
     if (!cs || cs >= r.n) return fail(Err::Syntax, "cff: no CharStrings");
@@ -508,7 +513,42 @@ Result<std::unique_ptr<CffFont>> CffFont::load(Bytes file) {
         std::vector<u32> fd_off;
         u32 fd_b;
         if (fda && fda < r.n && read_index(r, fda, fd_off, fd_b))
-            for (size_t i = 0; i + 1 < fd_off.size() && i < 256; i++) f->privs_.push_back(read_priv(read_dict(r, fd_b + fd_off[i], fd_b + fd_off[i + 1])));
+            for (size_t i = 0; i + 1 < fd_off.size() && i < 256; i++) {
+                Dict fdd = read_dict(r, fd_b + fd_off[i], fd_b + fd_off[i + 1]);
+                Priv pv = read_priv(fdd);
+                if (auto it = fdd.find(1207); it != fdd.end() && it->second.size() == 6) {
+                    pv.has_fm = true;
+                    for (int k = 0; k < 6; k++) pv.fm[k] = it->second[size_t(k)];
+                }
+                f->privs_.push_back(std::move(pv));
+            }
+        // A Font DICT's FontMatrix applies before the top one (CFF spec, 5176 §19), which then defaults to the
+        // identity: the first FD's product becomes the font's matrix, and a glyph of an FD with another one is
+        // drawn in that space (PARROCHA_NOFDMATRIX=1: every FD in the top matrix, as before).
+        static const bool no_fdm = getenv("PARROCHA_NOFDMATRIX") != nullptr;
+        if (!no_fdm && !f->privs_.empty() && f->privs_[0].has_fm) {
+            const double I[6] = {1, 0, 0, 1, 0, 0};
+            const double *T = top_fm ? f->matrix : I;
+            auto mul = [](const double *a, const double *b, double *o) {  // row vectors: p·a·b
+                double t[6] = {a[0] * b[0] + a[1] * b[2], a[0] * b[1] + a[1] * b[3], a[2] * b[0] + a[3] * b[2],
+                               a[2] * b[1] + a[3] * b[3], a[4] * b[0] + a[5] * b[2] + b[4], a[4] * b[1] + a[5] * b[3] + b[5]};
+                for (int k = 0; k < 6; k++) o[k] = t[k];
+            };
+            double base[6];
+            mul(f->privs_[0].fm, T, base);
+            const double det = base[0] * base[3] - base[1] * base[2];
+            if (std::isfinite(det) && std::fabs(det) > 1e-30) {
+                const double inv[6] = {base[3] / det, -base[1] / det, -base[2] / det, base[0] / det,
+                                       (base[2] * base[5] - base[3] * base[4]) / det, (base[1] * base[4] - base[0] * base[5]) / det};
+                for (Priv &pv : f->privs_) {
+                    if (!pv.has_fm) continue;
+                    double c[6];
+                    mul(pv.fm, T, c);
+                    mul(c, inv, pv.rel);
+                }
+                for (int k = 0; k < 6; k++) f->matrix[k] = base[k];
+            }
+        }
         size_t fs = size_t(dget(top, 1237, 0, 0));
         if (fs && fs < r.n) {
             f->fd_select_.assign(ng, 0);
@@ -600,6 +640,8 @@ const GlyphPath *CffFont::glyph(u32 gid) {
     if (auto it = cache_.find(gid); it != cache_.end()) return it->second.get();
     auto g = std::make_unique<GlyphPath>();
     if (gid >= charstrings_.count() || !run(gid, *g)) { g->verbs.clear(); g->pts.clear(); }
+    const Priv &pv = privs_[fd_select_.empty() || gid >= fd_select_.size() || fd_select_[gid] >= privs_.size() ? 0 : fd_select_[gid]];
+    g->width *= pv.rel[0];  // the advance in the font matrix's space, like the outline
     GlyphPath *p = g.get();
     cache_[gid] = std::move(g);
     return p;
@@ -608,7 +650,7 @@ const GlyphPath *CffFont::glyph(u32 gid) {
 // Type 2 charstring interpreter (outline and width only; hints are skipped).
 bool CffFont::run(u32 gid, GlyphPath &out, int seac_depth) {
     const Priv &pv = privs_[fd_select_.empty() || gid >= fd_select_.size() || fd_select_[gid] >= privs_.size() ? 0 : fd_select_[gid]];
-    PB pb{out, {1, 0, 0, 1, 0, 0}};
+    PB pb{out, {pv.rel[0], pv.rel[1], pv.rel[2], pv.rel[3], pv.rel[4], pv.rel[5]}};
     double st[48];
     int sp = 0;
     double x = 0, y = 0;
@@ -668,6 +710,10 @@ bool CffFont::run(u32 gid, GlyphPath &out, int seac_depth) {
         case 21: {  // rmoveto
             int k = 0;
             if (!width_done) { width_done = true; if (sp > 2) { out.width = pv.nominal_w + st[0]; k = 1; } }
+            // Extra operands below the two (a second "width" past the first moveto, in broken fonts): the top two
+            // are the move, as FreeType pops them (PARROCHA_NOMOVETOP=1: the bottom ones).
+            static const bool no_top = getenv("PARROCHA_NOMOVETOP") != nullptr;
+            if (!no_top && sp - k > 2) k = sp - 2;
             if (sp - k >= 2) { x += st[k]; y += st[k + 1]; }
             pb.move(x, y);
             sp = 0;
@@ -676,6 +722,8 @@ bool CffFont::run(u32 gid, GlyphPath &out, int seac_depth) {
         case 22: case 4: {  // hmoveto / vmoveto
             int k = 0;
             if (!width_done) { width_done = true; if (sp > 1) { out.width = pv.nominal_w + st[0]; k = 1; } }
+            static const bool no_top1 = getenv("PARROCHA_NOMOVETOP") != nullptr;
+            if (!no_top1 && sp - k > 1) k = sp - 1;
             if (sp - k >= 1) (v == 22 ? x : y) += st[k];
             pb.move(x, y);
             sp = 0;
