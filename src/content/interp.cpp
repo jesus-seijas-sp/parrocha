@@ -6710,6 +6710,7 @@ private:
             int nx = p.bbox.x1 <= fx + 1 ? 1 : p.bbox.x1 <= fx + 2 ? 2 : 0;
             int ny = p.bbox.y1 <= fy + 1 ? 1 : p.bbox.y1 <= fy + 2 ? 2 : 0;
             if (nx && ny) {
+                static const bool quad_split = getenv("PARROCHA_NOQUADSPLIT") == nullptr;
                 double cov[2][2] = {{0, 0}, {0, 0}};
                 Pt bufA[64], bufB[64];
                 for (size_t k = 0; k < p.subpaths(); k++) {
@@ -6725,6 +6726,59 @@ private:
                         continue;
                     }
                     if (sp.size() > 24) { nx = 0; break; }  // too long for the stack buffers: general path
+                    if (quad_split) {
+                        // The box lies inside the block, so only the inner lines x = fx + 1 and y = fy + 1 cut it:
+                        // signed areas of the whole subpath (T), its part left of the vertical line (L), above the
+                        // horizontal one (U) and both (LU) give the cells by inclusion-exclusion (the pieces of one
+                        // simple subpath keep its orientation). 0 to 3 half-plane clips instead of 16.
+                        const double MX = fx + 1, MY = fy + 1;
+                        auto area = [](const Pt *q, int n) {
+                            double a = 0;
+                            for (int i = 0; i < n; i++) {
+                                const Pt &A = q[i], &B = q[i + 1 < n ? i + 1 : 0];
+                                a += A.x * B.y - B.x * A.y;
+                            }
+                            return a * 0.5;
+                        };
+                        // Keeps the part of in[0, n) with coordinate (x if vx else y) <= v; returns its size.
+                        auto clip_le = [](const Pt *in, int n, bool vx, double v, Pt *out) {
+                            int m = 0;
+                            for (int i = 0; i < n; i++) {
+                                const Pt &P = in[i], &Q = in[i + 1 < n ? i + 1 : 0];
+                                const double cp = vx ? P.x : P.y, cq = vx ? Q.x : Q.y;
+                                const bool ip = cp <= v, iq = cq <= v;
+                                if (ip) out[m++] = P;
+                                if (ip != iq) {
+                                    const double t = (v - cp) / (cq - cp);
+                                    out[m++] = vx ? Pt{v, P.y + (Q.y - P.y) * t} : Pt{P.x + (Q.x - P.x) * t, v};
+                                }
+                            }
+                            return m;
+                        };
+                        const int n0 = int(sp.size());
+                        const double T = area(sp.data(), n0);
+                        double L = T, U = T, LU = T;
+                        if (nx == 2) {
+                            const int nl = clip_le(sp.data(), n0, true, MX, bufA);
+                            L = area(bufA, nl);
+                            if (ny == 2) {
+                                const int nlu = clip_le(bufA, nl, false, MY, bufB);
+                                LU = area(bufB, nlu);
+                            } else {
+                                LU = L;
+                            }
+                        }
+                        if (ny == 2) {
+                            const int nu = clip_le(sp.data(), n0, false, MY, bufA);
+                            U = area(bufA, nu);
+                            if (nx == 1) LU = U;
+                        }
+                        cov[0][0] += std::fabs(LU);
+                        if (nx == 2) cov[0][1] += std::fabs(U - LU);
+                        if (ny == 2) cov[1][0] += std::fabs(L - LU);
+                        if (nx == 2 && ny == 2) cov[1][1] += std::fabs(T - L - U + LU);
+                        continue;
+                    }
                     for (int cy = 0; cy < ny; cy++)
                         for (int cx = 0; cx < nx; cx++) {
                             double X0 = fx + cx, X1 = X0 + 1, Y0 = fy + cy, Y1 = Y0 + 1;
