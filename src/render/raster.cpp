@@ -1125,8 +1125,9 @@ SpanMask rasterize_plan(const Polys &p, Rule rule, int W, int H, SparsePlan *pla
     SpanMask m;
     if (p.pts.empty() || !(p.bbox.x1 >= p.bbox.x0) || !(p.bbox.y1 >= p.bbox.y0)) return m;
     if (p.bbox.x1 < 0 || p.bbox.x0 > W) return m;  // closed paths entirely left/right of the canvas
-    int y0 = std::max(0, int(std::floor(std::fmax(p.bbox.y0, -1.0))));
-    int y1 = std::min(H, int(std::ceil(std::fmin(p.bbox.y1, double(H) + 1))));
+    // (Bounded on both sides before the conversion: a shape far above or below would overflow it.)
+    int y0 = std::max(0, int(std::floor(std::fmin(std::fmax(p.bbox.y0, -1.0), double(H) + 1))));
+    int y1 = std::min(H, int(std::ceil(std::fmax(std::fmin(p.bbox.y1, double(H) + 1), -1.0))));
     if (y1 <= y0) return m;
     // Every subpath clear of the window: nothing to walk (a huge shape off the page still costs its rows; deep
     // pattern zooms draw cells 1e20 px wide).

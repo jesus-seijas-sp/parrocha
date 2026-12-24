@@ -123,9 +123,9 @@ void flatten_visit_range(const Path &p, const Mat &m, double tol, size_t v0, siz
             double ddx = fmax_i(std::fabs(a.x - 2 * b.x + c.x), std::fabs(b.x - 2 * c.x + d.x));
             double ddy = fmax_i(std::fabs(a.y - 2 * b.y + c.y), std::fabs(b.y - 2 * c.y + d.y));
             double dd = std::hypot(ddx, ddy);
-            int n = int(std::ceil(std::sqrt(0.75 * dd / tol)));
-            n = std::clamp(n, 1, 512);
-            if (!std::isfinite(dd)) n = 1;
+            // Clamped as a double: a huge curve would overflow the conversion.
+            const double nd = std::ceil(std::sqrt(0.75 * dd / tol));
+            const int n = std::isfinite(dd) && std::isfinite(nd) ? int(std::clamp(nd, 1.0, 512.0)) : 1;
             for (int i = 1; i <= n; i++) {
                 double t = double(i) / n, u = 1 - t;
                 double w0 = u * u * u, w1 = 3 * u * u * t, w2 = 3 * u * t * t, w3 = t * t * t;
@@ -1820,9 +1820,9 @@ struct NestedClips {
                 double ddx = fmax_i(std::fabs(a.x - 2 * b.x + c.x), std::fabs(b.x - 2 * c.x + d.x));
                 double ddy = fmax_i(std::fabs(a.y - 2 * b.y + c.y), std::fabs(b.y - 2 * c.y + d.y));
                 double dd = std::hypot(ddx, ddy);
-                int n = int(std::ceil(std::sqrt(0.75 * dd / TOL)));
-                n = std::clamp(n, 1, 512);
-                if (!std::isfinite(dd)) n = 1;
+                // Clamped as a double: a huge curve would overflow the conversion.
+                const double nd = std::ceil(std::sqrt(0.75 * dd / TOL));
+                const int n = std::isfinite(dd) && std::isfinite(nd) ? int(std::clamp(nd, 1.0, 512.0)) : 1;
                 if (st.empty()) st.push_back(0);
                 const size_t o = pts.size();
                 pts.resize(o + size_t(n));
@@ -2216,6 +2216,12 @@ struct PatternCtx {
         bool rectset = false;      // the op's area is exactly the union of `rects` (half-open)
         std::vector<Rect> rects;
         Rect hole{0, 0, 0, 0};     // rectset: a box (half-open) that meets none of `rects`; empty if none
+        // Convex subpaths whose boxes do not overlap (so the op is their disjoint union, either rule): each one's
+        // inside as half-planes a x + b y >= c, hp[hp_off[k] .. hp_off[k + 1]), and its box (the box filter cuts
+        // pixels by them).
+        std::vector<std::array<double, 3>> hp;
+        std::vector<u32> hp_off;
+        std::vector<Rect> hp_box;
     };
     // What the sampler reads of a SampOp, packed (the ops of a node are contiguous, in the same order).
     struct SampHot {
@@ -2228,6 +2234,7 @@ struct PatternCtx {
         u32 nrects;
         enum : u32 { RectOp, RectSet, Poly } kind;
         Rect ub{0, 0, 0, 0};   // the union box of its rectangles (RectOp: b)
+        u32 nhp = 0;  // Poly: its convex subpaths (SampOp::hp), 0 when it is not made of them
     };
     // A cell's exact integrals on an R×R grid, as prefix sums phi[(j·(R+1) + i)·4 + c] over [0, i) × [0, j) grid
     // cells (premultiplied RGBA × area in the node's units); `ok` false when the cell has ops the box filter
@@ -3285,11 +3292,14 @@ private:
         }
         for (size_t i = w.first; i < pc_->samp.size(); i++) {
             auto &n = pc_->samp[i];
+            for (auto &so : n.ops)
+                if (!so.rect && !so.rectset) convex_halfplanes(so);
             n.hot.reserve(n.ops.size());
             for (const auto &so : n.ops)
                 n.hot.push_back({so.p.bbox, so.hole, so.rects.data(), &so, {so.col[0], so.col[1], so.col[2], 1.f}, so.child, u32(so.rects.size()),
                                  so.rect ? PatternCtx::SampHot::RectOp : so.rectset ? PatternCtx::SampHot::RectSet : PatternCtx::SampHot::Poly});
             for (auto &h : n.hot) {
+                if (h.kind == PatternCtx::SampHot::Poly && !h.op->hp.empty()) h.nhp = u32(h.op->hp_box.size());
                 h.ub = h.kind == PatternCtx::SampHot::RectSet ? Rect::none() : h.b;
                 if (h.kind == PatternCtx::SampHot::RectSet)
                     for (u32 r = 0; r < h.nrects; r++) {
@@ -3423,7 +3433,7 @@ private:
             if (!res || !res->is(Kind::Dict)) continue;
             auto pd = doc_.get(*res, k_pat);
             if (!pd || !pd->is(Kind::Dict)) continue;
-            for (const DictEntry &e : st_.dict(*pd)) {
+            for (const DictEntry &e : dict_copy(*pd)) {
                 auto v = doc_.resolve(e.val);
                 if (!v || !v->is(Kind::Stream) || seen.count(v->u)) continue;
                 auto pt = doc_.get(*v, k_pt);
@@ -3817,8 +3827,10 @@ private:
     // the convex pieces left outside; a solid op adds colour × area, a child pattern its mean × area when the
     // piece covers whole child cells or the child's cells are below `samp_cut` px, else the child is integrated
     // the same way over the piece; cells below the sampler's level of detail (samp_lod) are integrated from their
-    // summed-area table (samp_sat) over horizontal strips of the piece (samp_sat_poly). Polygon ops and
-    // see-through children are left to the samples (false). PARROCHA_NOSAMPAREA turns the filter off.
+    // summed-area table (samp_sat) over horizontal strips of the piece (samp_sat_poly). A polygon op made of
+    // convex subpaths whose boxes do not overlap cuts the pieces along its sides (convex_halfplanes); other
+    // polygon ops and see-through children are left to the samples (false). PARROCHA_NOSAMPAREA turns the
+    // filter off.
     struct APoly {
         static constexpr int CAP = 24;  // each cut by an axis line adds at most one corner
         int n = 0;
@@ -3866,6 +3878,90 @@ private:
         }
         if (out->n < 3) out->n = 0;
     }
+    // The part of `a` where h[0] x + h[1] y >= h[2] (keep_in) or <= h[2].
+    static void hclip(const APoly &a, const std::array<double, 3> &h, bool keep_in, APoly *out) {
+        out->n = 0;
+        double f[APoly::CAP];
+        for (int i = 0; i < a.n; i++) f[i] = h[0] * a.x[i] + h[1] * a.y[i] - h[2];
+        for (int i = 0, j = a.n - 1; i < a.n; j = i++) {
+            const bool in_i = keep_in ? f[i] >= 0 : f[i] <= 0, in_j = keep_in ? f[j] >= 0 : f[j] <= 0;
+            if (in_i != in_j) {
+                if (out->n == APoly::CAP) { apoly_over() = true; break; }
+                const double t = f[j] / (f[j] - f[i]);
+                out->x[out->n] = a.x[j] + t * (a.x[i] - a.x[j]);
+                out->y[out->n] = a.y[j] + t * (a.y[i] - a.y[j]);
+                out->n++;
+            }
+            if (in_i) {
+                if (out->n == APoly::CAP) { apoly_over() = true; break; }
+                out->x[out->n] = a.x[i];
+                out->y[out->n] = a.y[i];
+                out->n++;
+            }
+        }
+        if (out->n < 3) out->n = 0;
+    }
+    // A polygon op made of convex subpaths whose boxes do not overlap (their insides then do not either, and
+    // either rule gives their union): the half-planes of each, for the box filter. PARROCHA_NOAREAPOLY=1: none
+    // (pixels meeting a polygon op fall back to the samples).
+    static void convex_halfplanes(PatternCtx::SampOp &so) {
+        static const bool off = getenv("PARROCHA_NOAREAPOLY") != nullptr;
+        so.hp.clear();
+        so.hp_off.clear();
+        so.hp_box.clear();
+        const size_t ns = so.p.subpaths();
+        if (off || ns == 0 || ns > 64) return;
+        auto fail = [&] { so.hp.clear(); so.hp_off.clear(); so.hp_box.clear(); };
+        std::vector<Pt> v;
+        so.hp_off.push_back(0);
+        for (size_t k = 0; k < ns; k++) {
+            auto pts = so.p.sub(k);
+            v.clear();
+            for (const Pt &q : pts)
+                if (v.empty() || q.x != v.back().x || q.y != v.back().y) v.push_back(q);
+            while (v.size() > 1 && v.back().x == v.front().x && v.back().y == v.front().y) v.pop_back();
+            const size_t n = v.size();
+            if (n > 4096) return fail();
+            double area2 = 0;
+            for (size_t i = 0; i < n; i++) area2 += v[i].x * v[(i + 1) % n].y - v[(i + 1) % n].x * v[i].y;
+            if (!std::isfinite(area2)) return fail();
+            if (n < 3 || area2 == 0) {  // no area: paints nothing with either rule (if it is straight)
+                bool straight = true;
+                for (size_t i = 2; i < n && straight; i++)
+                    straight = (v[1].x - v[0].x) * (v[i].y - v[0].y) - (v[1].y - v[0].y) * (v[i].x - v[0].x) == 0;
+                if (!straight) return fail();
+                continue;
+            }
+            const double sg = area2 > 0 ? 1 : -1;
+            // Convex: every turn the same way (or straight), and the edges go round once.
+            double turn = 0;
+            for (size_t i = 0; i < n; i++) {
+                const Pt a = v[i], b = v[(i + 1) % n], c = v[(i + 2) % n];
+                const double cr = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+                if (cr * sg < 0) return fail();
+                turn += std::atan2(std::fabs(cr), (b.x - a.x) * (c.x - b.x) + (b.y - a.y) * (c.y - b.y));
+            }
+            if (!(std::fabs(turn - 2 * M_PI) < 1e-6)) return fail();
+            Rect bb = Rect::none();
+            for (const Pt &q : v) bb.add(q);
+            for (const Rect &o : so.hp_box)
+                if (bb.x0 < o.x1 && o.x0 < bb.x1 && bb.y0 < o.y1 && o.y0 < bb.y1) return fail();
+            so.hp_box.push_back(bb);
+            for (size_t i = 0; i < n; i++) {
+                const Pt a = v[i], b = v[(i + 1) % n];
+                const double A = -(b.y - a.y) * sg, B = (b.x - a.x) * sg;
+                so.hp.push_back({A, B, A * a.x + B * a.y});
+            }
+            so.hp_off.push_back(u32(so.hp.size()));
+        }
+        if (so.hp_box.empty()) fail();
+    }
+    // A dictionary's entries, copied: resolving its values loads objects into the store, whose entry vector can
+    // then move under a view of it.
+    std::vector<DictEntry> dict_copy(const Obj &d) const {
+        auto v = st_.dict(d);
+        return {v.begin(), v.end()};
+    }
     // A polygon's few vertex heights in order (insertion sort: a call to std::sort costs more at these sizes).
     static void sort_few(double *v, int n) {
         for (int i = 1; i < n; i++) {
@@ -3896,7 +3992,9 @@ private:
     }
     // The table of node n, built on first use: the cell is cut along every rectangle edge into pieces of one
     // colour each (the topmost op at the piece's centre; children as their means), whose areas are spread over
-    // the R×R grid. Not for cells with polygon ops or see-through children (ok = false).
+    // the R×R grid. With polygon ops made of convex subpaths, each grid cell is the exact integral instead
+    // (samp_area_cells, children as their means). Not for cells with other polygon ops or see-through children
+    // (ok = false).
     const PatternCtx::SampSat *samp_sat(int n) const {
         auto &N = pc_->samp[size_t(n)];
         if (const auto *p = N.sat.p.load(std::memory_order_acquire)) return p;
@@ -3907,8 +4005,12 @@ private:
         t->ok = true;
         const double X0 = N.bx0, Y0 = N.by0, X1 = N.bx0 + N.xs, Y1 = N.by0 + N.ys;
         std::vector<double> gx{X0, X1}, gy{Y0, Y1};
+        bool by_cut = false;  // polygon ops made of convex subpaths: each grid cell from samp_area_cells
         for (const auto &o : N.hot) {
-            if (o.kind == PatternCtx::SampHot::Poly) t->ok = false;
+            if (o.kind == PatternCtx::SampHot::Poly) {
+                if (o.nhp) by_cut = true;
+                else t->ok = false;
+            }
             if (o.child >= 0 && pc_->samp[size_t(o.child)].avg[3] < 0.99999f) t->ok = false;
             const Rect *rs = o.kind == PatternCtx::SampHot::RectSet ? o.rects : &o.b;
             const u32 nrs = o.kind == PatternCtx::SampHot::RectSet ? o.nrects : 1;
@@ -3919,8 +4021,35 @@ private:
         }
         std::sort(gx.begin(), gx.end()); gx.erase(std::unique(gx.begin(), gx.end()), gx.end());
         std::sort(gy.begin(), gy.end()); gy.erase(std::unique(gy.begin(), gy.end()), gy.end());
-        if (gx.size() * gy.size() * N.hot.size() > 400000) t->ok = false;
-        if (t->ok) {
+        if (!by_cut && gx.size() * gy.size() * N.hot.size() > 400000) t->ok = false;
+        if (t->ok && by_cut) {
+            // Each grid cell's exact integral, children as their means (depth past samp_area's limit), as the
+            // pieces below take them.
+            std::vector<double> cellv(size_t(R) * R * 4, 0.0);
+            const double gw = N.xs / R, gh = N.ys / R;
+            const bool over0 = apoly_over();
+            apoly_over() = false;
+            for (int q = 0; q < R && t->ok; q++)
+                for (int p = 0; p < R && t->ok; p++) {
+                    APoly P;
+                    P.n = 4;
+                    const double x0 = X0 + p * gw, x1 = p + 1 == R ? X1 : X0 + (p + 1) * gw;
+                    const double y0 = Y0 + q * gh, y1 = q + 1 == R ? Y1 : Y0 + (q + 1) * gh;
+                    P.x[0] = x0; P.y[0] = y0; P.x[1] = x1; P.y[1] = y0; P.x[2] = x1; P.y[2] = y1; P.x[3] = x0; P.y[3] = y1;
+                    int budget = 1 << 16;
+                    if (!samp_area_cells(n, P, 1.0, 97, &cellv[(size_t(q) * R + size_t(p)) * 4], budget) || apoly_over()) t->ok = false;
+                }
+            apoly_over() = over0;
+            if (t->ok) {
+                t->phi.assign(size_t(R + 1) * (R + 1) * 4, 0.0);
+                for (int j = 0; j < R; j++)
+                    for (int i = 0; i < R; i++)
+                        for (int c = 0; c < 4; c++) {
+                            const size_t o = (size_t(j + 1) * (R + 1) + size_t(i + 1)) * 4 + size_t(c);
+                            t->phi[o] = cellv[(size_t(j) * R + size_t(i)) * 4 + size_t(c)] + t->phi[o - 4] + t->phi[o - size_t(R + 1) * 4] - t->phi[o - size_t(R + 1) * 4 - 4];
+                        }
+            }
+        } else if (t->ok) {
             std::vector<double> cellv(size_t(R) * R * 4, 0.0);
             const double sx = R / N.xs, sy = R / N.ys;
             for (size_t j = 0; j + 1 < gy.size(); j++)
@@ -4179,10 +4308,11 @@ private:
             } else {
                 jb.t->r = std::clamp(int(std::ceil(std::max(N.xs, N.ys) / rq.pix * per_px)), 8, 512);
                 jb.t->pix = rq.pix;
-                // The node's polygon ops and see-through children are left to the samples (as samp_area does).
+                // Polygon ops not made of convex subpaths and see-through children are left to the samples (as
+                // samp_area does).
                 jb.t->ok = true;
                 for (const auto &o : N.hot)
-                    if (o.kind == PatternCtx::SampHot::Poly || (o.child >= 0 && pc_->samp[size_t(o.child)].avg[3] < 0.99999f))
+                    if ((o.kind == PatternCtx::SampHot::Poly && !o.nhp) || (o.child >= 0 && pc_->samp[size_t(o.child)].avg[3] < 0.99999f))
                         jb.t->ok = false;
             }
             jobs.push_back(std::move(jb));
@@ -4555,12 +4685,13 @@ private:
         const double cell_area = N.xs * N.ys;
         // Pieces live in a pool of slots and move between the lists by index, each with its box (found once).
         // The same pieces, cuts and order as cutting copies of them: the same sums.
-        constexpr int NS = 40;  // the lists hold at most 16 each, plus one piece being cut
+        constexpr int NL = 32;  // pieces a list holds
+        constexpr int NS = 2 * NL + 8;  // the two lists, plus the pieces being cut
         struct Box { double x0, y0, x1, y1; };  // (left uninitialised, unlike Rect)
         APoly pool[NS];
         Box pbx[NS];
         int fl[NS], nfl;
-        int lista[16], listb[16];
+        int lista[NL], listb[NL];
         APoly cq[2];
         for (double ky = ky0; ky <= ky1; ky++)
             for (double kx = kx0; kx <= kx1; kx++) {
@@ -4600,7 +4731,7 @@ private:
                 pbx[rest[0]] = {b0.x0, b0.y0, b0.x1, b0.y1};
                 for (size_t k = N.hot.size(); k-- > 0 && nr > 0;) {
                     const auto &o = N.hot[k];
-                    if (o.kind == PatternCtx::SampHot::Poly) {
+                    if (o.kind == PatternCtx::SampHot::Poly && !o.nhp) {
                         for (int r = 0; r < nr; r++) {
                             const Box rb = pbx[rest[r]];
                             if (!(rb.x1 < o.b.x0 || rb.x0 > o.b.x1 || rb.y1 < o.b.y0 || rb.y0 > o.b.y1)) return false;
@@ -4645,6 +4776,78 @@ private:
                         for (int c = 0; c < 4; c++) acc[c] += ca[c] / j;
                         return true;
                     };
+                    if (o.kind == PatternCtx::SampHot::Poly)
+                      for (u32 sp = 0; sp < o.nhp && nr > 0; sp++) {
+                        // A convex subpath: each piece cut along the sides that cross it; what is outside a side
+                        // goes on to the next subpath and the ops below, the rest is inside. (The subpaths do not
+                        // overlap: a piece outside one may be inside another.)
+                        const Rect sb = o.op->hp_box[sp];
+                        const auto *hp = o.op->hp.data() + o.op->hp_off[sp];
+                        const u32 nh = o.op->hp_off[sp + 1] - o.op->hp_off[sp];
+                        int nn = 0;
+                        for (int r = 0; r < nr; r++) {
+                            const int sl = rest[r];
+                            const Box rb = pbx[sl];
+                            if (rb.x1 <= sb.x0 || rb.x0 >= sb.x1 || rb.y1 <= sb.y0 || rb.y0 >= sb.y1) {
+                                if (nn == NL) return false;
+                                next[nn++] = sl;
+                                continue;
+                            }
+                            if (--budget < 0) return false;
+                            APoly mt[2];
+                            int mi = 0;
+                            const APoly *m1 = &pool[sl];
+                            bool all_out = false;
+                            for (u32 e = 0; e < nh && m1->n; e++) {
+                                const auto &h = hp[e];
+                                bool any_in = false, any_out = false;
+                                for (int i = 0; i < m1->n; i++) {
+                                    const double f = h[0] * m1->x[i] + h[1] * m1->y[i] - h[2];
+                                    any_in |= f > 0;
+                                    any_out |= f < 0;
+                                }
+                                if (!any_out) continue;
+                                if (!any_in) { all_out = true; break; }
+                                const int a = fl[--nfl];
+                                hclip(*m1, h, false, &pool[a]);
+                                if (pool[a].n) {
+                                    if (nn == NL) return false;
+                                    const Rect ba = pool[a].box();
+                                    pbx[a] = {ba.x0, ba.y0, ba.x1, ba.y1};
+                                    next[nn++] = a;
+                                } else {
+                                    fl[nfl++] = a;
+                                }
+                                hclip(*m1, h, true, &mt[mi]);
+                                m1 = &mt[mi];
+                                mi ^= 1;
+                            }
+                            if (apoly_over()) return false;
+                            if (all_out && m1 == &pool[sl]) {  // wholly outside: on as it is
+                                if (nn == NL) return false;
+                                next[nn++] = sl;
+                                continue;
+                            }
+                            if (all_out) {  // the rest of it outside: on as a new piece
+                                APoly rest_out = *m1;
+                                fl[nfl++] = sl;
+                                const int a = fl[--nfl];
+                                pool[a] = rest_out;
+                                const Rect ba = pool[a].box();
+                                pbx[a] = {ba.x0, ba.y0, ba.x1, ba.y1};
+                                if (nn == NL) return false;
+                                next[nn++] = a;
+                                continue;
+                            }
+                            fl[nfl++] = sl;
+                            if (!m1->n) continue;
+                            const double ia = m1->area();
+                            if (ia > 0 && !take(*m1, ia)) return false;
+                        }
+                        nr = nn;
+                        std::swap(rest, next);
+                      }
+                    if (o.kind == PatternCtx::SampHot::Poly) continue;
                     for (u32 ri = 0; ri < nrs && nr > 0; ri++) {
                         const Rect &R = rs[ri];
                         int nn = 0;
@@ -4652,7 +4855,7 @@ private:
                             const int sl = rest[r];
                             const Box rb = pbx[sl];
                             if (rb.x1 <= R.x0 || rb.x0 >= R.x1 || rb.y1 <= R.y0 || rb.y0 >= R.y1) {
-                                if (nn == 16) return false;
+                                if (nn == NL) return false;
                                 next[nn++] = sl;
                                 continue;
                             }
@@ -4672,7 +4875,7 @@ private:
                                 const int a = fl[--nfl];
                                 aclip(*m1, axis, v, out_ge, &pool[a]);
                                 if (pool[a].n) {
-                                    if (nn == 16) return false;
+                                    if (nn == NL) return false;
                                     const Rect ba = pool[a].box();
                                     pbx[a] = {ba.x0, ba.y0, ba.x1, ba.y1};
                                     next[nn++] = a;
@@ -9484,7 +9687,7 @@ private:
     Result<bool> ext_gstate(const Obj &res, Bytes name) {
         TRY(gsd, resource(res, "ExtGState", name));
         if (!gsd.is(Kind::Dict)) return true;
-        for (const DictEntry &e : st_.dict(gsd)) {
+        for (const DictEntry &e : dict_copy(gsd)) {
             auto k = st_.name_str(e.key);
             TRY(v, doc_.resolve(e.val));
             if (k == "CA" && v.is_num()) g().sa = float(std::clamp(v.num(), 0.0, 1.0));
@@ -10872,7 +11075,7 @@ private:
                 const Obj rs = fr && fr->is(Kind::Dict) ? *fr : res;
                 auto eg = rs.is(Kind::Dict) ? doc_.get(rs, st_.intern("ExtGState")) : Result<Obj>(Obj::null());
                 if (eg && eg->is(Kind::Dict))
-                    for (const DictEntry &e : st_.dict(*eg)) {
+                    for (const DictEntry &e : dict_copy(*eg)) {
                         auto gsd = doc_.resolve(e.val);
                         if (!gsd || !gsd->is(Kind::Dict)) continue;
                         auto bm = doc_.get(*gsd, st_.intern("BM"));

@@ -325,8 +325,12 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   is the same for every pixel of an affine fill): a pixel whose footprint reaches such a cell whole takes the
   footprint's mean, interpolated between grid points, and one cut by the ops above integrates the table row
   by row (`PARROCHA_NOSAMPCONV=1`: always row by row). On babel's zoom (page 2) that is the filter's quality,
-  dif 1.27 → 0.35, at the samples' speed. Pixels with polygon ops or see-through children keep the
-  samples. `PARROCHA_NOSAMPAREA=1` turns the filter off
+  dif 1.27 → 0.35, at the samples' speed. A polygon op made of convex subpaths whose boxes do not overlap
+  (babel's cells: four rectangles, a disk and a triangle in one fill) is integrated exactly too: pieces are
+  cut along its sides, and the summed-area and fine tables of its cells are built from exact integrals (seed
+  164844808 at 1008 px: p1 dif 2.10 → 0.26, p2 1.25 → 0.32, both faster; seed 201834951 at 992 px: 1.99 →
+  0.31 and 1.44 → 0.41). `PARROCHA_NOAREAPOLY=1`: such ops keep the samples, as before. Pixels with other
+  polygon ops or see-through children keep the samples. `PARROCHA_NOSAMPAREA=1` turns the filter off
   (the 16 samples, as before). Opt-in, `PARROCHA_SAMPFINELOW=f`: cells from f px (in pixels, from the quarter
   pixel up) to the level of detail are read from fine tables too, instead of the summed-area table (babel p2
   at 1008 px, f = 0.25: one-thread time 0.12 → 0.095 s, dif 0.349 → 0.350).
