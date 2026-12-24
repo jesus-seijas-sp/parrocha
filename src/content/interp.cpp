@@ -806,13 +806,17 @@ struct NestedClips {
     static constexpr int S = 4;  // samples per pixel per axis
     int W, H, R;                 // canvas, sample rows
     std::vector<i32> a, b;       // live sample interval per sample row: [a, b)
+    // Dead samples inside [a, b) of a row, as sorted disjoint ranges: rows a clip has cut into several intervals
+    // (a star's notches). [a, b) stays their hull, so every test that keeps or settles the hull still holds;
+    // only what is painted skips the holes (commit_live).
+    std::vector<std::vector<std::pair<i32, i32>>> holes;
     float col[3] = {1, 1, 1};    // colour of the last fill
     std::vector<float> sum;      // per pixel colour sum of committed samples
     bool any_clip = false;
     // Sample rows are independent through the whole clip/fill sequence: clips and colours are logged and
     // replayed in bands of whole pixel rows, in parallel. Each band runs the same per-row steps in the same
     // order as one serial pass (bit-identical). Model violations are found at replay; the run then aborts.
-    struct Edge { Pt A, B; };  // A.y < B.y
+    struct Edge { Pt A, B; i32 dir = 1; };  // A.y < B.y; dir: +1 if the path goes from A to B, -1 if B to A
     // The set bits of a 4-bit mask, in order (padded with 0): compresses a group of four rows into a list.
     alignas(16) static constexpr i32 kLanes[16][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {1, 0, 0, 0}, {0, 1, 0, 0}, {2, 0, 0, 0}, {0, 2, 0, 0}, {1, 2, 0, 0}, {0, 1, 2, 0}, {3, 0, 0, 0}, {0, 3, 0, 0}, {1, 3, 0, 0}, {0, 1, 3, 0}, {2, 3, 0, 0}, {0, 2, 3, 0}, {1, 2, 3, 0}, {0, 1, 2, 3}};
     // Centre; inner radius ri (r2 = ri²) and outer radius ro: the polygon's boundary lies strictly between them.
@@ -829,6 +833,7 @@ struct NestedClips {
         Path path;
         Mat m;
         bool lazy = false;
+        bool eo = false;      // W* (even-odd); W: non-zero
         bool convex = false;  // one convex subpath (see convex_poly): lets a band skip a clip it provably keeps whole
         // Convex clips are not binned: each band finds its crossings on the polygon's two y-monotone chains
         // (see Chain), from its lowest vertex cmin to its highest cmax.
@@ -850,7 +855,7 @@ struct NestedClips {
     std::vector<u16> row_band;  // band of each pixel row
     Rect bound;  // superset of the live samples (device pixels): canvas ∩ clip boxes grown by half a sample
 
-    NestedClips(int w, int h) : W(w), H(h), R(h * S), a(size_t(R), 0), b(size_t(R), w * S),
+    NestedClips(int w, int h) : W(w), H(h), R(h * S), a(size_t(R), 0), b(size_t(R), w * S), holes(size_t(R)),
                                  sum(size_t(w) * size_t(h) * 3, 0.f), bound{0, 0, double(w), double(h)} {
         static const int nb_max = getenv("PARROCHA_NC_BANDS") ? std::max(1, atoi(getenv("PARROCHA_NC_BANDS"))) : 64;
         NB = std::max(1, std::min(h, nb_max));
@@ -914,7 +919,7 @@ struct NestedClips {
     static constexpr double TOL = 0.01;  // flatten tolerance of nested clips
     // Logs a clip path (user space, device matrix m). The bound grows from the device control points, which
     // contain the flattened polygon.
-    bool clip_path(const Path &path, const Mat &m) {
+    bool clip_path(const Path &path, const Mat &m, bool eo = false) {
         Rect bb = Rect::none();
         bool fin = true;
         for (const Pt &q : path.pts) {
@@ -927,19 +932,19 @@ struct NestedClips {
         const double mg = 0.5 / S;
         // Non-finite points: the bound stays (clips only remove samples; it is still a superset).
         if (fin && !path.pts.empty()) bound = bound.intersect(Rect{bb.x0 - mg, bb.y0 - mg, bb.x1 + mg, bb.y1 + mg});
-        log.push_back(Ev{false, {}, {}, {}, path, m, true});
+        log.push_back(Ev{false, {}, {}, {}, path, m, true, eo});
         log_pts += path.pts.size() * 16;  // batch size estimate (a curve flattens to many points)
         if (log_pts > (size_t(1) << 20)) replay_async();
         return !bad;
     }
     // Returns false once the clip sequence is known to be outside the model.
-    bool clip(const Polys &poly) {
+    bool clip(const Polys &poly, bool eo = false) {
         any_clip = true;
         n_clips++;
         const double m = 0.5 / S;
         bound = bound.intersect(Rect{poly.bbox.x0 - m, poly.bbox.y0 - m, poly.bbox.x1 + m, poly.bbox.y1 + m});
         if (!(std::isfinite(poly.bbox.y0) && std::isfinite(poly.bbox.y1))) bound = Rect::none();
-        log.push_back(Ev{false, {}, poly, {}, {}, {}, false});
+        log.push_back(Ev{false, {}, poly, {}, {}, {}, false, eo});
         log_pts += poly.pts.size();
         if (log_pts > (size_t(1) << 20)) replay_async();
         return !bad;
@@ -1304,7 +1309,8 @@ struct NestedClips {
     };
     void clip_band(double ymin, double ymax, const Edge *e0, const Edge *e1, int &lo, int &hi, const float c[3],
                    std::vector<double> &xs, std::vector<u8> &nx, std::vector<i32> &er, i32 *la, i32 *lb, int base, bool convex, i32 &amin, i32 &bmax,
-                   const Chain *ch = nullptr, const double *pre = nullptr, bool whole = false, const Disk *dk = nullptr) {
+                   const Chain *ch = nullptr, const double *pre = nullptr, bool whole = false, const Disk *dk = nullptr,
+                   bool eo = false, std::vector<i32> *xd = nullptr) {
         auto Aof = [&](int r) -> i32 & { return la[r - base]; };
         auto Bof = [&](int r) -> i32 & { return lb[r - base]; };
         int r0 = std::max(lo, int(std::ceil(ymin * S - 0.5))), r1 = std::min(hi, int(std::floor(ymax * S - 0.5)) + 1);
@@ -1356,11 +1362,17 @@ struct NestedClips {
             constexpr double EPS = 1e-6;
             if (ok && xl <= (amin + 0.5) / S - EPS && xr >= (bmax - 0.5) / S + EPS) return;
         }
-        for (int r = lo; r < r0; r++) commit(r, Aof(r), Bof(r), c), Bof(r) = Aof(r);
-        for (int r = std::max(r1, lo); r < hi; r++) commit(r, Aof(r), Bof(r), c), Bof(r) = Aof(r);
+        for (int r = lo; r < r0; r++) commit_live(r, Aof(r), Bof(r), c), Bof(r) = Aof(r), holes[size_t(r)].clear();
+        for (int r = std::max(r1, lo); r < hi; r++) commit_live(r, Aof(r), Bof(r), c), Bof(r) = Aof(r), holes[size_t(r)].clear();
         if (r1 <= r0) { lo = hi = 0; return; }
         int n = r1 - r0;
-        if (nx.size() < size_t(n)) { nx.resize(size_t(n)); xs.resize(size_t(n) * 2); }
+        // Up to KX crossings a row (more than 2 only for a clip whose rows cross it more than twice, see row_multi).
+        static const bool multi_on = getenv("PARROCHA_NC_NOMULTI") == nullptr;
+        constexpr int KX = 32;
+        const int kx = multi_on && xd ? KX : 2;
+        if (nx.size() < size_t(n)) nx.resize(size_t(n));
+        if (xs.size() < size_t(n) * size_t(kx)) xs.resize(size_t(n) * size_t(kx));
+        if (xd && kx > 2 && xd->size() < size_t(n) * size_t(kx)) xd->resize(size_t(n) * size_t(kx));
         if (xstats) {
             row_steps.fetch_add(u64(n), std::memory_order_relaxed);
             edge_steps.fetch_add(u64(e1 - e0), std::memory_order_relaxed);
@@ -1371,9 +1383,10 @@ struct NestedClips {
         auto settle = [&](int r, i32 c0, i32 c1) {
             i32 &A = Aof(r), &B = Bof(r);
             i32 na = std::max(A, c0), nb = std::min(B, c1);
-            if (nb <= na) { commit(r, A, B, c); A = B = 0; return true; }
-            commit(r, A, na, c);
-            commit(r, nb, B, c);
+            if (nb <= na) { commit_live(r, A, B, c); A = B = 0; holes[size_t(r)].clear(); return true; }
+            commit_live(r, A, na, c);
+            commit_live(r, nb, B, c);
+            if (!holes[size_t(r)].empty()) trim_holes(r, na, nb);
             A = na; B = nb;
             mn = std::min(mn, na);
             mx = std::max(mx, nb);
@@ -1400,7 +1413,7 @@ struct NestedClips {
                 }
                 c0 = i32(std::clamp(std::ceil(y0), -1.0, double(W * S)));
                 c1 = i32(std::clamp(std::ceil(y1), -1.0, double(W * S)));
-            } else if (k) { bad = true; return false; }
+            } else if (k) { if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "nested clips: bad: row k=%d\n", k); bad = true; return false; }
             return settle(r, c0, c1);
         };
         // Both chains walked up the rows together: each row's crossings as the edge loop below finds them,
@@ -1622,17 +1635,71 @@ struct NestedClips {
                 for (int r = ra; r < rb; r++) {
                     double yc = (r + 0.5) / S;
                     u8 &kk = nx[size_t(r - r0)];
-                    if (kk >= 2) { bad = true; return; }
-                    xs[size_t(r - r0) * 2 + kk++] = A.x + (yc - A.y) * inv;
+                    if (kk >= kx) { if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "nested clips: bad: too many crossings %d\n", int(kk)); bad = true; return; }
+                    if (kx > 2) (*xd)[size_t(r - r0) * size_t(kx) + kk] = ep->dir;
+                    xs[size_t(r - r0) * size_t(kx) + kk++] = A.x + (yc - A.y) * inv;
                 }
             }
             for (int r = r0; r < r1; r++) {
                 const u8 k = nx[size_t(r - r0)];
-                if (!row(r, k, xs[size_t(r - r0) * 2], xs[size_t(r - r0) * 2 + 1])) return;
+                double *x = &xs[size_t(r - r0) * size_t(kx)];
+                if (k <= 2) {
+                    if (!row(r, k, x[0], x[1])) return;
+                    continue;
+                }
+                // More than two crossings (a star, a ring with a hole...): the clip's inside on this row, by its
+                // rule, is a set of intervals; with the live interval it must leave at most one (a row keeps one
+                // interval of samples), else the sequence is outside the model. With two crossings, row() as
+                // before. PARROCHA_NC_NOMULTI=1: any row with more than two crossings is outside the model.
+                i32 *dv = &(*xd)[size_t(r - r0) * size_t(kx)];
+                for (int i = 1; i < k; i++) {
+                    const double xv = x[i];
+                    const i32 dvv = dv[i];
+                    int j = i;
+                    for (; j > 0 && xv < x[j - 1]; j--) x[j] = x[j - 1], dv[j] = dv[j - 1];
+                    x[j] = xv;
+                    dv[j] = dvv;
+                }
+                const i32 A = Aof(r), B = Bof(r);
+                int wind = 0, nres = 0;
+                std::pair<i32, i32> res[KX / 2 + 1];
+                double xa = 0;
+                for (int i = 0; i < k; i++) {
+                    const bool was = eo ? (wind & 1) != 0 : wind != 0;
+                    wind += eo ? 1 : dv[i];
+                    const bool now = eo ? (wind & 1) != 0 : wind != 0;
+                    if (!was && now) xa = x[i];
+                    if (was && !now) {
+                        const i32 c0 = i32(std::clamp(std::ceil(xa * S - 0.5), -1.0, double(W * S)));
+                        const i32 c1 = i32(std::clamp(std::ceil(x[i] * S - 0.5), -1.0, double(W * S)));
+                        const i32 ia = std::max(A, c0), ib = std::min(B, c1);
+                        if (ib > ia) res[nres++] = {ia, ib};
+                    }
+                }
+                if (nres == 0) { settle(r, A, A); continue; }
+                // The hull of what is left, then the gaps between its pieces painted and kept as holes.
+                settle(r, res[0].first, res[nres - 1].second);
+                if (nres > 1) {
+                    auto &h = holes[size_t(r)];
+                    for (int i = 0; i + 1 < nres; i++) {
+                        const i32 g0 = res[i].second, g1 = res[i + 1].first;
+                        if (g1 <= g0) continue;
+                        commit_live(r, g0, g1, c);
+                        h.push_back({g0, g1});
+                    }
+                    std::sort(h.begin(), h.end());
+                    size_t o = 0;
+                    for (size_t q = 0; q < h.size(); q++) {
+                        if (o && h[q].first <= h[o - 1].second) h[o - 1].second = std::max(h[o - 1].second, h[q].second);
+                        else h[o++] = h[q];
+                    }
+                    h.resize(o);
+                    if (h.size() > 64) { bad = true; return; }
+                }
             }
         }
-        for (int r = r0; r < std::min(nlo, r1); r++) Aof(r) = Bof(r) = 0;
-        for (int r = std::max(nhi, r0); r < r1; r++) Aof(r) = Bof(r) = 0;
+        for (int r = r0; r < std::min(nlo, r1); r++) Aof(r) = Bof(r) = 0, holes[size_t(r)].clear();
+        for (int r = std::max(nhi, r0); r < r1; r++) Aof(r) = Bof(r) = 0, holes[size_t(r)].clear();
         lo = nlo; hi = std::max(nlo, nhi);
         amin = mn;
         bmax = mx;
@@ -1640,7 +1707,7 @@ struct NestedClips {
     // Bins a clip's edges by the bands their sample rows touch (edge order kept within a band).
     // Band-major replay data: each band reads its own edges and offsets sequentially, plus a small array of
     // per-event bounds and colours, instead of touching every logged event's scattered allocations.
-    struct EvC { double y0, y1; float c[3]; bool is_col, convex, round; Chain ch[2]; Disk dk; };
+    struct EvC { double y0, y1; float c[3]; bool is_col, convex, round, eo = false; Chain ch[2]; Disk dk; };
     static void chains_of(const Ev &ev, Chain ch[2]) {
         auto pts = ev.p.sub(0);
         const u32 n = u32(pts.size()), fl = (ev.cmax + n - ev.cmin) % n;
@@ -1673,17 +1740,18 @@ struct NestedClips {
                 for (size_t i = 0; i < np; i++) {
                     Pt A = pts[i], B = pts[i + 1 < np ? i + 1 : 0];
                     if (A.y == B.y) continue;
-                    if (A.y > B.y) std::swap(A, B);
+                    i32 dir = 1;
+                    if (A.y > B.y) { std::swap(A, B); dir = -1; }
                     int ka, kb;
-                    if (range(A, B, &ka, &kb)) f(A, B, ka, kb);
+                    if (range(A, B, &ka, &kb)) f(A, B, ka, kb, dir);
                 }
             }
         };
         if (cur) {
-            each([&](const Pt &A, const Pt &B, int ka, int kb) { for (int k = ka; k <= kb; k++) bed[size_t(k)][cur[k]++] = Edge{A, B}; });
+            each([&](const Pt &A, const Pt &B, int ka, int kb, i32 dir) { for (int k = ka; k <= kb; k++) bed[size_t(k)][cur[k]++] = Edge{A, B, dir}; });
             return;
         }
-        each([&](const Pt &, const Pt &, int ka, int kb) { for (int k = ka; k <= kb; k++) cnt[size_t(k) + 1]++; });
+        each([&](const Pt &, const Pt &, int ka, int kb, i32) { for (int k = ka; k <= kb; k++) cnt[size_t(k) + 1]++; });
         for (int k = 0; k < NB; k++) cnt[size_t(k) + 1] += cnt[size_t(k)];
         ev.off = cnt;
     }
@@ -1916,6 +1984,7 @@ struct NestedClips {
                         EvC &E = evc[j];
                         E.is_col = ev.is_col;
                         E.convex = ev.convex;
+                        E.eo = ev.eo;
                         std::copy(ev.c, ev.c + 3, E.c);
                         E.y0 = ev.p.bbox.y0;
                         E.y1 = ev.p.bbox.y1;
@@ -1998,7 +2067,7 @@ struct NestedClips {
         auto band = [&](int k) {
             float c[3] = {col_start[0], col_start[1], col_start[2]};
             std::vector<double> xs;
-            std::vector<i32> er;
+            std::vector<i32> er, xd;
             std::vector<u8> nx;
             // Band-local bounds (written back at the end): blo/bhi of neighbouring bands share cache lines, and
             // every event updates them.
@@ -2032,7 +2101,7 @@ struct NestedClips {
                     for (int s = 0; s < 2; s++) __builtin_prefetch(evc[j + 8].ch[s].ptr(qn.t0[s]));
                 }
                 clip_band(e.y0, e.y1, of ? ed + of[j] : nullptr, of ? ed + of[j + 1] : nullptr, lo, hi, c, xs, nx, er, la.data(), lb.data(), base, e.convex, amin, bmax, ch,
-                          q ? &q->xl : nullptr, lo == base && hi == base + cnt, e.round ? &e.dk : nullptr);
+                          q ? &q->xl : nullptr, lo == base && hi == base + cnt, e.round ? &e.dk : nullptr, e.eo, &xd);
             }
             blo[size_t(k)] = lo;
             bhi[size_t(k)] = hi;
@@ -2066,11 +2135,35 @@ struct NestedClips {
         bound = r.empty() ? Rect::none() : r;  // live samples only shrink
         return r;
     }
+    // commit() of the live samples of [x0, x1) of row r: the holes are skipped.
+    void commit_live(int r, i32 x0, i32 x1, const float c[3]) {
+        const auto &h = holes[size_t(r)];
+        if (h.empty()) { commit(r, x0, x1, c); return; }
+        i32 x = x0;
+        for (const auto &[h0, h1] : h) {
+            if (h1 <= x) continue;
+            if (h0 >= x1) break;
+            commit(r, x, std::min(h0, x1), c);
+            x = std::max(x, h1);
+            if (x >= x1) return;
+        }
+        commit(r, x, x1, c);
+    }
+    // Keeps the holes of row r inside [na, nb), clipped.
+    void trim_holes(int r, i32 na, i32 nb) {
+        auto &h = holes[size_t(r)];
+        size_t o = 0;
+        for (const auto &[h0, h1] : h) {
+            const i32 c0 = std::max(h0, na), c1 = std::min(h1, nb);
+            if (c1 > c0) h[o++] = {c0, c1};
+        }
+        h.resize(o);
+    }
     bool finish(Canvas &cv) {
         replay();
         if (bad) return false;
         for (int k = 0; k < NB; k++)
-            for (int r = blo[size_t(k)]; r < bhi[size_t(k)]; r++) commit(r, a[size_t(r)], b[size_t(r)], col);
+            for (int r = blo[size_t(k)]; r < bhi[size_t(k)]; r++) commit_live(r, a[size_t(r)], b[size_t(r)], col);
         std::vector<u8> valid(size_t(W) * size_t(H), 1);
         for (float &v : sum) v /= float(S * S);
         cv.paint_image(0, 0, W, H, sum.data(), valid.data(), nullptr);
@@ -3034,7 +3127,11 @@ public:
         nested_ = std::make_unique<NestedClips>(cv_.w, cv_.h);
         auto r = run_page(pg, base);
         bool ok = r && !nested_abort_ && nested_->any_clip;
-        if (ok) ok = nested_->finish(cv_);
+        if (!r && getenv("PARROCHA_TRAZA")) fprintf(stderr, "nested clips: run failed: %s\n", r.error().what);
+        if (ok) {
+            ok = nested_->finish(cv_);
+            if (!ok && getenv("PARROCHA_TRAZA")) fprintf(stderr, "nested clips: the replay left the model\n");
+        }
         nested_.reset();
         if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "nested clips: %s\n", ok ? "used" : "aborted");
         return ok;
@@ -6963,7 +7060,10 @@ private:
             };
             // Cheap superset first; the exact bounds (a replay of the logged clips) only when it does not decide.
             bool covers = covers_rect(nested_->live_bound()) || covers_rect(nested_->live());
-            if (!rect || !covers || g().fill_pattern || g().fa < 1) nested_abort_ = true;
+            if (!rect || !covers || g().fill_pattern || g().fa < 1) {
+                if (getenv("PARROCHA_TRAZA")) fprintf(stderr, "nested clips: abort at a fill (rect %d covers %d pattern %d fa %g)\n", int(rect), int(covers), int(g().fill_pattern), double(g().fa));
+                nested_abort_ = true;
+            }
             else nested_->set_col(g().fill);
             (void)rule;
             return;
@@ -7968,8 +8068,8 @@ private:
             static const bool eager = getenv("PARROCHA_NC_EAGER") != nullptr;
             if (eager) {
                 flatten(path_, g().ctm, NestedClips::TOL, scratch_);
-                if (!nested_->clip(scratch_)) nested_abort_ = true;
-            } else if (!nested_->clip_path(path_, g().ctm)) nested_abort_ = true;
+                if (!nested_->clip(scratch_, pending_clip_ != 0)) nested_abort_ = true;
+            } else if (!nested_->clip_path(path_, g().ctm, pending_clip_ != 0)) nested_abort_ = true;
             g().nested_clips++;
             pending_clip_ = -1;
             return;
@@ -11031,6 +11131,7 @@ private:
                     // A Q that keeps the clip (checked below) and marked content (hidden fills paint nothing).
                     "Q", "BMC", "BDC", "EMC"};
                 if (nested_abort_ || !ok_ops.count(op)) {
+                    if (!nested_abort_ && getenv("PARROCHA_TRAZA")) fprintf(stderr, "nested clips: abort at operator %.*s\n", int(op.size()), op.data());
                     nested_abort_ = true;
                     return fail(Err::Unsupported, "nested clips: outside the model");
                 }

@@ -189,6 +189,14 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   columns from the annulus; only rows it leaves undecided read the polygon, one chain when one side is settled
   (`PARROCHA_NC_NODISK=1` reads the polygon for every row). Clips are flattened and classified (convex, disk)
   four points at a time (`PARROCHA_NC_NOSIMD=1`: one at a time). The result is identical either way.
+  A clip that crosses a sample row more than twice (a star, a shape with notches) is taken too: its inside on
+  the row, by its own rule (`W` non-zero, `W*` even-odd), is intersected with the row's live samples, and when
+  that leaves several pieces the row keeps their hull and the gaps between them as holes, which are painted
+  once and skipped afterwards (at most 64 a row; past that, or past 32 crossings, the page is drawn the general
+  way). Before, such a clip sent the whole page to the general path: the onion with star rounds (seed
+  164844808, 1008 px) 5.6 s and 2.43 from the arena's answer, now 0.30 s and 0.10 (seed 201834951: 6.3 s and
+  1.52, now 0.31 s and 0.07). `PARROCHA_NC_NOMULTI=1`: a row crossed more than twice leaves the model, as
+  before.
 - **Fonts**: Type 1 (with its charstring interpreter), CFF/Type 1C (both with seac accented composites), TrueType (with composite glyphs), Type 3,
   and CID-keyed composite fonts (embedded CMaps with mixed-width codespaces, vertical writing). A simple
   TrueType font's codes go through its Unicode cmap, (3,1), (3,10) or a platform-0 subtable
