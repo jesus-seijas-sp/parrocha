@@ -161,13 +161,19 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   on spans; 8-bit RGBA compositing with all PDF blend modes (including over transparent backdrops, per
   ISO 32000 §11.3.6), soft masks (with `/BC` and `/TR`) and transparency groups rendered as textures (knockout
   groups replace instead of composite; a non-isolated group with a non-Normal blend inside, in its own resources
-  or the ones it inherits, is painted in place). A soft mask set by `gs` is replaced by the next one and removed
+  or the ones it inherits, is painted in place, and so is a plain form with one, such as a highlight
+  annotation's `/Multiply` appearance: `PARROCHA_NOPLAINBM=1` textures plain forms as before). A soft mask set by `gs` is replaced by the next one and removed
   by `/SMask /None`: it is part of the clip, so it is taken out by going back to the clip before it, while no
   other clip came after it (`PARROCHA_NOSMASKNONE=1`: never removed). Round joins and caps wind like the rest of
   the stroke in any matrix (`PARROCHA_OLDCIRCLE=1`: against it where the matrix flips y, which left holes).
   `B`, `B*`, `b` and `b*` with transparency in effect paint one object (§11.7.4.4): the fill only outside the
   stroke's outline (its coverage times one minus the stroke's), then the stroke, so the fill does not show through
   it (`PARROCHA_NOFILLSTROKEKO=1`: the fill and then the stroke over it).
+  Consecutive glyphs of one colour are filled together, but a glyph wound the other way from the ones before it
+  (a TrueType font after a Type 1 one, or a mirrored matrix) starts a new fill: in one nonzero fill an overlap of
+  the two would cancel to a hole (`PARROCHA_NOWINDBATCH=1`: they join). A path or a `W` a form leaves unpainted
+  ends with the form instead of clipping or filling what the caller draws next (`PARROCHA_NOFORMPATHEND=1`: it
+  carries on).
   A soft mask without `/BC` over a DeviceCMYK group has a white backdrop, zero in every component of the group's
   space (`PARROCHA_NOBCCMYK=1`: black). An image whose soft mask is finer than it is drawn on the mask's grid
   (`PARROCHA_NOSMASKRES=1`: the mask is sampled at the image's resolution). An XObject or annotation whose `/OC`
@@ -232,6 +238,17 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   (`PARROCHA_NOT3INHERIT=1`: none), and a glyph that starts with `d1` paints in the text colour, its own colour
   operators ignored (`PARROCHA_NOD1LOCK=1`: they apply). In vertical writing a TJ number moves the text down the
   column (`PARROCHA_NOVERTTJ=1`: across).
+  A font that is not embedded is first looked for among the TrueType fonts installed on the system (the usual
+  macOS and Linux font folders), by its name without subset prefix and PostScript tails, family and style
+  matched against the file names, as PDFium, Poppler and PDFKit do: Impact, Arial Narrow, Times New Roman... A
+  composite one reaches its glyphs through `/ToUnicode`. The result then depends on the fonts installed
+  (`PARROCHA_NOSYSFONTS=1`: never; `PARROCHA_NOSYSALIAS=1`: the names the standard 14 alias, such as Arial or
+  Times New Roman, keep their URW clone). A composite font that is not embedded and has no installed font takes
+  the URW clone of a standard name before one chosen by its flags (`PARROCHA_NOCIDNAMESUBST=1`: by flags only).
+  A simple TrueType font without `/Widths` advances each glyph by its own `hmtx` width (`PARROCHA_NOTTADVANCE=1`:
+  zero). A simple TrueType font's glyph name `g<digits>` or `glyph<digits>` that the font does not know is that
+  glyph index, as converters name the glyphs of fonts without a `post` table (`PARROCHA_NOGNAMES=1`: the code goes
+  on to the cmaps).
 - **Functions and shadings**: programs the compiler does not take (branches that leave different stack depths,
   the outputs being the values left on top) are interpreted point by point instead. Function-based shadings with
   any function type or colour space (Separation, DeviceN, Indexed) evaluate through the general function and colour

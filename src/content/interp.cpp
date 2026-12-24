@@ -33,6 +33,7 @@
 #include <sys/mman.h>
 #include <mutex>
 #include <condition_variable>
+#include <filesystem>
 #include <deque>
 #include <future>
 #include <map>
@@ -4955,6 +4956,7 @@ private:
         float alpha = 1;
         std::shared_ptr<SpanMask> clip;
         bool active = false;
+        int wind = 0;  // the winding of the glyphs in it (+1/-1, 0 none yet)
     } tb_;
     std::unordered_map<u64, std::unique_ptr<FontEntry>> fonts_;
     int pending_clip_ = -1;  // -1 none, 0 nonzero, 1 even-odd
@@ -7259,13 +7261,31 @@ private:
         const GState &G = g();
         bool same = tb_.active && tb_.alpha == G.fa && tb_.clip == G.clip && tb_.col[0] == G.fill[0] &&
                     tb_.col[1] == G.fill[1] && tb_.col[2] == G.fill[2];
+        // Glyphs wound the other way (a TrueType and a Type 1 font, or a mirrored matrix) do not join the batch:
+        // under one nonzero fill an overlap of the two would cancel to a hole. PARROCHA_NOWINDBATCH=1: they join.
+        static const bool no_wind = getenv("PARROCHA_NOWINDBATCH") != nullptr;
+        int wind = 0;
+        if (!no_wind) {
+            double a2 = 0;
+            for (size_t i = 0; i < scratch_.subpaths(); i++) {
+                auto sp = scratch_.sub(i);
+                for (size_t k = 0, n = sp.size(); k < n; k++) {
+                    const Pt &p = sp[k], &q = sp[(k + 1) % n];
+                    a2 += p.x * q.y - q.x * p.y;
+                }
+            }
+            wind = a2 > 0 ? 1 : a2 < 0 ? -1 : 0;
+            if (same && wind && tb_.wind && wind != tb_.wind) same = false;
+        }
         if (!same || tb_.polys.pts.size() > (1u << 22)) {
             flush_text();
+            tb_.wind = 0;
             tb_.active = true;
             tb_.alpha = G.fa;
             tb_.clip = G.clip;
             std::copy(G.fill, G.fill + 3, tb_.col);
         }
+        if (!tb_.wind) tb_.wind = wind;
         u32 base = u32(tb_.polys.pts.size());
         for (u32 st : scratch_.starts) tb_.polys.starts.push_back(base + st);
         tb_.polys.pts.insert(tb_.polys.pts.end(), scratch_.pts.begin(), scratch_.pts.end());
@@ -8389,6 +8409,80 @@ private:
         return f;
     }
 
+    // A TrueType font installed on the system under the name of one that is not embedded (Impact, Arial Narrow,
+    // Times New Roman...), as PDFium, Poppler and PDFKit find it: the name without subset prefix and without its
+    // PostScript tails (MT, PS), family and style (",Bold", "-BoldItalic"), matched against the file names of
+    // the usual font folders with spaces and case ignored. Only single-font .ttf files. Null when there is none.
+    // PARROCHA_NOSYSFONTS=1: never (the standard clones and /Flags as before).
+    static std::shared_ptr<TrueTypeFont> system_font(const std::string &basefont, bool alias_ok) {
+        static const bool off = getenv("PARROCHA_NOSYSFONTS") != nullptr;
+        if (off || basefont.empty()) return nullptr;
+        auto key = [](std::string_view v) {
+            std::string k;
+            for (char c : v)
+                if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) k += c;
+                else if (c >= 'A' && c <= 'Z') k += char(c - 'A' + 'a');
+            return k;
+        };
+        static const std::unordered_map<std::string, std::string> index = [&] {
+            std::unordered_map<std::string, std::string> m;
+            std::vector<std::string> dirs = {"/System/Library/Fonts/Supplemental", "/System/Library/Fonts", "/Library/Fonts",
+                                             "/usr/share/fonts/truetype", "/usr/share/fonts/TTF", "/usr/local/share/fonts"};
+            if (const char *h = getenv("HOME"); h && *h) dirs.push_back(std::string(h) + "/Library/Fonts");
+            for (const std::string &d : dirs) {
+                std::error_code ec;
+                for (auto it = std::filesystem::recursive_directory_iterator(d, ec); !ec && it != std::filesystem::recursive_directory_iterator();
+                     it.increment(ec)) {
+                    if (it.depth() > 2) { it.disable_recursion_pending(); continue; }
+                    const auto &pth = it->path();
+                    std::string ext = pth.extension().string();
+                    if (ext != ".ttf" && ext != ".TTF") continue;
+                    m.emplace(key(pth.stem().string()), pth.string());
+                }
+            }
+            return m;
+        }();
+        std::string n = basefont;
+        if (n.size() > 7 && n[6] == '+') n = n.substr(7);
+        size_t cut = n.find_first_of(",-");
+        std::string fam = n.substr(0, cut), sty = cut == std::string::npos ? std::string() : n.substr(cut + 1);
+        auto drop_tail = [](std::string &v) {
+            for (const char *t : {"PSMT", "MT", "PS"})
+                if (v.size() > strlen(t) && v.compare(v.size() - strlen(t), std::string::npos, t) == 0) { v.resize(v.size() - strlen(t)); break; }
+        };
+        drop_tail(fam), drop_tail(sty);
+        if (!alias_ok && !standard14_file(basefont).empty()) return nullptr;
+        std::string kf = key(fam), ks = key(sty);
+        if (ks == "regular" || ks == "roman" || ks == "normal" || ks == "book") ks.clear();
+        if (ks == "oblique") ks = "italic";
+        if (ks == "boldoblique") ks = "bolditalic";
+        auto it = index.find(kf + ks);
+        if (it == index.end() && ks.empty()) it = index.find(kf + "regular");
+        if (it == index.end()) return nullptr;
+        static std::mutex mu;
+        static std::unordered_map<std::string, std::shared_ptr<std::vector<u8>>> files;
+        std::shared_ptr<std::vector<u8>> buf;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            auto &slot = files[it->second];
+            if (!slot) {
+                slot = std::make_shared<std::vector<u8>>();
+                if (FILE *fp = fopen(it->second.c_str(), "rb")) {
+                    u8 tmp[65536];
+                    size_t k;
+                    while ((k = fread(tmp, 1, sizeof tmp, fp)) > 0) slot->insert(slot->end(), tmp, tmp + k);
+                    fclose(fp);
+                }
+            }
+            buf = slot;
+        }
+        if (buf->empty()) return nullptr;
+        // Each document gets its own object (the glyph cache is not shared between threads); the bytes are read once.
+        auto r = TrueTypeFont::load(Bytes{buf->data(), buf->size()});
+        if (!r || !(*r)->has_unicode_cmap()) return nullptr;
+        return std::shared_ptr<TrueTypeFont>(std::move(*r));
+    }
+
     // Glyph name → Unicode for simple TrueType fonts (single characters, uniXXXX, uXXXX, the WinAnsi names).
     static u32 glyph_unicode(const std::string &n) {
         if (n.size() == 1) return u8(n[0]);
@@ -8682,6 +8776,13 @@ private:
         return true;
     }
 
+    // Whether an installed font also replaces the clone of a name the standard 14 alias (Arial, Times New Roman,
+    // Courier New...). PARROCHA_NOSYSALIAS=1: those keep their clone.
+    static bool sysfont_alias() {
+        static const bool no = getenv("PARROCHA_NOSYSALIAS") != nullptr;
+        return !no;
+    }
+
     // A standard font in place of one that is not there: the family from the descriptor's /Flags (FixedPitch 1,
     // Serif 2, else sans), the style from the name, the way MuPDF substitutes. `desc` may be null.
     Result<std::string> flags_stem(const Obj &desc, const std::string &basefont) {
@@ -8753,6 +8854,20 @@ private:
             // code through /ToUnicode to the clone's glyph of that character (MuPDF substitutes the same way).
             // PARROCHA_NOFONTSUBST=1: draw nothing, as before.
             static const bool no_subst0 = getenv("PARROCHA_NOFONTSUBST") != nullptr;
+            // An installed font of that name first, each CID through /ToUnicode to its glyph of that character.
+            if (!fe->tt && !fe->cff && !fe->t1 && fe->cmap_identity && fe->cidmap.empty())
+                if (auto sf = system_font(basefont, sysfont_alias())) {
+                    TRY(tu, doc_.get(fd, st_.intern("ToUnicode")));
+                    if (tu.is(Kind::Stream))
+                        if (auto data = doc_.stream_data(tu)) {
+                            std::vector<u16> map(65536, 0);
+                            bool any = false;
+                            for (const auto &[code, uni] : parse_tounicode(Bytes{data->data(), data->size()}))
+                                if (code < 65536)
+                                    if (u32 g = sf->unicode_cmap(uni); g && g < 65536) map[code] = u16(g), any = true;
+                            if (any) fe->tt = sf, fe->cid2gid = std::move(map);
+                        }
+                }
             if (!fe->tt && !fe->cff && !fe->t1 && !no_subst0 && fe->cmap_identity && fe->cidmap.empty()) {
                 // The family from the descendant's /Flags, as for a simple font below.
                 std::string stem;
@@ -8763,8 +8878,11 @@ private:
                         TRY(cf, doc_.resolve(st_.array(dfa)[0]));
                         if (cf.is(Kind::Dict)) { TRY(d, doc_.get(cf, st_.intern("FontDescriptor"))); desc = d; }
                     }
-                    TRY(fs, flags_stem(desc, basefont));
-                    stem = fs;
+                    // A standard name (Times New Roman, Arial...) gives its own clone, as for a simple TrueType font;
+                    // PARROCHA_NOCIDNAMESUBST=1: always by /Flags, as before.
+                    static const bool no_cidname = getenv("PARROCHA_NOCIDNAMESUBST") != nullptr;
+                    if (!no_cidname) stem = standard14_file(basefont);
+                    if (stem.empty()) { TRY(fs, flags_stem(desc, basefont)); stem = fs; }
                 }
                 TRY(tu, doc_.get(fd, st_.intern("ToUnicode")));
                 if (!stem.empty() && tu.is(Kind::Stream))
@@ -8807,6 +8925,7 @@ private:
             static const bool no_subst = getenv("PARROCHA_NOFONTSUBST") != nullptr;
             if (has_file && !no_subst && fe->tt && fe->tt->cmap_broken()) fe->tt.reset(), embedded = false;
             if (has_file && !no_subst && !fe->tt && !fe->cff) has_file = false;
+            if (!has_file && (fe->tt = system_font(basefont, sysfont_alias()))) has_file = true;
             if (!has_file) {
                 std::string stem = standard14_file(basefont);
                 if (stem.empty() && !no_subst_any) { TRY(fs, flags_stem(desc_any, basefont)); stem = fs; fe->stretch = true; }
@@ -8853,6 +8972,20 @@ private:
                     u32 uc = fe->names[c].empty() ? (ben.empty() ? u32(c) : 0) : glyph_unicode(fe->names[c]);
                     if (uc) g = uni(uc);
                 }
+                // A name g<digits> (or glyph<digits>) the font does not know is that glyph index: how converters name
+                // glyphs of fonts without a 'post' table (pdf.js, PDFium and PDFKit read it so). PARROCHA_NOGNAMES=1:
+                // the code goes on to the cmaps by code.
+                static const bool no_gnames = getenv("PARROCHA_NOGNAMES") != nullptr;
+                if (!g && !no_gnames && !tt_symbolic) {
+                    const std::string &n = fe->names[c];
+                    const size_t k = n.compare(0, 5, "glyph") == 0 ? 5 : n.size() > 1 && n[0] == 'g' ? 1 : 0;
+                    if (k && n.size() > k && n.size() - k <= 6 &&
+                        std::all_of(n.begin() + std::ptrdiff_t(k), n.end(), [](char ch) { return ch >= '0' && ch <= '9'; }) &&
+                        !T.gid_by_name(n)) {
+                        const u32 v = u32(std::stoul(n.substr(k)));
+                        if (v > 0 && v < T.num_glyphs()) g = v;
+                    }
+                }
                 if (!g && u30)
                     for (u32 base : {0u, 0xF000u, 0xF100u, 0xF200u})
                         if ((g = T.cmap(3, 0, base + u32(c)))) break;
@@ -8895,6 +9028,7 @@ private:
             }
         }
         for (int c = 0; c < 256; c++) {
+            static const bool no_ttadv = getenv("PARROCHA_NOTTADVANCE") != nullptr;
             if (fe->widths[c] >= 0) continue;
             fe->widths[c] = 0;
             if (fe->names[c].empty()) continue;
@@ -8904,6 +9038,10 @@ private:
                 // by a dangling else); fonts without a Type 1 program probably want it too: test before changing.
                 if (const GlyphPath *gp = fe->t1->glyph(fe->names[c])) fe->widths[c] = gp->width * fe->t1->matrix[0];
                 else if (const GlyphPath *gp = fe->glyph_for((unsigned char)c)) fe->widths[c] = gp->width * fe->fm()[0];
+            } else if (fe->tt && fe->gid[c] && !no_ttadv) {
+                // A TrueType program and no /Widths for the code: its own advance (hmtx), as the other readers do.
+                // PARROCHA_NOTTADVANCE=1: zero, as before.
+                fe->widths[c] = fe->tt->advance(fe->gid[c]) * fe->tt->matrix[0];
             }
         }
         FontEntry *r = fe.get();
@@ -11123,8 +11261,11 @@ private:
             // A non-isolated group (the default) composites its elements with its backdrop. Its texture (an
             // isolated rendering) gives the same pixels only when every blend inside is Normal: with another
             // blend mode, and nothing to apply to the group as a whole, its elements are painted in place.
+            // A plain form (no group) blends its elements with the backdrop too: the same check
+            // (PARROCHA_NOPLAINBM=1: a plain form is textured whatever its blend modes, as before).
+            static const bool no_plain_bm = getenv("PARROCHA_NOPLAINBM") != nullptr;
             bool in_place = false;
-            if (tgroup && !isolated && !knock && g().bm == 0 && g().fa >= 1.f && g().sa >= 1.f) {
+            if ((tgroup && !isolated && !knock && g().bm == 0 && g().fa >= 1.f && g().sa >= 1.f) || (!tgroup && !no_plain_bm)) {
                 auto fr = doc_.get(xo, st_.intern("Resources"));
                 // A form without /Resources uses the ones it is drawn with (as `run` does below).
                 const Obj rs = fr && fr->is(Kind::Dict) ? *fr : res;
@@ -11160,6 +11301,10 @@ private:
         pat_base_ = g().ctm;
         if (data) r = run(Bytes{data->data(), data->size()}, fres.is(Kind::Dict) ? fres : res, depth + 1);
         pat_base_ = pb;
+        // A path or a W the form leaves unpainted ends with it: it does not clip or fill what the caller draws
+        // next (PDFium and PDFKit drop it). PARROCHA_NOFORMPATHEND=1: it carries on, as before.
+        static const bool no_fpe = getenv("PARROCHA_NOFORMPATHEND") != nullptr;
+        if (!no_fpe) path_.clear(), pending_clip_ = -1;
         gs_.pop_back();
         form_stack_.erase(id);
         return r;
