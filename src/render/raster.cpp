@@ -678,9 +678,13 @@ struct UnionLines {
     UnionLines(const Polys &p_, int y0_, int H_, int W_, float *gu_out_, float *gs_out_)
         : p(p_), y0(y0_), H(H_), W(W_), gu_out(gu_out_), gs_out(gs_out_) {
         static const int Lc = [] {
+            // Two lines a pixel by default: with one, a direction whose lines run along thin overlapping slivers
+            // sees them wholly or not at all (the ovillo's needle box came out striped; seed 164844808 at 1008 px,
+            // dif 1.45 -> 1.01 for +35% of that page's time).
             const char *e = getenv("PARROCHA_UNIONLINES");
+            if (!e) return 2;
             int l = 1;  // a power of two up to 16 (a band is 16 lines)
-            while (e && l < 16 && 2 * l <= atoi(e)) l *= 2;
+            while (l < 16 && 2 * l <= atoi(e)) l *= 2;
             return l;
         }();
         L = Lc;
