@@ -85,41 +85,18 @@ bool parse_number(Bytes s, bool *is_int, i64 *iv, double *rv) {
 }
 
 Token Lexer::number() {
-    // Fast path, one pass: [-+]? digits [. digits] up to 18 significant digits, then a non-regular byte.
-    // Same exact rule as parse_number (integer mantissa, one division by a power of ten).
+    // Fast path, one pass (number_fast): same exact rule as parse_number (integer mantissa, one division by a
+    // power of ten). Otherwise (a mantissa from 2^53 on included) the whole regular run goes to parse_number.
     {
-        static const double p10[] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
-                                     1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18};
-        const u8 *p = b_.p + pos_, *e = b_.p + b_.n;
-        const u8 *q = p;
-        bool neg = false;
-        if (q < e && (*q == '-' || *q == '+')) { neg = *q == '-'; q++; }
-        u64 mant = 0;
-        int nd = 0, scale = 0;
-        while (q < e && u8(*q - '0') < 10 && nd < 18) { mant = mant * 10 + u64(*q - '0'); q++; nd++; }
-        bool dot = false;
-        if (q < e && *q == '.') {
-            dot = true;
-            q++;
-            while (q < e && u8(*q - '0') < 10 && nd < 18) { mant = mant * 10 + u64(*q - '0'); q++; nd++; scale++; }
-        }
-        if (nd > 0 && (q == e || !is_regular(*q))) {
+        const size_t st = pos_;
+        double v;
+        i64 iv;
+        bool is_int;
+        if (number_fast(&v, &iv, &is_int)) {
             Token t;
-            t.text = b_.sub(pos_, size_t(q - p));
-            pos_ += size_t(q - p);
-            if (!dot) {
-                t.t = Tok::Int;
-                t.i = neg ? -i64(mant) : i64(mant);
-            } else {
-                t.t = Tok::Real;
-                double v = double(mant) / p10[scale];  // mant < 10^18 < 2^60: exact only below 2^53
-                if (mant >= (u64(1) << 53)) {
-                    bool is_int;
-                    parse_number(t.text, &is_int, &t.i, &t.r);
-                    return t;
-                }
-                t.r = neg ? -v : v;
-            }
+            t.text = b_.sub(st, pos_ - st);
+            if (is_int) { t.t = Tok::Int; t.i = iv; }
+            else { t.t = Tok::Real; t.r = v; }
             return t;
         }
     }

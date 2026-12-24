@@ -33,6 +33,37 @@ public:
     void set_end(size_t n) { b_.n = n; if (pos_ > n) pos_ = n; }
     Bytes bytes() const { return b_; }
     void skip_ws();
+    // The common number form at the current position, [-+]? digits [. digits] with up to 18 digits and then a
+    // byte that is not regular: true with its value (an integer when there is no dot) and the position moved
+    // past it; false (nothing moved) for anything else, which next() then lexes. Exactly next()'s value.
+    bool number_fast(double *v, i64 *iv, bool *is_int) {
+        static constexpr double p10[] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
+                                         1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18};
+        const u8 *p = b_.p + pos_, *e = b_.p + b_.n, *q = p;
+        bool neg = false;
+        if (q < e && (*q == '-' || *q == '+')) { neg = *q == '-'; q++; }
+        u64 mant = 0;
+        int nd = 0, scale = 0;
+        while (q < e && u8(*q - '0') < 10 && nd < 18) { mant = mant * 10 + u64(*q - '0'); q++; nd++; }
+        bool dot = false;
+        if (q < e && *q == '.') {
+            dot = true;
+            q++;
+            while (q < e && u8(*q - '0') < 10 && nd < 18) { mant = mant * 10 + u64(*q - '0'); q++; nd++; scale++; }
+        }
+        if (nd == 0 || (q < e && is_regular(*q))) return false;
+        if (!dot) {
+            *is_int = true;
+            *iv = neg ? -i64(mant) : i64(mant);
+        } else {
+            if (mant >= (u64(1) << 53)) return false;  // not exact as one division: next() takes the long way
+            *is_int = false;
+            const double x = double(mant) / p10[scale];
+            *v = neg ? -x : x;
+        }
+        pos_ += size_t(q - p);
+        return true;
+    }
 
 private:
     Token number();

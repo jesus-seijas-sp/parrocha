@@ -143,7 +143,9 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   continues. Between the two, job threads prepare each batch (flattening fills, the coverage of sub-pixel shapes,
   the dust boxes of strings of sub-pixel glyphs) so the painter only composites, in order
   (`PARROCHA_NOPREP=1`, `PARROCHA_NOTEXTDEFER=1`); a large hairline stroke is deposited on a job thread in
-  parallel row bands while the interpreter goes on (`PARROCHA_NOHAIRASYNC=1`). The result is identical either way.
+  parallel row bands while the interpreter goes on (`PARROCHA_NOHAIRASYNC=1`); a band where at least 1 pixel in 32 has
+  ink is read row by row instead of sorting its touched pixels (`PARROCHA_NOHAIRSCAN=1`). The result is identical
+  either way. The pipe's workers keep each number as its value until a keyword takes it (no token per number).
 - **Pages of stray dots**: a streamed page whose first 64 KiB are only dot strokes (`x y m x y l S`, round caps,
   under ¼ px: see the dot row of the level-of-detail table) and the operators that set their state is scanned in
   parallel: workers cut the content after an `S` into 2 MiB chunks and parse each into runs of dot points and the

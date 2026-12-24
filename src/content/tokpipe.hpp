@@ -324,10 +324,21 @@ private:
             // A run of numbers is held back here until the next token: a keyword takes them into one OpNums token;
             // anything else, the end of the chunk, or a full buffer lets them through as plain tokens. (Any split
             // is the same to the interpreter: it appends operands in order.)
+            // Each number is kept as its value (and, for plain tokens, its integer and kind) rather than as a token:
+            // most become operands.
             constexpr size_t RUN = 255;
-            Token run_t[RUN];
+            double run_v[RUN];
+            i64 run_i[RUN];
+            bool run_int[RUN];
             u64 run_s[RUN], run_e[RUN];
             size_t nrun = 0;
+            auto num_token = [&](size_t k) {
+                Token t;
+                t.text = Bytes{buf_.p + run_s[k], size_t(run_e[k] - run_s[k])};
+                if (run_int[k]) { t.t = Tok::Int; t.i = run_i[k]; }
+                else { t.t = Tok::Real; t.r = run_v[k]; }
+                return t;
+            };
             // The open run of path operators (PathOps), emitted before any other token. (Members read per token
             // are copied first: the consumer writes its own members, next to them, on every token.)
             const bool fuse = fuse_paths_;
@@ -350,7 +361,7 @@ private:
             auto flush = [&] {
                 close_run();
                 for (size_t k = 0; k < nrun; k++) {
-                    sl.toks.push_back(run_t[k]);
+                    sl.toks.push_back(num_token(k));
                     sl.starts.push_back(run_s[k]);
                     sl.ends.push_back(run_e[k]);
                 }
@@ -361,12 +372,31 @@ private:
                 const u64 st = lx.pos();
                 if (st >= s1 && !last) { x = st; break; }
                 if (st >= e) { x = st; break; }
+                {
+                    const u8 c = bp[st];
+                    double v;
+                    i64 iv;
+                    bool is_int;
+                    if ((u8(c - '0') < 10 || c == '-' || c == '+' || c == '.') && lx.number_fast(&v, &iv, &is_int)) {
+                        if (!cplt && lx.pos() >= e) { x = st; break; }  // may be cut short: the consumer re-lexes it
+                        if (nrun == RUN) flush();
+                        run_v[nrun] = is_int ? double(iv) : v;
+                        run_i[nrun] = is_int ? iv : 0;
+                        run_int[nrun] = is_int;
+                        run_s[nrun] = st;
+                        run_e[nrun] = lx.pos();
+                        nrun++;
+                        continue;
+                    }
+                }
                 Token t = lx.next();
                 if (t.t == Tok::End) { x = st; break; }
                 if (!cplt && lx.pos() >= e) { x = st; break; }  // may be cut short: the consumer re-lexes it
                 if (t.t == Tok::Int || t.t == Tok::Real) {
                     if (nrun == RUN) flush();
-                    run_t[nrun] = t;
+                    run_v[nrun] = t.t == Tok::Int ? double(t.i) : t.r;
+                    run_i[nrun] = t.i;
+                    run_int[nrun] = t.t == Tok::Int;
                     run_s[nrun] = st;
                     run_e[nrun] = lx.pos();
                     nrun++;
@@ -381,7 +411,7 @@ private:
                             pr_s = nrun ? run_s[0] : st;
                             sl.pruns.push_back(PathRun{u32(sl.pops.size()), 0, sl.nums.size()});
                         }
-                        for (size_t j = 0; j < nrun; j++) sl.nums.push_back(run_t[j].t == Tok::Int ? double(run_t[j].i) : run_t[j].r);
+                        sl.nums.insert(sl.nums.end(), run_v, run_v + nrun);
                         sl.pops.push_back(u8(k));
                         sl.pruns.back().nop++;
                         pr_e = lx.pos();
@@ -392,7 +422,7 @@ private:
                 if (t.t == Tok::Keyword && nrun > 0) {
                     close_run();
                     const u64 first = sl.nums.size();
-                    for (size_t k = 0; k < nrun; k++) sl.nums.push_back(run_t[k].t == Tok::Int ? double(run_t[k].i) : run_t[k].r);
+                    sl.nums.insert(sl.nums.end(), run_v, run_v + nrun);
                     t.t = Tok::OpNums;
                     t.i = i64(u64(nrun) | first << 8);
                     sl.toks.push_back(t);

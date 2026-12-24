@@ -8088,6 +8088,34 @@ private:
     }
     // The mask of the touched pixels (their coverage capped at 1); zeroes them in acc.
     static SpanMask touch_mask(std::vector<u32> &touch, std::vector<float> &acc, int W) {
+        // Rows touched often enough (a fine grid seen from afar) are scanned instead of sorting the touches: the
+        // pixels with ink, in the same order, give the same spans. PARROCHA_NOHAIRSCAN=1: always sorted.
+        static const bool no_scan = getenv("PARROCHA_NOHAIRSCAN") != nullptr;
+        if (!no_scan) {
+            const auto [lo, hi] = std::minmax_element(touch.begin(), touch.end());
+            const int y0 = int(*lo / u32(W)), y1 = int(*hi / u32(W));
+            if (touch.size() * 32 >= size_t(y1 - y0 + 1) * size_t(W)) {  // at least 1 in 32 touched
+                SpanMask mk;
+                mk.y0 = y0;
+                mk.h = y1 - y0 + 1;
+                mk.row.assign(size_t(mk.h) + 1, 0);
+                for (int y = y0; y <= y1; y++) {
+                    const u32 r0 = u32(mk.spans.size());
+                    mk.row[size_t(y - y0)] = r0;
+                    float *r = acc.data() + size_t(y) * size_t(W);
+                    for (int x = 0; x < W; x++) {
+                        if (r[x] == 0.f) continue;
+                        const float c = std::min(1.f, r[x]);
+                        r[x] = 0.f;
+                        if (!(c > 0)) continue;
+                        if (mk.spans.size() > r0 && mk.spans.back().x1 == x && mk.spans.back().a == c) mk.spans.back().x1++;
+                        else mk.spans.push_back(Span{x, x + 1, c});
+                    }
+                }
+                mk.row[size_t(mk.h)] = u32(mk.spans.size());
+                return mk;
+            }
+        }
         std::sort(touch.begin(), touch.end());
         SpanMask mk;
         mk.y0 = int(touch.front() / u32(W));
