@@ -185,7 +185,9 @@ static void token_pipe() {
                             "<< /K 1 >> BDC EMC\n", "q Q ", "12345678901234567890 ", "\n\n\n", "1 2 [3 4 Tj 5] 6 m\n",
                             "-.5 7 [8 ] 9 l ", "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 c\n", "3.0 -0 +4 TL\n",
                             "1 2 m 3.5 4 l\n5 6 7 8 9 10 c h\n", "1 2 3 4 v 5 6 7 8 y 9 10 11 12 re ", "h h f\n",
-                            "7 1 2 m (s) h /N 3 l\n", "1 2 3 l 4 m 0 0 m\n"};
+                            "7 1 2 m (s) h /N 3 l\n", "1 2 3 l 4 m 0 0 m\n",
+                            "BT /F1 12 Tf 1 0 0 1 5.5 6 Tm (abc) Tj ET\n", "BT /F2 9 Tf 3 -4 Td [(a) -5 <4142> 7.5] TJ ET\n",
+                            "BT /F1 12 Tf (x) Tj ET\n", "BT\n/F3 7\nTf 1 2 Td <41>Tj ET "};
     std::string many;  // a run of numbers too long to fuse
     for (int i = 0; i < 300; i++) many += std::to_string(i) + (i % 7 ? " " : ".5\n");
     many += "re\n";
@@ -216,10 +218,37 @@ static void token_pipe() {
                 std::this_thread::yield();
             }
         };
+        // The tokens of an OpNums token, as the sequential lexer gives them.
+        auto add = [&](const TokenPipe &tp, Token t) {
+            if (t.t == Tok::OpNums) {
+                const double *v = tp.nums(t);
+                for (u32 k = 0; k < TokenPipe::nums_count(t); k++) {
+                    Token n;
+                    n.t = Tok::Real;
+                    n.r = v[k];
+                    got.push_back(tok_key(n));
+                }
+                t.t = Tok::Keyword;
+            }
+            got.push_back(tok_key(t));
+        };
         {
             const bool fuse = round % 3 != 0;
             TokenPipe tp(b, av, th, chunk, 0, fuse);
+            int blocks = 0;
             for (Token t; (t = tp.next()).t != Tok::End;) {
+                if (t.t == Tok::TextBlock) {
+                    // A header: its tokens follow, BT first and ET last. Taken through ahead() and skip() every
+                    // other time, else left to come one by one.
+                    CHECK(fuse);
+                    const size_t n = size_t(t.i);
+                    CHECK(n >= 7 && tp.ahead(0).text.sv() == "BT" && tp.ahead(n - 1).text.sv() == "ET");
+                    if (blocks++ % 2) {
+                        for (size_t k = 0; k < n; k++) add(tp, tp.ahead(k));
+                        tp.skip(n);
+                    }
+                    continue;
+                }
                 if (t.t == Tok::PathOps) {
                     // Its operators and numbers, and its bytes lexed again: both the sequential tokens.
                     CHECK(fuse);
@@ -244,17 +273,7 @@ static void token_pipe() {
                     got.insert(got.end(), r.begin(), r.end());
                     continue;
                 }
-                if (t.t == Tok::OpNums) {
-                    const double *v = tp.nums(t);
-                    for (u32 k = 0; k < TokenPipe::nums_count(t); k++) {
-                        Token n;
-                        n.t = Tok::Real;
-                        n.r = v[k];
-                        got.push_back(tok_key(n));
-                    }
-                    t.t = Tok::Keyword;
-                }
-                got.push_back(tok_key(t));
+                add(tp, t);
             }
         }
         if (feeder.joinable()) feeder.join();

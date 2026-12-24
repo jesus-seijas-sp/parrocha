@@ -255,6 +255,9 @@ std::string decode_hex_string(Bytes body) {
 }
 
 std::string decode_literal_string(Bytes b) {
+    // Most strings have no escape and no CR: their bytes as they are, in one copy.
+    if (b.n == 0) return {};
+    if (!std::memchr(b.p, '\\', b.n) && !std::memchr(b.p, '\r', b.n)) return std::string(reinterpret_cast<const char *>(b.p), b.n);
     std::string s;
     s.reserve(b.n);
     for (size_t i = 0; i < b.n; i++) {

@@ -93,7 +93,10 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   image's per-pixel averaging runs in the row bands that bucketed its samples, in the same summation order
   (`PARROCHA_NOPARAVG=1` runs the bands one after another). A streamed content stream takes its window-marker
   output resolved straight into place, 32 bytes at a time with AVX2 (`PARROCHA_NOFEED16=1`: converted to a
-  scratch piece and copied); so does a big mesh stream (`PARROCHA_NOBIGSTREAM16=1`). The zone buffers of a
+  scratch piece and copied); on ARM64, 32 at a time with NEON where none is a marker and without a branch where
+  some are (`PARROCHA_NONEONMARKERS=1`: one by one); so does a big mesh stream (`PARROCHA_NOBIGSTREAM16=1`).
+  When a page streams one of its content streams, it streams its other plain-Flate parts too instead of decoding
+  them before the first operator (`PARROCHA_NOSTREAMSMALL=1`). The zone buffers of a
   parallel inflate are freed by a detached thread instead of before it returns (~2 ms; `PARROCHA_NOASYNCFREE=1`).
   A huge image with a PNG predictor (8-bit samples) is undone as it streams: each zone of the parallel inflate
   undoes its rows from its first row that does not use the row above (None or Sub), and only the rows that
@@ -132,7 +135,9 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   (`PARROCHA_NOXREFSHIFT=1`: as written).
 - **Content**: a pipelined lexer (chunks lexed in parallel, stitched in order; each run of numbers arrives with its
   operator as one token, already converted, and a run of path construction operators `m l c v y h re` with exactly
-  their operands as one token the interpreter applies in a tight loop: `PARROCHA_NOPATHRUN=1` turns that off)
+  their operands as one token the interpreter applies in a tight loop: `PARROCHA_NOPATHRUN=1` turns that off;
+  a text block of the common form `BT /F s Tf (Tm | Td) (Tj | TJ) ET` is marked by a header so the interpreter
+  applies it at once, with the same calls as its tokens one by one: `PARROCHA_NOTEXTBLOCK=1` turns that off)
   feeds the interpreter, which
   records paths, text, images and shadings into display-list batches painted by a separate thread while parsing
   continues. Between the two, job threads prepare each batch (flattening fills, the coverage of sub-pixel shapes,

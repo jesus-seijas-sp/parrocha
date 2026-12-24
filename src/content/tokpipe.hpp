@@ -17,6 +17,11 @@
 // x y l, 6 c, 4 v, 4 y, h, 4 re) comes as one PathOps token: its operators and their numbers in the pipe's
 // arrays, its text the bytes of the run (they lex to the same tokens, for a consumer that must see them one by
 // one). The interpreter applies such a run in one tight loop instead of a token at a time.
+//
+// Also with `fuse_paths`, a text block of the common form  BT /F size Tf (6 Tm | 2 Td) (string Tj | [...] TJ) ET
+// (the array of strings and numbers only) gets a TextBlock token in front of its tokens: i = how many follow it,
+// start and end both the start of BT. A consumer may apply the block at once and skip them, or ignore the header.
+// PARROCHA_NOTEXTBLOCK=1: no headers.
 #pragma once
 #include <algorithm>
 #include <condition_variable>
@@ -71,6 +76,12 @@ public:
     const PathRun &path_run(const Token &t) const { return cs_->pruns[size_t(t.i)]; }
     const u8 *path_ops(const PathRun &r) const { return cs_->pops.data() + r.op0; }
     const double *path_nums(const PathRun &r) const { return cs_->nums.data() + r.num0; }
+    // After a TextBlock header: the k-th token after it (k < its count), and skipping them all.
+    const Token &ahead(size_t k) const { return cs_->toks[idx_ + k]; }
+    void skip(size_t n) {
+        idx_ += n;
+        pos_ = cs_->ends[idx_ - 1];
+    }
     // Stops the workers; the caller lexes the rest itself from pos().
     void stop() {
         {
@@ -221,6 +232,48 @@ private:
         }
         return k.n == 2 && k.p[0] == 'r' && k.p[1] == 'e' ? PRE : -1;
     }
+    static bool kw2(const Token &t, char a, char b) {
+        return t.t == Tok::Keyword && t.text.n == 2 && t.text.p[0] == a && t.text.p[1] == b;
+    }
+    static bool opnums2(const Token &t, char a, char b, u32 count) {
+        return t.t == Tok::OpNums && t.text.n == 2 && t.text.p[0] == a && t.text.p[1] == b && nums_count(t) == count;
+    }
+    // The slot's last token is ET: if the tokens before it are a text block of the common form (see the header
+    // comment), a TextBlock header goes in front of them.
+    static void mark_text_block(Slot &sl, const u8 *bp) {
+        const auto &T = sl.toks;
+        const size_t e = T.size() - 1;  // ET
+        if (e < 6) return;
+        size_t j = e - 1, k;
+        if (kw2(T[j], 'T', 'j')) {
+            if (T[j - 1].t != Tok::String && T[j - 1].t != Tok::HexString) return;
+            k = j - 1;
+        } else if (kw2(T[j], 'T', 'J')) {
+            if (T[j - 1].t != Tok::ArrayClose) return;
+            k = j - 1;
+            for (int guard = 0; k > 0 && guard < 256; guard++) {
+                const Tok x = T[k - 1].t;
+                if (x != Tok::String && x != Tok::HexString && x != Tok::Int && x != Tok::Real) break;
+                k--;
+            }
+            if (k == 0 || T[k - 1].t != Tok::ArrayOpen) return;
+            k--;
+        } else {
+            return;
+        }
+        if (k < 4) return;
+        if (!opnums2(T[k - 1], 'T', 'm', 6) && !opnums2(T[k - 1], 'T', 'd', 2)) return;
+        if (!opnums2(T[k - 2], 'T', 'f', 1) || T[k - 3].t != Tok::Name || !kw2(T[k - 4], 'B', 'T')) return;
+        const size_t b = k - 4;
+        Token h;
+        h.t = Tok::TextBlock;
+        h.i = i64(e - b + 1);
+        h.text = Bytes{bp + sl.starts[b], size_t(sl.ends[e] - sl.starts[b])};
+        const u64 at = sl.starts[b];
+        sl.toks.insert(sl.toks.begin() + std::ptrdiff_t(b), h);
+        sl.starts.insert(sl.starts.begin() + std::ptrdiff_t(b), at);
+        sl.ends.insert(sl.ends.begin() + std::ptrdiff_t(b), at);
+    }
     // s_k (see the header comment) given that bytes [0, n) are final.
     u64 cut(u64 k, u64 n) const {
         if (k == 0) return std::min(base_, n);
@@ -278,6 +331,8 @@ private:
             // The open run of path operators (PathOps), emitted before any other token. (Members read per token
             // are copied first: the consumer writes its own members, next to them, on every token.)
             const bool fuse = fuse_paths_;
+            static const bool no_text_block = getenv("PARROCHA_NOTEXTBLOCK") != nullptr;
+            const bool fuse_text = fuse && !no_text_block;
             const u8 *const bp = buf_.p;
             bool pr_open = false;
             u64 pr_s = 0, pr_e = 0;
@@ -350,6 +405,7 @@ private:
                 sl.toks.push_back(t);
                 sl.starts.push_back(st);
                 sl.ends.push_back(lx.pos());
+                if (fuse_text && t.t == Tok::Keyword && t.text.n == 2 && t.text.p[0] == 'E' && t.text.p[1] == 'T') mark_text_block(sl, bp);
             }
             flush();
             sl.x = x;

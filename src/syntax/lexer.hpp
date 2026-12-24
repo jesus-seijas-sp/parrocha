@@ -11,7 +11,9 @@ enum class Tok : u8 {
     // pipe's number array; text = the keyword). Same as those Int/Real tokens followed by the keyword.
     OpNums,
     // Only from TokenPipe with fuse_paths: a run of path construction operators (see tokpipe.hpp).
-    PathOps
+    PathOps,
+    // Only from TokenPipe with fuse_paths: the header of a text block (see tokpipe.hpp). Its tokens follow it.
+    TextBlock
 };
 
 struct Token {

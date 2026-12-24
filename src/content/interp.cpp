@@ -1,5 +1,7 @@
 #ifdef __AVX2__
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 #include "interp.hpp"
 
@@ -550,6 +552,25 @@ static void resolve_markers(u8 *dst, const u16 *src, size_t n, const u8 *win) {
         }
         _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + k), _mm256_permute4x64_epi64(_mm256_packus_epi16(a, b), 0xD8));
     }
+#elif defined(__aarch64__)
+    // 32 at a time: narrowed when none is a marker (NEON has no gather: a group with markers goes one by one).
+    static const bool no_neon = getenv("PARROCHA_NONEONMARKERS") != nullptr;
+    if (!no_neon)
+        for (; k + 32 <= n; k += 32) {
+            const uint16x8_t a0 = vld1q_u16(src + k), a1 = vld1q_u16(src + k + 8), a2 = vld1q_u16(src + k + 16),
+                             a3 = vld1q_u16(src + k + 24);
+            if (vmaxvq_u16(vmaxq_u16(vmaxq_u16(a0, a1), vmaxq_u16(a2, a3))) < 256) {
+                vst1q_u8(dst + k, vcombine_u8(vmovn_u16(a0), vmovn_u16(a1)));
+                vst1q_u8(dst + k + 16, vcombine_u8(vmovn_u16(a2), vmovn_u16(a3)));
+            } else {
+                // Without a branch: the window byte is always read (index wrapped into it) and then chosen or not.
+                for (size_t j = k; j < k + 32; j++) {
+                    const u16 v = src[j];
+                    const u8 w = win[size_t(v - 256) & 32767];
+                    dst[j] = v < 256 ? u8(v) : w;
+                }
+            }
+        }
 #endif
     for (; k < n; k++) dst[k] = src[k] < 256 ? u8(src[k]) : win[src[k] - 256];
 }
@@ -2909,6 +2930,12 @@ public:
             if (big_raw(parts[i], &raws[i], min_stream)) { any = true; cap += raws[i].n * 64 + 1; }
         }
         if (!any) return false;
+        // The other plain-Flate parts are streamed too: decoded here they would hold up the start (abismo: 46 MB
+        // decoded before the first operator). PARROCHA_NOSTREAMSMALL=1: decoded here.
+        static const bool no_small = getenv("PARROCHA_NOSTREAMSMALL") != nullptr;
+        if (!no_small)
+            for (size_t i = 0; i < parts.size(); i++)
+                if (is_stream[i] && !raws[i].n && big_raw(parts[i], &raws[i], 0)) cap += raws[i].n * 64 + 1;
         // Small parts are decoded here, on this thread (the document is not thread-safe).
         for (size_t i = 0; i < parts.size(); i++)
             if (is_stream[i] && !raws[i].n) {
@@ -11144,6 +11171,41 @@ private:
         }
     }
     struct TJItem { bool is_str; double n; std::string s; };
+    void begin_text() {
+        tm_ = tlm_ = Mat{};
+        tm_pend_ = false;
+        text_clip_ = Polys{};
+        text_clip_on_ = false;
+    }
+    // Tf with its name and size.
+    Result<bool> select_font(const Obj &res, Bytes name, double size) {
+        g().tfs = size;
+        // Labels re-select the same font over and over: the last answer, for the same resources and name.
+        const auto nm = name.sv();
+        if (tf_memo_.font && tf_memo_.u == res.u && tf_memo_.a == res.a && tf_memo_.kind == res.kind && tf_memo_.name == nm) {
+            g().font = tf_memo_.font;
+            return true;
+        }
+        std::string key = cs_key(res, nm);
+        if (auto it = font_cache_.find(key); it != font_cache_.end()) g().font = it->second;
+        else {
+            TRY(fd, resource(res, "Font", name));
+            if (fd.is(Kind::Dict)) { TRY(fe, load_font(fd)); g().font = fe; }
+            else g().font = nullptr;
+            font_cache_.emplace(std::move(key), g().font);
+        }
+        if (g().font && nm.size() <= 32) tf_memo_ = {res.u, res.a, res.kind, std::string(nm), g().font};
+        return true;
+    }
+    void show_tj(const std::vector<TJItem> &tj) {
+        for (const auto &it : tj) {
+            if (it.is_str) show_text(it.s);
+            // Vertical writing: the number moves the text down the column (PARROCHA_NOVERTTJ=1: across).
+            else if (g().font && g().font->cid && g().font->vertical && !no_vert_tj_)
+                tm_settle(), tm_ = Mat{1, 0, 0, 1, 0, -it.n / 1000 * g().tfs}.then(tm_);
+            else tm_settle(), tm_ = Mat{1, 0, 0, 1, -it.n / 1000 * g().tfs * g().th, 0}.then(tm_);
+        }
+    }
     // A PathOps token from the pipe: the path operators the run loop would apply, with the same calls (none of
     // them touches the canvas or the graphics state).
     [[gnu::noinline]] void path_run(const TokenPipe &pipe, const Token &t) {
@@ -11307,6 +11369,44 @@ private:
                 t.t = Tok::Keyword;
                 break;
             }
+            case Tok::TextBlock: {
+                // BT /F s Tf (Tm | Td) (Tj | TJ) ET from the pipe, applied here at once: the same calls as its
+                // tokens one by one. Inside an array, or with a soft mask waiting, its tokens come one by one.
+                if (in_arr || g().psm) continue;
+                const size_t n = size_t(t.i);
+                const Token &tf = pipe->ahead(2), &tmt = pipe->ahead(3), &shw = pipe->ahead(n - 2);
+                stats.ops += 5;
+                begin_text();
+                TRYV(select_font(res, pipe->ahead(1).text, pipe->nums(tf)[0]));
+                const double *v = pipe->nums(tmt);
+                if (tmt.text.p[1] == 'm') tlm_ = Mat{v[0], v[1], v[2], v[3], v[4], v[5]};
+                else tlm_ = Mat{1, 0, 0, 1, v[0], v[1]}.then(tlm_);
+                tm_ = tlm_;
+                tm_pend_ = false;
+                if (shw.text.p[1] == 'j') {
+                    const Token &st = pipe->ahead(4);
+                    str = st.t == Tok::String ? decode_literal_string(st.text) : decode_hex_string(st.text);
+                    show_text(str);
+                } else {
+                    arr.clear();
+                    tj.clear();
+                    for (size_t k = 5; k + 3 < n; k++) {
+                        const Token &it = pipe->ahead(k);
+                        if (it.t == Tok::Int || it.t == Tok::Real) {
+                            arr.push_back(it.t == Tok::Int ? double(it.i) : it.r);
+                            tj.push_back({false, arr.back(), {}});
+                        } else {
+                            tj.push_back({true, 0, it.t == Tok::String ? decode_literal_string(it.text) : decode_hex_string(it.text)});
+                        }
+                    }
+                    show_tj(tj);
+                }
+                end_text_object();
+                nn = 0;
+                nnames = 0;
+                pipe->skip(n);
+                continue;
+            }
             case Tok::PathOps:
                 // Operands left over (fewer than MAXOP - 6) are dropped by the first operator, as they would be.
                 if (!in_arr && nn <= MAXOP - 6) path_run(*pipe, t);
@@ -11448,7 +11548,7 @@ private:
             } else if (opc == opcode("Do")) {
                 flush_text();
                 if (nnames > 0) TRYV(do_xobject(res, names[nnames - 1].text, depth));
-            } else if (opc == opcode("BT")) { tm_ = tlm_ = Mat{}; tm_pend_ = false; text_clip_ = Polys{}; text_clip_on_ = false; }
+            } else if (opc == opcode("BT")) begin_text();
             else if (opc == opcode("d1")) {
                 // A Type 3 glyph declared uncoloured: it paints in the colour it is shown with, and its own colour
                 // operators are ignored (§9.6.5; PARROCHA_NOD1LOCK=1: they apply).
@@ -11457,24 +11557,7 @@ private:
             }
             else if (opc == opcode("ET")) { end_text_object(); }
             else if (opc == opcode("Tf")) {
-                if (nnames > 0 && nn >= 1) {
-                    g().tfs = arg(0, 1);
-                    // Labels re-select the same font over and over: the last answer, for the same resources and name.
-                    const auto nm = names[nnames - 1].text.sv();
-                    if (tf_memo_.font && tf_memo_.u == res.u && tf_memo_.a == res.a && tf_memo_.kind == res.kind && tf_memo_.name == nm) {
-                        g().font = tf_memo_.font;
-                    } else {
-                        std::string key = cs_key(res, nm);
-                        if (auto it = font_cache_.find(key); it != font_cache_.end()) g().font = it->second;
-                        else {
-                            TRY(fd, resource(res, "Font", names[nnames - 1].text));
-                            if (fd.is(Kind::Dict)) { TRY(fe, load_font(fd)); g().font = fe; }
-                            else g().font = nullptr;
-                            font_cache_.emplace(std::move(key), g().font);
-                        }
-                        if (g().font && nm.size() <= 32) tf_memo_ = {res.u, res.a, res.kind, std::string(nm), g().font};
-                    }
-                }
+                if (nnames > 0 && nn >= 1) TRYV(select_font(res, names[nnames - 1].text, arg(0, 1)));
             } else if (opc == opcode("Td") || opc == opcode("TD")) {
                 if (need(2)) {
                     if (opc == opcode("TD")) g().tl = -arg(1, 2);
@@ -11507,13 +11590,7 @@ private:
                 tm_pend_ = false;
                 show_text(str);
             } else if (opc == opcode("TJ")) {
-                for (const auto &it : tj) {
-                    if (it.is_str) show_text(it.s);
-                    // Vertical writing: the number moves the text down the column (PARROCHA_NOVERTTJ=1: across).
-                    else if (g().font && g().font->cid && g().font->vertical && !no_vert_tj_)
-                        tm_settle(), tm_ = Mat{1, 0, 0, 1, 0, -it.n / 1000 * g().tfs}.then(tm_);
-                    else tm_settle(), tm_ = Mat{1, 0, 0, 1, -it.n / 1000 * g().tfs * g().th, 0}.then(tm_);
-                }
+                show_tj(tj);
             } else if (opc == opcode("BDC") || opc == opcode("BMC")) {
                 bool hide = opc == opcode("BDC") && nnames >= 2 && names[0].text.sv() == "OC" && oc_off(res, names[1].text);
                 mc_.push_back(hide);
