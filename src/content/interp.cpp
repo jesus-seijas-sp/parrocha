@@ -603,6 +603,9 @@ void to_rgb(const double *v, int n, float out[3]) {
 // (exponential), 3 (stitching), 4 (PostScript, via the Type4 compiler) and arrays of 1-output functions.
 // Used for colour conversion and shading lookup tables, built on the interpreter thread (type 4 owns scratch).
 struct PdfFn {
+    // Most outputs a function may give: every caller's buffer holds at least this many; a function with more is
+    // refused when it is loaded.
+    static constexpr int kMaxOut = 16;
     int type = 2, nin = 1, nout = 1;
     double dom[64] = {0, 1}, rng[32] = {};
     bool has_rng = false;
@@ -638,7 +641,11 @@ struct PdfFn {
             double lo = k == 0 ? dom[0] : bounds[k - 1], hi = k == bounds.size() ? dom[1] : bounds[k];
             double e0 = enc[2 * k], e1 = enc[2 * k + 1];
             double t = hi > lo ? e0 + (x[0] - lo) * (e1 - e0) / (hi - lo) : e0;
-            if (k < subs.size()) subs[k]->eval(&t, out);
+            // Each part writes its own outputs: into a local buffer, then this function's count (a part with
+            // more outputs than its parent would write past the caller's buffer).
+            double sub_out[kMaxOut] = {};
+            if (k < subs.size()) subs[k]->eval(&t, sub_out);
+            for (int j = 0; j < nout; j++) out[j] = sub_out[j];
             break;
         }
         case 4: {
@@ -684,7 +691,11 @@ struct PdfFn {
             break;
         }
         case -1:
-            for (size_t k = 0; k < subs.size() && int(k) < nout; k++) subs[k]->eval(x, out + k);
+            for (size_t k = 0; k < subs.size() && int(k) < nout; k++) {
+                double sub_out[kMaxOut] = {};
+                subs[k]->eval(x, sub_out);
+                out[k] = sub_out[0];
+            }
             return;
         }
         if (has_rng)
@@ -5149,8 +5160,12 @@ private:
             F->type = -1;
             for (const Obj &e : arr(f)) {
                 TRY(sub, load_pdffn(e, nin, depth + 1));
+                // ISO 32000 §7.10: an array of functions holds n one-output functions; of a member with more,
+                // its first output is used (PdfFn::eval).
                 F->subs.push_back(std::move(sub));
             }
+            if (F->subs.empty() || F->subs.size() > size_t(PdfFn::kMaxOut))
+                return fail(Err::Syntax, "function array: empty or too many members");
             F->nout = int(F->subs.size());
             for (int i = 0; i < 2 * nin && i < 64; i++) F->dom[i] = (i & 1) ? 1e300 : -1e300;
             return F;
@@ -5182,6 +5197,7 @@ private:
             F->c0 = c0.empty() ? std::vector<double>{0} : c0;
             F->c1 = c1.empty() ? std::vector<double>{1} : c1;
             F->nout = int(std::max(F->c0.size(), F->c1.size()));
+            if (F->nout > PdfFn::kMaxOut) return fail(Err::Syntax, "function 2: too many outputs");
             TRY(n, doc_.get(f, st_.intern("N")));
             F->N = n.num();
             return F;
@@ -5200,6 +5216,7 @@ private:
             if (F->bounds.size() + 1 != F->subs.size() || F->enc.size() < 2 * F->subs.size())
                 return fail(Err::Syntax, "function 3: bad Bounds/Encode");
             if (!F->has_rng) F->nout = F->subs[0]->nout;
+            if (F->nout > PdfFn::kMaxOut) return fail(Err::Syntax, "function 3: too many outputs");
             return F;
         }
         case 4: {
@@ -5217,6 +5234,7 @@ private:
                 return F;
             }
             auto t4 = *t4r;
+            if (t4->nout > PdfFn::kMaxOut) return fail(Err::Syntax, "function 4: too many outputs");
             F->t4 = t4;
             F->nout = t4->nout;
             F->t4s = t4->make_scratch();
@@ -7792,26 +7810,76 @@ private:
                        const std::vector<double> &dash, double total) {
         std::vector<Pt> pts(sp.begin(), sp.end());
         if (closed && !pts.empty()) pts.push_back(pts.front());
+        std::vector<double> d = dash;
+        if (d.size() % 2 == 1) d.insert(d.end(), dash.begin(), dash.end());  // sums to `total`
+        double ph0 = std::fmod(ss.phase, total);
+        if (ph0 < 0) ph0 += total;
         size_t di = 0;
         double left = 0;
-        // Apply the phase.
-        double ph = std::fmod(ss.phase, total);
-        if (ph < 0) ph += total;
-        std::vector<double> d = dash;
-        if (d.size() % 2 == 1) d.insert(d.end(), dash.begin(), dash.end());
-        while (ph > 0 && d[di] <= ph) { ph -= d[di]; di = (di + 1) % d.size(); }
-        left = d[di] - ph;
-        bool on = di % 2 == 0;
+        bool on = true;
+        // The dash state at a distance `dist` from the start of the subpath: it depends on nothing else.
+        auto state_at = [&](double dist) {
+            double u = std::fmod(ph0 + dist, total);
+            if (!(u >= 0)) u = 0;
+            di = 0;
+            while (di + 1 < d.size() && d[di] <= u) { u -= d[di]; di++; }
+            left = std::max(d[di] - u, 0.0);
+            on = di % 2 == 0;
+        };
+        state_at(0);
+        // Dash culling: the part of a segment that stays farther from the canvas than the stroke can reach (half
+        // the width times the miter limit, plus a margin) paints nothing, so the dashes there are not made: the
+        // walk jumps to the dash state where the segment comes into view and leaves it where it goes out (a line
+        // dashed to 10^9 pt off the page costs its visible dashes). PARROCHA_NODASHCULL=1 makes them all.
+        static const bool cull_on = getenv("PARROCHA_NODASHCULL") == nullptr;
+        const double reach = sk.hw * sk.m.expansion() * std::max(1.0, ss.miter) + 4;
+        const bool cull = cull_on && std::isfinite(reach) && reach < 1e7;
+        const double X0 = -reach, Y0 = -reach, X1 = cv_.w + reach, Y1 = cv_.h + reach;
+        // The visible parameter interval [t0, t1] of the device segment a -> b (Liang-Barsky); false: none.
+        auto visible = [&](Pt a, Pt b, double &t0, double &t1) {
+            const Pt A = sk.m.apply(a), B = sk.m.apply(b);
+            t0 = 0;
+            t1 = 1;
+            const double dx = B.x - A.x, dy = B.y - A.y;
+            const double p[4] = {-dx, dx, -dy, dy}, q[4] = {A.x - X0, X1 - A.x, A.y - Y0, Y1 - A.y};
+            for (int k = 0; k < 4; k++) {
+                if (p[k] == 0) {
+                    if (q[k] < 0) return false;
+                    continue;
+                }
+                const double r = q[k] / p[k];
+                if (p[k] < 0) t0 = std::max(t0, r);
+                else t1 = std::min(t1, r);
+            }
+            return t0 <= t1;
+        };
         std::vector<Pt> run;
         if (on && !pts.empty()) run.push_back(pts[0]);
         u64 pieces = 0;
+        double travelled = 0;  // distance from the subpath's start to the current segment's start
         for (size_t i = 0; i + 1 < pts.size(); i++) {
             Pt a = pts[i], b = pts[i + 1];
-            double len = std::hypot(b.x - a.x, b.y - a.y), pos = 0;
-            while (len - pos > left) {
+            double len = std::hypot(b.x - a.x, b.y - a.y), pos = 0, end = len;
+            auto at = [&](double s) {
+                const double t = s / len;
+                return Pt{a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t};
+            };
+            if (cull && len > 0 && std::isfinite(len)) {
+                double t0, t1;
+                if (!visible(a, b, t0, t1)) t0 = t1 = 1;  // nothing of it shows: straight to its end
+                // Jump to where it comes into view (when that is past the current dash piece).
+                if (t0 * len > pos + left) {
+                    if (on && run.size() > 1) sk.polyline(run, false, ss);
+                    run.clear();
+                    pos = t0 * len;
+                    state_at(travelled + pos);
+                    if (on) run.push_back(at(pos));
+                }
+                end = std::max(pos, t1 * len);
+            }
+            while (end - pos > left) {
                 pos += left;
-                double t = pos / len;
-                Pt c{a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t};
+                Pt c = at(pos);
                 if (on) {
                     run.push_back(c);
                     sk.polyline(run, false, ss);
@@ -7824,8 +7892,17 @@ private:
                 left = d[di];
                 if (++pieces > 20000000) return;  // budget: tens of millions of dashes
             }
-            left -= len - pos;
-            if (on) run.push_back(b);
+            if (end < len) {
+                // Out of view for the rest of the segment: close the visible piece and carry the state to its end.
+                if (on && run.size() > 1) { run.push_back(at(end)); sk.polyline(run, false, ss); }
+                run.clear();
+                state_at(travelled + len);
+                if (on) run.push_back(b);
+            } else {
+                left -= len - pos;
+                if (on) run.push_back(b);
+            }
+            travelled += len;
         }
         if (on && run.size() > 1) sk.polyline(run, false, ss);
     }

@@ -222,6 +222,9 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   any function type or colour space (Separation, DeviceN, Indexed) evaluate through the general function and colour
   path; meshes take a parametric /Function and special colour spaces; shading patterns take all seven types;
   a shading's /BBox clips it; patterns used inside a form map to the form's space.
+  A function gives at most 16 outputs (one with more is refused as a syntax error); a stitching function or an
+  array of functions evaluates each part into its own buffer and keeps its own count of outputs, so a member of
+  an array with more than one output contributes its first (it wrote past the caller's buffer before).
   PostScript (type 4) functions are compiled to a register program (built from a
   hash-consed graph in which bitwise-exact identities are canonical: + and · commute, x − c = x + (−c), x + x = 2·x;
   so differently spelled copies of one step share one program; `PARROCHA_NOCANON=1`); comparisons that differ
@@ -323,6 +326,10 @@ and prints one JSON line per step with its time (`{"paso":"abrir",...}`, `{"paso
   are decoded in parallel beforehand (`PARROCHA_NOPATPREFETCH=1`: one by one as they are compiled), and the
   rectangle sets of the ops are built once per distinct path, in parallel, after the whole tree is read.
   The result is identical either way.
+- **Dashes**: the part of a dashed segment farther from the canvas than the stroke can reach (half the width
+  times the miter limit, plus 4 px) is not cut into dashes: the dash state where the segment comes into view
+  follows from the distance travelled, so a line dashed to 10^9 pt off the page costs only its visible dashes
+  (16.8 s → under 1 ms; the same pixels). `PARROCHA_NODASHCULL=1` cuts the whole length, as before.
 - **Rasterisation**: a path whose every subpath is clear of the window (its box, or one of its edges' lines,
   keeps it over a pixel away), or all but one convex subpath that holds the whole window, gets its empty or full
   mask without walking its rows: the same mask, for huge shapes off or around the page (`PARROCHA_NOOFFBOX=1`
